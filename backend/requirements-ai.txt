@@ -1,0 +1,4 @@
+# Optional local AI-image model adapter. The base image-forensics pipeline
+# remains usable without installing these large inference dependencies.
+transformers>=4.40,<6
+torch

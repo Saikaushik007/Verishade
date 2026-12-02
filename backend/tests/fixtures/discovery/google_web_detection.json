@@ -1,0 +1,26 @@
+{
+  "webEntities": [
+    {"entityId": "/m/02p7_j8", "score": 1.44225, "description": "Carnival in Rio de Janeiro"}
+  ],
+  "fullMatchingImages": [
+    {"url": "https://1000lugaresparair.files.wordpress.com/2017/11/quinten-de-graaf-278848.jpg"}
+  ],
+  "partialMatchingImages": [
+    {"url": "https://www.linnanneito.fi/wp-content/uploads/sambakarnevaali-riossa.jpg"}
+  ],
+  "pagesWithMatchingImages": [
+    {
+      "url": "https://www.intrepidtravel.com/us/brazil/rio-carnival-122873",
+      "pageTitle": "<b>Rio Carnival</b> | Intrepid Travel US",
+      "partialMatchingImages": [
+        {"url": "https://www.intrepidtravel.com/sites/intrepid/files/styles/large/public/elements/product/hero/GGSR-Brazil-rio-carnival-ladies.jpg"}
+      ]
+    }
+  ],
+  "visuallySimilarImages": [
+    {"url": "https://pbs.twimg.com/media/DVoQOx6WkAIpHKF.jpg"}
+  ],
+  "bestGuessLabels": [
+    {"label": "rio carnival", "languageCode": "en"}
+  ]
+}

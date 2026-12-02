@@ -1,0 +1,59 @@
+version: '3.8'
+
+services:
+  backend:
+    build:
+      context: ./backend
+      args:
+        INSTALL_AI_MODEL: ${INSTALL_AI_MODEL:-false}
+    container_name: verishade-backend
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+      - model_cache:/root/.cache/huggingface
+    environment:
+      - MONGODB_URL=mongodb://mongo:27017
+      - REDIS_URL=redis://redis:6379/0
+      - VERISHADE_AI_MODEL_ID=${VERISHADE_AI_MODEL_ID:-}
+      - VERISHADE_WEB_DISCOVERY_ENABLED=${VERISHADE_WEB_DISCOVERY_ENABLED:-false}
+      - VERISHADE_WEB_DISCOVERY_PROVIDER=${VERISHADE_WEB_DISCOVERY_PROVIDER:-google_vision}
+      - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-}
+      - GOOGLE_APPLICATION_CREDENTIALS=${GOOGLE_APPLICATION_CREDENTIALS:-}
+    depends_on:
+      - mongo
+      - redis
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: verishade-frontend
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    environment:
+      - VITE_API_URL=http://localhost:8000
+    depends_on:
+      - backend
+
+  mongo:
+    image: mongo:latest
+    container_name: verishade-mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+
+  redis:
+    image: redis:alpine
+    container_name: verishade-redis
+    ports:
+      - "6379:6379"
+
+volumes:
+  mongo_data:
+  model_cache:

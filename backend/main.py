@@ -7,7 +7,7 @@ from fastapi.responses import JSONResponse
 from app.core.config import get_settings
 from app.db.mongodb import mongodb
 from app.db.redis import redis_client
-from app.routers import discovery, scanner
+from app.routers import auth, discovery, scanner
 
 
 @asynccontextmanager
@@ -30,6 +30,16 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    application.include_router(
+        auth.auth_router,
+        prefix=f"{cfg.API_V1_STR}/auth",
+        tags=["auth"],
+    )
+    application.include_router(
+        auth.admin_router,
+        prefix=f"{cfg.API_V1_STR}/admin",
+        tags=["admin"],
+    )
     application.include_router(scanner.router, prefix=cfg.API_V1_STR, tags=["scanner"])
     application.include_router(
         discovery.router,

@@ -17,7 +17,9 @@ from app.core.config import ConfigurationError, Settings, get_settings
 from app.db.mongodb import mongodb
 from app.db.redis import redis_client
 from app.services.metadata import metadata_extractor
+from app.services.rate_limiter import dev_memory_quota_store
 from main import create_app
+from tests._memory_db import MemoryDatabase
 
 
 def _sample_png() -> bytes:
@@ -174,15 +176,28 @@ class DatabaseReliabilityAndReadinessTests(unittest.TestCase):
     def setUp(self):
         self.prev_db = mongodb.db
         self.prev_redis = redis_client.client
-        self.fake_db = _ToggleableDatabase(online=True)
+        self.fake_db = MemoryDatabase(online=True)
         self.fake_redis = _ToggleableRedis(online=True)
         mongodb.db = self.fake_db
         redis_client.client = self.fake_redis
+        dev_memory_quota_store.clear()
 
         app = create_app()
         # Test route & probe behavior directly without overriding our toggleable handles in lifespan
         app.router.lifespan_context = None
         self.client = TestClient(app)
+        reg = self.client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "foundation@verishade.test",
+                "password": "FoundationPassphrase!2026",
+                "full_name": "Foundation User",
+            },
+            headers={"Origin": "http://localhost:5173"},
+        )
+        assert reg.status_code == 201, reg.text
+        self.csrf = reg.json()["csrf_token"]
+        self.headers = {"Origin": "http://localhost:5173", "X-CSRF-Token": self.csrf}
         self.meta_patch = patch.object(
             metadata_extractor,
             "extract",
@@ -197,6 +212,7 @@ class DatabaseReliabilityAndReadinessTests(unittest.TestCase):
 
     def tearDown(self):
         self.meta_patch.stop()
+        dev_memory_quota_store.clear()
         mongodb.db = self.prev_db
         redis_client.client = self.prev_redis
 
@@ -221,6 +237,7 @@ class DatabaseReliabilityAndReadinessTests(unittest.TestCase):
         failed_upload = self.client.post(
             "/api/v1/scan",
             files={"file": ("evidence.png", _sample_png(), "image/png")},
+            headers=self.headers,
         )
         self.assertEqual(failed_upload.status_code, 503)
         self.assertEqual(len(self.fake_db.analyses.records), 0)
@@ -234,6 +251,7 @@ class DatabaseReliabilityAndReadinessTests(unittest.TestCase):
         recovered_upload = self.client.post(
             "/api/v1/scan",
             files={"file": ("evidence.png", _sample_png(), "image/png")},
+            headers=self.headers,
         )
         self.assertEqual(recovered_upload.status_code, 200, recovered_upload.text)
         self.assertEqual(len(self.fake_db.analyses.records), 1)
@@ -243,6 +261,7 @@ class DatabaseReliabilityAndReadinessTests(unittest.TestCase):
         write_error = self.client.post(
             "/api/v1/scan",
             files={"file": ("evidence.png", _sample_png(), "image/png")},
+            headers=self.headers,
         )
         self.assertEqual(write_error.status_code, 503)
         self.assertNotIn("disk full", write_error.text)
@@ -252,6 +271,7 @@ class DatabaseReliabilityAndReadinessTests(unittest.TestCase):
         unack = self.client.post(
             "/api/v1/scan",
             files={"file": ("evidence.png", _sample_png(), "image/png")},
+            headers=self.headers,
         )
         self.assertEqual(unack.status_code, 503)
         self.assertEqual(len(self.fake_db.analyses.records), 0)

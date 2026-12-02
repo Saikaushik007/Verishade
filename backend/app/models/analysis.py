@@ -18,6 +18,8 @@ class Transformation(BaseModel):
 
 class AnalysisResult(BaseModel):
     id: str = Field(..., alias="_id")
+    owner_id: Optional[str] = None
+    case_id: Optional[str] = None
     filename: str
     file_type: str
     upload_timestamp: datetime
@@ -30,6 +32,7 @@ class AnalysisResult(BaseModel):
     transformations: List[Transformation]
     
     metadata: Dict[str, Any]
+    ingestion: Dict[str, Any] = Field(default_factory=dict)
     correlation: Dict[str, Any] = Field(default_factory=dict)
     provenance: Dict[str, Any] = Field(default_factory=dict)
     discovery: Dict[str, Any] = Field(default_factory=dict)

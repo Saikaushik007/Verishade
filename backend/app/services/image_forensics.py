@@ -1,6 +1,7 @@
 """Orchestrates real, bounded image checks and their evidence outputs."""
 
 import base64
+import hashlib
 from io import BytesIO
 
 from PIL import Image, ImageOps
@@ -94,10 +95,15 @@ def analyze_image(content: bytes, sha256: str, prior_records: list[dict]) -> dic
         "score_impact": 0.0,
     })
 
+    preview_bytes = preview_buffer.getvalue()
     heatmap = ela.get("heatmap")
     visualizations = {
-        "image_preview": "data:image/jpeg;base64," + base64.b64encode(preview_buffer.getvalue()).decode("ascii"),
+        "image_preview": "data:image/jpeg;base64," + base64.b64encode(preview_bytes).decode("ascii"),
         "ela_heatmap": "data:image/png;base64," + base64.b64encode(heatmap).decode("ascii") if heatmap else None,
+    }
+    artifact_hashes = {
+        "preview_sha256": hashlib.sha256(preview_bytes).hexdigest(),
+        "ela_sha256": hashlib.sha256(heatmap).hexdigest() if heatmap else None,
     }
     return {
         "format": image_format,
@@ -108,6 +114,7 @@ def analyze_image(content: bytes, sha256: str, prior_records: list[dict]) -> dic
         "similarity_matches": matches,
         "ela": {key: value for key, value in ela.items() if key not in {"heatmap", "observations"}},
         "ai_detection": ai_result,
+        "artifact_hashes": artifact_hashes,
         "visualizations": visualizations,
         "findings": findings,
     }

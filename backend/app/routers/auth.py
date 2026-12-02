@@ -27,6 +27,7 @@ from app.core.security import (
     verify_password,
 )
 from app.db.mongodb import DB_EXCEPTIONS, mongodb, raise_db_unavailable
+from app.models.case import QuarantineAssignRequest
 from app.models.security import (
     AdminPrivilegeUpdateRequest,
     AdminRoleUpdateRequest,
@@ -613,3 +614,105 @@ async def admin_list_audit_logs(
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
     return [AuditLogEntry(**doc) for doc in docs]
+
+
+@admin_router.get("/quarantine")
+async def admin_list_quarantined_legacy_records(
+    request: Request,
+    limit: int = 100,
+    admin: UserPublic = Depends(require_admin),
+):
+    if not admin.elevated_evidence_access:
+        raise HTTPException(
+            status_code=403,
+            detail="Explicit elevated_evidence_access permission is required to inspect quarantined legacy records.",
+        )
+    db = await mongodb.require_db()
+    limit = max(1, min(limit, 200))
+    try:
+        cursor = (
+            db.analyses.find(
+                {"owner_id": None},
+                {
+                    "_id": 1,
+                    "filename": 1,
+                    "file_type": 1,
+                    "upload_timestamp": 1,
+                    "verdict": 1,
+                    "trust_score": 1,
+                },
+            )
+            .sort("upload_timestamp", -1)
+            .limit(limit)
+        )
+        items = await cursor.to_list(length=limit)
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
+
+    await record_audit_event(
+        action="admin.quarantine_list",
+        resource_type="quarantine",
+        actor=admin,
+        request=request,
+        details={"returned_count": len(items)},
+        require_acknowledged=True,
+    )
+    return {"count": len(items), "items": items}
+
+
+@admin_router.post("/quarantine/{investigation_id}/assign")
+async def admin_assign_quarantined_investigation(
+    investigation_id: str,
+    payload: QuarantineAssignRequest,
+    request: Request,
+    admin: UserPublic = Depends(require_admin),
+):
+    if not admin.elevated_evidence_access:
+        raise HTTPException(
+            status_code=403,
+            detail="Explicit elevated_evidence_access permission is required to transfer quarantined records.",
+        )
+    db = await mongodb.require_db()
+    try:
+        doc = await db.analyses.find_one({"_id": investigation_id})
+        target_user = await db.users.find_one({"_id": payload.target_user_id})
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
+
+    if not doc:
+        raise HTTPException(status_code=404, detail="Quarantined investigation not found.")
+    if doc.get("owner_id") is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="This investigation already has an assigned owner and is not in legacy quarantine.",
+        )
+    if not target_user or not target_user.get("is_active", True):
+        raise HTTPException(status_code=404, detail="Active target user account was not found.")
+
+    await record_audit_event(
+        action="admin.quarantine_assign_owner",
+        resource_type="investigation",
+        resource_id=investigation_id,
+        actor=admin,
+        target_user_id=payload.target_user_id,
+        reason=payload.reason,
+        request=request,
+        details={"filename": doc.get("filename")},
+        require_acknowledged=True,
+    )
+    try:
+        res = await db.analyses.update_one(
+            {"_id": investigation_id, "owner_id": None},
+            {"$set": {"owner_id": payload.target_user_id}},
+        )
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
+    if not getattr(res, "modified_count", 0):
+        raise HTTPException(status_code=409, detail="Quarantined investigation could not be assigned.")
+
+    return {
+        "id": investigation_id,
+        "owner_id": payload.target_user_id,
+        "state": "assigned",
+    }
+

@@ -80,9 +80,22 @@ class LiveInfrastructureIntegrationTests(unittest.TestCase):
                     self.assertEqual(ready.status_code, 200, ready.text)
                     self.assertEqual(ready.json()["dependencies"]["mongodb"]["status"], "connected")
 
+                    reg = client.post(
+                        "/api/v1/auth/register",
+                        json={
+                            "email": "live@verishade.test",
+                            "password": "LiveMongoPassword!2026",
+                            "full_name": "Live Mongo Tester",
+                        },
+                        headers={"Origin": "http://localhost:5173"},
+                    )
+                    self.assertEqual(reg.status_code, 201, reg.text)
+                    csrf = reg.json()["csrf_token"]
+
                     uploaded = client.post(
                         "/api/v1/scan",
                         files={"file": ("live_evidence.jpg", _make_jpeg(), "image/jpeg")},
+                        headers={"Origin": "http://localhost:5173", "X-CSRF-Token": csrf},
                     )
                     self.assertEqual(uploaded.status_code, 200, uploaded.text)
                     scan_id = uploaded.json()["_id"]

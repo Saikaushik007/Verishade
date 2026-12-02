@@ -13,9 +13,13 @@ services:
       - ./backend:/app
       - model_cache:/root/.cache/huggingface
     environment:
+      - VERISHADE_ENV=${VERISHADE_ENV:-development}
       - MONGODB_URL=mongodb://mongo:27017
+      - DATABASE_NAME=${DATABASE_NAME:-verishade}
       - REDIS_URL=redis://redis:6379/0
+      - VERISHADE_SECRET_KEY=${VERISHADE_SECRET_KEY:-}
       - VERISHADE_AI_MODEL_ID=${VERISHADE_AI_MODEL_ID:-}
+      - VERISHADE_C2PA_TRUST_ANCHORS_FILE=${VERISHADE_C2PA_TRUST_ANCHORS_FILE:-}
       - VERISHADE_WEB_DISCOVERY_ENABLED=${VERISHADE_WEB_DISCOVERY_ENABLED:-false}
       - VERISHADE_WEB_DISCOVERY_PROVIDER=${VERISHADE_WEB_DISCOVERY_PROVIDER:-google_vision}
       - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-}

@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing import List, Optional, Dict, Any
 from datetime import datetime
 
@@ -24,7 +24,7 @@ class AnalysisResult(BaseModel):
     
     trust_score: float = Field(..., ge=0.0, le=100.0)
     processed_time: Optional[float] = None
-    verdict: str # Trusted, Likely Authentic, Inconclusive, Likely Synthetic, Proven Fake
+    verdict: str  # Inconclusive, Suspicious Indicators, Strong Manipulation Indicators, Likely Authentic — With Limitations, Strong Supporting Evidence
     
     evidence_chain: List[EvidenceItem]
     transformations: List[Transformation]
@@ -34,13 +34,14 @@ class AnalysisResult(BaseModel):
     provenance: Dict[str, Any] = Field(default_factory=dict)
     discovery: Dict[str, Any] = Field(default_factory=dict)
     
-    class Config:
-        populate_by_name = True
-        json_schema_extra = {
+    model_config = ConfigDict(
+        populate_by_name=True,
+        json_schema_extra={
             "example": {
                 "id": "12345",
-                "filename": "document.pdf",
-                "trust_score": 0.85,
-                "verdict": "Likely Authentic"
+                "filename": "evidence.jpg",
+                "trust_score": 50.0,
+                "verdict": "Inconclusive",
             }
-        }
+        },
+    )

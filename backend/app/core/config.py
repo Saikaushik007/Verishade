@@ -1,16 +1,210 @@
-from pydantic_settings import BaseSettings
+"""Centralized, typed runtime configuration for VeriShade AI (Phases 1–5)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Annotated, Literal
+
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+_ENV_CACHE_PREFIXES = (
+    "VERISHADE_",
+    "MONGODB_",
+    "DATABASE_",
+    "REDIS_",
+    "GOOGLE_",
+    "CORS_",
+    "PROJECT_",
+    "API_",
+)
+_PLACEHOLDER_SECRETS = {
+    "",
+    "changeme",
+    "change-me",
+    "replace-with-32-byte-secret",
+    "dev-only-insecure-secret-do-not-use-in-prod",
+    "secret",
+    "password",
+}
+
+
+class ConfigurationError(ValueError):
+    """Raised when runtime configuration is invalid or unsafe for the selected environment."""
+
 
 class Settings(BaseSettings):
-    PROJECT_NAME: str = "VeriShade"
-    VERSION: str = "0.1.0"
+    model_config = SettingsConfigDict(
+        env_file=(".env", "../.env"),
+        env_file_encoding="utf-8",
+        case_sensitive=True,
+        extra="ignore",
+    )
+
+    # Core application
+    PROJECT_NAME: str = "VeriShade AI"
+    VERSION: str = "0.5.0"
     API_V1_STR: str = "/api/v1"
-    
+    VERISHADE_ENV: Literal["development", "testing", "production"] = "development"
+    CORS_ORIGINS: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: [
+            "http://localhost:3000",
+            "http://localhost:5173",
+            "http://localhost:5174",
+            "http://localhost:5179",
+        ]
+    )
+    VERISHADE_PUBLIC_BASE_URL: str = "http://localhost:5173"
+
+    # Persistence & caching
     MONGODB_URL: str = "mongodb://localhost:27017"
     DATABASE_NAME: str = "verishade"
-    
+    MONGODB_CONNECT_TIMEOUT_MS: int = Field(default=3000, ge=250, le=60000)
     REDIS_URL: str = "redis://localhost:6379/0"
+    REDIS_CONNECT_TIMEOUT_SECONDS: float = Field(default=2.0, ge=0.2, le=30.0)
 
-    class Config:
-        env_file = ".env"
+    # Phase 2 — Upload & image forensics
+    VERISHADE_MAX_UPLOAD_BYTES: int = Field(default=25 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
+    VERISHADE_MAX_IMAGE_PIXELS: int = Field(default=20_000_000, ge=10_000, le=100_000_000)
+    VERISHADE_AI_MODEL_ID: str = ""
 
-settings = Settings()
+    # Phase 3 — Offline C2PA Content Credentials verification
+    VERISHADE_C2PA_TRUST_ANCHORS_FILE: str = ""
+    VERISHADE_C2PA_TIMEOUT_SECONDS: float = Field(default=12.0, gt=0.0, le=120.0)
+    VERISHADE_C2PA_MAX_CONCURRENCY: int = Field(default=2, ge=1, le=16)
+
+    # Phase 4 — Consent-gated external web image discovery
+    VERISHADE_WEB_DISCOVERY_ENABLED: bool = False
+    VERISHADE_WEB_DISCOVERY_PROVIDER: str = "google_vision"
+    VERISHADE_WEB_DISCOVERY_TIMEOUT_SECONDS: float = Field(default=20.0, gt=0.0, le=120.0)
+    VERISHADE_WEB_DISCOVERY_MAX_CONCURRENCY: int = Field(default=2, ge=1, le=16)
+    VERISHADE_CONSENT_POLICY_VERSION: str = "2026-12-v1"
+    GOOGLE_CLOUD_PROJECT: str = ""
+    GOOGLE_APPLICATION_CREDENTIALS: str = ""
+
+    # Phase 5 — Authentication, session security, rate limits & discovery quotas
+    VERISHADE_SECRET_KEY: SecretStr = Field(default=SecretStr(""))
+    VERISHADE_SESSION_COOKIE_NAME: str = "verishade_session"
+    VERISHADE_CSRF_COOKIE_NAME: str = "verishade_csrf"
+    VERISHADE_SESSION_TTL_MINUTES: int = Field(default=720, ge=5, le=43200)
+    VERISHADE_COOKIE_SECURE: bool | None = None
+    VERISHADE_COOKIE_SAMESITE: Literal["lax", "strict", "none"] = "lax"
+    VERISHADE_AUTH_RATE_LIMIT_PER_MINUTE: int = Field(default=10, ge=1, le=300)
+    VERISHADE_SCAN_RATE_LIMIT_PER_MINUTE: int = Field(default=20, ge=1, le=600)
+    VERISHADE_DISCOVERY_DAILY_QUOTA_PER_USER: int = Field(default=10, ge=1, le=10000)
+    VERISHADE_INITIAL_ADMIN_EMAIL: str = ""
+
+    # Phase 5 — Trusted email delivery for password recovery (unavailable unless configured)
+    VERISHADE_SMTP_HOST: str = ""
+    VERISHADE_SMTP_PORT: int = Field(default=587, ge=1, le=65535)
+    VERISHADE_SMTP_USERNAME: str = ""
+    VERISHADE_SMTP_PASSWORD: SecretStr = Field(default=SecretStr(""))
+    VERISHADE_SMTP_FROM_EMAIL: str = ""
+    VERISHADE_SMTP_USE_TLS: bool = True
+    VERISHADE_PASSWORD_RESET_TTL_MINUTES: int = Field(default=30, ge=5, le=1440)
+
+    @field_validator("VERISHADE_ENV", mode="before")
+    @classmethod
+    def _normalize_env(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("CORS_ORIGINS", mode="before")
+    @classmethod
+    def _parse_cors_origins(cls, value: object) -> list[str]:
+        if isinstance(value, list):
+            return [str(item).strip() for item in value if str(item).strip()]
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return []
+            if raw.startswith("["):
+                import json
+
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    return [str(item).strip() for item in parsed if str(item).strip()]
+            return [item.strip() for item in raw.split(",") if item.strip()]
+        return []
+
+    @property
+    def is_production(self) -> bool:
+        return self.VERISHADE_ENV == "production"
+
+    @property
+    def is_testing(self) -> bool:
+        return self.VERISHADE_ENV == "testing"
+
+    @property
+    def is_development(self) -> bool:
+        return self.VERISHADE_ENV == "development"
+
+    @property
+    def cookie_secure_effective(self) -> bool:
+        if self.VERISHADE_COOKIE_SECURE is not None:
+            return self.VERISHADE_COOKIE_SECURE
+        return self.is_production
+
+    @property
+    def password_recovery_enabled(self) -> bool:
+        return bool(self.VERISHADE_SMTP_HOST.strip() and self.VERISHADE_SMTP_FROM_EMAIL.strip())
+
+    def validate_runtime_settings(self) -> None:
+        """Validate security-critical configuration without exposing secret values."""
+        anchors = self.VERISHADE_C2PA_TRUST_ANCHORS_FILE.strip()
+        if anchors and not Path(anchors).is_file():
+            raise ConfigurationError(
+                "Configuration error: VERISHADE_C2PA_TRUST_ANCHORS_FILE does not point to a readable PEM file."
+            )
+
+        smtp_host = self.VERISHADE_SMTP_HOST.strip()
+        smtp_from = self.VERISHADE_SMTP_FROM_EMAIL.strip()
+        if bool(smtp_host) != bool(smtp_from):
+            raise ConfigurationError(
+                "Configuration error: Both VERISHADE_SMTP_HOST and VERISHADE_SMTP_FROM_EMAIL must be set together to enable password recovery."
+            )
+
+        if self.VERISHADE_COOKIE_SAMESITE == "none" and not self.cookie_secure_effective:
+            raise ConfigurationError(
+                "Configuration error: VERISHADE_COOKIE_SAMESITE='none' requires VERISHADE_COOKIE_SECURE=true."
+            )
+
+        if self.is_production:
+            secret = self.VERISHADE_SECRET_KEY.get_secret_value().strip()
+            if len(secret) < 32 or secret.lower() in _PLACEHOLDER_SECRETS:
+                raise ConfigurationError(
+                    "Configuration error: VERISHADE_SECRET_KEY must be configured with at least 32 non-placeholder characters when VERISHADE_ENV=production."
+                )
+            if "*" in self.CORS_ORIGINS or not self.CORS_ORIGINS:
+                raise ConfigurationError(
+                    "Configuration error: CORS_ORIGINS must specify explicit origins (not '*') when VERISHADE_ENV=production."
+                )
+            if not self.cookie_secure_effective:
+                raise ConfigurationError(
+                    "Configuration error: VERISHADE_COOKIE_SECURE cannot be false when VERISHADE_ENV=production."
+                )
+
+
+_cached_snapshot: tuple[tuple[str, str], ...] | None = None
+_cached_settings: Settings | None = None
+
+
+def get_settings() -> Settings:
+    """Return cached typed settings, refreshing automatically if relevant env vars change."""
+    global _cached_snapshot, _cached_settings
+    snapshot = tuple(
+        sorted(
+            (key, value)
+            for key, value in os.environ.items()
+            if key.startswith(_ENV_CACHE_PREFIXES)
+        )
+    )
+    if _cached_settings is None or snapshot != _cached_snapshot:
+        _cached_settings = Settings()
+        _cached_snapshot = snapshot
+    return _cached_settings
+
+
+settings = get_settings()

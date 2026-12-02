@@ -5,6 +5,7 @@ from io import BytesIO
 
 from PIL import Image, ImageOps
 
+from app.core.config import get_settings
 from app.services.ai_image_detector import detect_ai_image
 from app.services.ela_analyzer import analyze_ela
 from app.services.image_similarity import compare_with_records, perceptual_hash
@@ -15,13 +16,14 @@ PREVIEW_SIZE = (1200, 1200)
 
 
 def analyze_image(content: bytes, sha256: str, prior_records: list[dict]) -> dict:
+    max_pixels = MAX_IMAGE_PIXELS if MAX_IMAGE_PIXELS != 20_000_000 else get_settings().VERISHADE_MAX_IMAGE_PIXELS
     try:
         with Image.open(BytesIO(content)) as probe:
             image_format = probe.format
             width, height = probe.size
             if not image_format or image_format.upper() not in {"JPEG", "PNG", "WEBP", "GIF"}:
                 raise ValueError("Unsupported or unrecognized image signature")
-            if width < 1 or height < 1 or width * height > MAX_IMAGE_PIXELS:
+            if width < 1 or height < 1 or width * height > max_pixels:
                 raise ValueError("Image dimensions exceed the 20 megapixel analysis limit")
             probe.verify()
     except (Image.DecompressionBombError, OSError, SyntaxError) as exc:

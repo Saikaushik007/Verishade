@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from app.db.mongodb import mongodb
+from app.core.config import get_settings
+from app.db.mongodb import DB_EXCEPTIONS, mongodb, raise_db_unavailable
 from app.services.web_image_discovery import (
     discovery_configuration, discovery_enabled, run_external_discovery,
 )
@@ -41,9 +42,11 @@ def _preview_bytes(document: dict) -> bytes:
 
 
 async def _get_document(investigation_id: str) -> dict:
-    if mongodb.db is None:
-        raise HTTPException(status_code=503, detail="Database not available")
-    document = await mongodb.db.analyses.find_one({"_id": investigation_id})
+    db = await mongodb.require_db()
+    try:
+        document = await db.analyses.find_one({"_id": investigation_id})
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
     if not document:
         raise HTTPException(status_code=404, detail="Investigation not found")
     return document
@@ -119,15 +122,19 @@ async def run_discovery(investigation_id: str, request: DiscoveryRunRequest):
             )
             correlation = correlate_evidence(document.get("evidence_chain", []),
                                              document.get("provenance", {}), current)
-            await mongodb.db.analyses.update_one({"_id": investigation_id},
-                                                 {"$set": {"discovery": current, "correlation": correlation}})
+            db = await mongodb.require_db()
+            try:
+                await db.analyses.update_one({"_id": investigation_id},
+                                             {"$set": {"discovery": current, "correlation": correlation}})
+            except DB_EXCEPTIONS as exc:
+                raise_db_unavailable(exc)
         return {"id": investigation_id, "cached": True, "discovery": current}
     if current.get("state") == "running":
         return {"id": investigation_id, "cached": False, "discovery": current}
 
-    if mongodb.db is None:
-        raise HTTPException(status_code=503, detail="Database not available")
+    db = await mongodb.require_db()
     started_at = datetime.now(timezone.utc).isoformat()
+    policy_version = get_settings().VERISHADE_CONSENT_POLICY_VERSION
     claim = (request.investigator_claim or "").strip()[:1000] or None
     claim_hash = None
     if claim:
@@ -135,14 +142,18 @@ async def run_discovery(investigation_id: str, request: DiscoveryRunRequest):
         claim_hash = hashlib.sha256(claim.encode("utf-8")).hexdigest()
     marker = {"state": "running", "provider": provider, "provider_name": discovery_configuration().get("provider_name"),
               "enabled": True, "consent_given": True, "consent_at": started_at,
+              "consent_policy_version": policy_version,
               "investigator_claim": claim, "claim_sha256": claim_hash,
               "started_at": started_at, "sources": [],
               "matches": {"full": [], "partial": [], "visually_similar": []}}
     # Compare-and-set prevents two API workers from charging for the same investigation concurrently.
-    update = await mongodb.db.analyses.update_one(
-        {"_id": investigation_id, "discovery.state": {"$ne": "running"}},
-        {"$set": {"discovery": marker}},
-    )
+    try:
+        update = await db.analyses.update_one(
+            {"_id": investigation_id, "discovery.state": {"$ne": "running"}},
+            {"$set": {"discovery": marker}},
+        )
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
     if not getattr(update, "modified_count", getattr(update, "matched_count", 0)):
         latest = await _get_document(investigation_id)
         latest_discovery = latest.get("discovery") or _empty_record()
@@ -163,6 +174,7 @@ async def run_discovery(investigation_id: str, request: DiscoveryRunRequest):
                      "message": "External discovery could not be completed."}
 
     discovery.update({"consent_given": True, "consent_at": started_at,
+                      "consent_policy_version": policy_version,
                       "investigator_claim": claim, "claim_sha256": claim_hash,
                       "started_at": started_at})
     local_matches = document.get("metadata", {}).get("forensics", {}).get("similarity_matches", [])
@@ -175,14 +187,21 @@ async def run_discovery(investigation_id: str, request: DiscoveryRunRequest):
     from app.services.evidence_correlation import correlate_evidence
     evidence = document.get("evidence_chain", [])
     correlation = correlate_evidence(evidence, provenance, discovery)
-    await mongodb.db.analyses.update_one({"_id": investigation_id},
-                                         {"$set": {"discovery": discovery, "correlation": correlation}})
+    try:
+        await db.analyses.update_one({"_id": investigation_id},
+                                     {"$set": {"discovery": discovery, "correlation": correlation}})
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
     return {"id": investigation_id, "cached": False, "discovery": discovery}
 
 
 @router.delete("/{investigation_id}")
 async def delete_discovery(investigation_id: str):
     await _get_document(investigation_id)
-    await mongodb.db.analyses.update_one({"_id": investigation_id},
-                                         {"$unset": {"discovery": "", "correlation.cross_source": ""}})
+    db = await mongodb.require_db()
+    try:
+        await db.analyses.update_one({"_id": investigation_id},
+                                     {"$unset": {"discovery": "", "correlation.cross_source": ""}})
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
     return {"id": investigation_id, "state": "deleted"}

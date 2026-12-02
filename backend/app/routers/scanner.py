@@ -1,8 +1,9 @@
 from fastapi import APIRouter, UploadFile, File, HTTPException
 from fastapi.concurrency import run_in_threadpool
+from app.core.config import get_settings
 from app.models.analysis import AnalysisResult, EvidenceItem
-from app.db.mongodb import mongodb
-from datetime import datetime
+from app.db.mongodb import DB_EXCEPTIONS, mongodb, raise_db_unavailable
+from datetime import datetime, timezone
 import uuid
 from pathlib import Path
 
@@ -22,6 +23,11 @@ async def scan_file(file: UploadFile = File(...)):
     if suffix not in allowed_extensions:
         raise HTTPException(status_code=415, detail="Unsupported file extension")
 
+    # Require active persistence before accepting an upload so VeriShade never
+    # returns a 200 OK investigation whose record was silently dropped.
+    db = await mongodb.require_db()
+    max_upload_bytes = get_settings().VERISHADE_MAX_UPLOAD_BYTES
+
     # 1. Create initial record
     file_id = str(uuid.uuid4())
     content_type = file.content_type
@@ -29,10 +35,10 @@ async def scan_file(file: UploadFile = File(...)):
     # Process file content
     import time
     start_time = time.time()
-    content = await file.read(25 * 1024 * 1024 + 1)
+    content = await file.read(max_upload_bytes + 1)
     if not content:
         raise HTTPException(status_code=400, detail="The uploaded file is empty")
-    if len(content) > 25 * 1024 * 1024:
+    if len(content) > max_upload_bytes:
         raise HTTPException(status_code=413, detail="Files must be 25 MB or smaller")
     
     # Calculate Hashes
@@ -72,13 +78,14 @@ async def scan_file(file: UploadFile = File(...)):
     observations = None
     correlation = {}
     if detected_type.startswith("image/"):
-        prior_records = []
-        if mongodb.db is not None:
-            cursor = mongodb.db.analyses.find(
+        try:
+            cursor = db.analyses.find(
                 {"file_type": {"$regex": "^image/"}},
                 {"_id": 1, "filename": 1, "metadata.hashes.sha256": 1, "metadata.forensics.perceptual_hash": 1},
             ).sort("upload_timestamp", -1).limit(300)
             prior_records = await cursor.to_list(length=300)
+        except DB_EXCEPTIONS as exc:
+            raise_db_unavailable(exc)
         try:
             image_result = await run_in_threadpool(
                 analyze_image, content, hashes["sha256"], prior_records
@@ -122,7 +129,7 @@ async def scan_file(file: UploadFile = File(...)):
         _id=file_id,
         filename=filename,
         file_type=metadata.get("mime_type") or content_type,
-        upload_timestamp=datetime.utcnow(),
+        upload_timestamp=datetime.now(timezone.utc),
         trust_score=trust_score,
         processed_time=processed_time,
         verdict=verdict,
@@ -134,18 +141,26 @@ async def scan_file(file: UploadFile = File(...)):
         discovery=discovery_configuration(),
     )
     
-    # Save to MongoDB
-    if mongodb.db is not None:
-        await mongodb.db.analyses.insert_one(result.model_dump(by_alias=True))
+    # Persist to MongoDB — never return success unless the write is acknowledged.
+    try:
+        insert_result = await db.analyses.insert_one(result.model_dump(by_alias=True))
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
+    if insert_result is not None and getattr(insert_result, "acknowledged", True) is False:
+        raise HTTPException(
+            status_code=503,
+            detail="Investigation record could not be durably persisted by the database.",
+        )
     
     return result
 
 @router.get("/scan/{scan_id}", response_model=AnalysisResult)
 async def get_scan_result(scan_id: str):
-    if mongodb.db is None:
-         raise HTTPException(status_code=503, detail="Database not available")
-         
-    doc = await mongodb.db.analyses.find_one({"_id": scan_id})
+    db = await mongodb.require_db()
+    try:
+        doc = await db.analyses.find_one({"_id": scan_id})
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
     if not doc:
         raise HTTPException(status_code=404, detail="Scan not found")
     
@@ -153,29 +168,32 @@ async def get_scan_result(scan_id: str):
 
 @router.get("/scans", response_model=list[AnalysisResult])
 async def list_scans(limit: int = 10):
-    if mongodb.db is None:
-         raise HTTPException(status_code=503, detail="Database not available")
-         
+    db = await mongodb.require_db()
     limit = max(1, min(limit, 100))
-    cursor = mongodb.db.analyses.find({}, {
-        "metadata.forensics.visualizations": 0,
-        "provenance.assertions": 0,
-        "provenance.validation_entries": 0,
-        "discovery.sources": 0,
-        "discovery.matches": 0,
-        "discovery.timeline": 0,
-        "discovery.context_analysis": 0,
-        "discovery.cross_source_correlation": 0,
-    }).sort("upload_timestamp", -1).limit(limit)
-    docs = await cursor.to_list(length=limit)
+    try:
+        cursor = db.analyses.find({}, {
+            "metadata.forensics.visualizations": 0,
+            "provenance.assertions": 0,
+            "provenance.validation_entries": 0,
+            "discovery.sources": 0,
+            "discovery.matches": 0,
+            "discovery.timeline": 0,
+            "discovery.context_analysis": 0,
+            "discovery.cross_source_correlation": 0,
+        }).sort("upload_timestamp", -1).limit(limit)
+        docs = await cursor.to_list(length=limit)
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
     return [AnalysisResult(**doc) for doc in docs]
 
 
 @router.get("/scan/{scan_id}/status")
 async def get_scan_status(scan_id: str):
-    if mongodb.db is None:
-        raise HTTPException(status_code=503, detail="Database not available")
-    exists = await mongodb.db.analyses.find_one({"_id": scan_id}, {"_id": 1})
+    db = await mongodb.require_db()
+    try:
+        exists = await db.analyses.find_one({"_id": scan_id}, {"_id": 1})
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
     if not exists:
         raise HTTPException(status_code=404, detail="Scan not found")
     return {"id": scan_id, "status": "completed"}
@@ -246,14 +264,7 @@ async def get_scan_visualizations(scan_id: str):
 
 @router.get("/scan/{scan_id}/report")
 async def generate_report(scan_id: str):
-    if mongodb.db is None:
-         raise HTTPException(status_code=503, detail="Database not available")
-         
-    doc = await mongodb.db.analyses.find_one({"_id": scan_id})
-    if not doc:
-        raise HTTPException(status_code=404, detail="Scan not found")
-    
-    result = AnalysisResult(**doc)
+    result = await get_scan_result(scan_id)
     
     from app.services.report import create_pdf_report
     pdf_content = create_pdf_report(result)

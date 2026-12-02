@@ -88,12 +88,21 @@ class Settings(BaseSettings):
     VERISHADE_SESSION_COOKIE_NAME: str = "verishade_session"
     VERISHADE_CSRF_COOKIE_NAME: str = "verishade_csrf"
     VERISHADE_SESSION_TTL_MINUTES: int = Field(default=720, ge=5, le=43200)
+    VERISHADE_SESSION_IDLE_TTL_MINUTES: int = Field(default=30, ge=2, le=1440)
     VERISHADE_COOKIE_SECURE: bool | None = None
     VERISHADE_COOKIE_SAMESITE: Literal["lax", "strict", "none"] = "lax"
     VERISHADE_AUTH_RATE_LIMIT_PER_MINUTE: int = Field(default=10, ge=1, le=300)
+    VERISHADE_REGISTRATION_RATE_LIMIT_PER_HOUR: int = Field(default=5, ge=1, le=200)
     VERISHADE_SCAN_RATE_LIMIT_PER_MINUTE: int = Field(default=20, ge=1, le=600)
     VERISHADE_DISCOVERY_DAILY_QUOTA_PER_USER: int = Field(default=10, ge=1, le=10000)
+    VERISHADE_DISCOVERY_DAILY_GLOBAL_QUOTA: int = Field(default=100, ge=1, le=1000000)
     VERISHADE_INITIAL_ADMIN_EMAIL: str = ""
+
+    # Phase 5 — Argon2id password hashing & verification concurrency bounds
+    VERISHADE_ARGON2_MEMORY_KIB: int = Field(default=47104, ge=19456, le=262144)
+    VERISHADE_ARGON2_TIME_COST: int = Field(default=2, ge=1, le=10)
+    VERISHADE_ARGON2_PARALLELISM: int = Field(default=1, ge=1, le=8)
+    VERISHADE_PASSWORD_VERIFY_CONCURRENCY: int = Field(default=4, ge=1, le=32)
 
     # Phase 5 — Trusted email delivery for password recovery (unavailable unless configured)
     VERISHADE_SMTP_HOST: str = ""
@@ -166,6 +175,11 @@ class Settings(BaseSettings):
                 "Configuration error: Both VERISHADE_SMTP_HOST and VERISHADE_SMTP_FROM_EMAIL must be set together to enable password recovery."
             )
 
+        if "*" in self.CORS_ORIGINS:
+            raise ConfigurationError(
+                "Configuration error: Wildcard '*' in CORS_ORIGINS is forbidden when credentialed sessions are enabled."
+            )
+
         if self.VERISHADE_COOKIE_SAMESITE == "none" and not self.cookie_secure_effective:
             raise ConfigurationError(
                 "Configuration error: VERISHADE_COOKIE_SAMESITE='none' requires VERISHADE_COOKIE_SECURE=true."
@@ -177,7 +191,7 @@ class Settings(BaseSettings):
                 raise ConfigurationError(
                     "Configuration error: VERISHADE_SECRET_KEY must be configured with at least 32 non-placeholder characters when VERISHADE_ENV=production."
                 )
-            if "*" in self.CORS_ORIGINS or not self.CORS_ORIGINS:
+            if not self.CORS_ORIGINS:
                 raise ConfigurationError(
                     "Configuration error: CORS_ORIGINS must specify explicit origins (not '*') when VERISHADE_ENV=production."
                 )

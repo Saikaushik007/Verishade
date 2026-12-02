@@ -35,6 +35,9 @@ class MongoDB:
         self.db = self.client[cfg.DATABASE_NAME]
         reachable = await self.ping()
         if reachable:
+            from app.db.indexes import ensure_security_indexes
+
+            await ensure_security_indexes(self.db)
             logger.info("MongoDB readiness verified (database=%s)", cfg.DATABASE_NAME)
         else:
             logger.warning(

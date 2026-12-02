@@ -326,10 +326,16 @@ class Stage52AuthAuditAndQuotaTests(unittest.TestCase):
 
     def test_atomic_redis_lua_quotas_against_live_redis_when_available(self):
         async def _run_live_lua_check():
+            from app.core.security import utc_now
+
             connected = await redis_client.connect()
             if not connected:
                 return None
             prefix = f"test-{uuid.uuid4().hex[:8]}"
+            day_bucket = utc_now().strftime("%Y-%m-%d")
+            global_quota_key = f"verishade:quota:discovery:global:{day_bucket}"
+            prior_global = await redis_client.client.get(global_quota_key)
+            await redis_client.client.delete(global_quota_key)
             try:
                 res1 = await enforce_rate_limit(
                     scope=prefix, subject="ip1", limit=2, window_seconds=30
@@ -362,10 +368,14 @@ class Stage52AuthAuditAndQuotaTests(unittest.TestCase):
                     self.assertEqual(u_err.exception.status_code, 429)
                 return True
             finally:
-                # Clean up test keys
+                # Clean up test keys and restore prior global counter if one existed
                 keys = await redis_client.client.keys(f"*{prefix}*")
                 if keys:
                     await redis_client.client.delete(*keys)
+                if prior_global is not None:
+                    await redis_client.client.set(global_quota_key, prior_global, ex=86400)
+                else:
+                    await redis_client.client.delete(global_quota_key)
                 await redis_client.close()
 
         outcome = asyncio.run(_run_live_lua_check())

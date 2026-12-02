@@ -91,10 +91,12 @@ local-domain targets are rejected from normalized results. Source-page links
 open only from an investigator click and use HTTPS links in the interface.
 Stored search results can be deleted with `DELETE /api/v1/discovery/{id}`.
 
-The existing application has no user login or account/owner model. Discovery
-routes verify that the opaque investigation UUID exists and require per-request
-consent; deployments exposed to multiple users or the public network should
-place an authenticated access-control layer in front of the existing API.
+All discovery routes require an authenticated VeriShade session, strict investigation
+ownership verification, CSRF + Origin validation on state-changing requests, and
+per-request explicit consent. Billable live searches additionally require an
+account with verified email, administrator discovery approval, or `analyst`/`admin`
+role, and enforce both per-user and global project daily quotas via atomic Redis
+Lua scripts (failing closed if quota enforcement is unavailable in production).
 
 ## Result interpretation
 
@@ -171,5 +173,7 @@ require a configured project and explicit investigator consent.
   response fixture verifies the complete normalization-to-report path.
 * No TinEye private index is configured. Account and collection provisioning
   are required before that adapter could be added.
-* The existing API is single-user and has no owner authentication; protect it
-  behind authentication before multi-user or public deployment.
+* Live Google Cloud Vision calls require a configured Google Cloud project,
+  Application Default Credentials, an approved/verified investigator account, and
+  available daily quota. In production, Redis must be reachable or billable
+  external discovery fails closed.

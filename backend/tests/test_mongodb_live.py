@@ -91,11 +91,21 @@ class LiveInfrastructureIntegrationTests(unittest.TestCase):
                     )
                     self.assertEqual(reg.status_code, 201, reg.text)
                     csrf = reg.json()["csrf_token"]
+                    headers = {"Origin": "http://localhost:5173", "X-CSRF-Token": csrf}
+
+                    created_case = client.post(
+                        "/api/v1/cases",
+                        json={"title": "Live MongoDB Case", "description": "CI integration verification"},
+                        headers=headers,
+                    )
+                    self.assertEqual(created_case.status_code, 201, created_case.text)
+                    case_id = created_case.json()["_id"]
 
                     uploaded = client.post(
                         "/api/v1/scan",
+                        data={"case_id": case_id},
                         files={"file": ("live_evidence.jpg", _make_jpeg(), "image/jpeg")},
-                        headers={"Origin": "http://localhost:5173", "X-CSRF-Token": csrf},
+                        headers=headers,
                     )
                     self.assertEqual(uploaded.status_code, 200, uploaded.text)
                     scan_id = uploaded.json()["_id"]
@@ -103,10 +113,29 @@ class LiveInfrastructureIntegrationTests(unittest.TestCase):
                     fetched = client.get(f"/api/v1/scan/{scan_id}")
                     self.assertEqual(fetched.status_code, 200)
                     self.assertEqual(fetched.json()["filename"], "live_evidence.jpg")
+                    self.assertEqual(fetched.json()["case_id"], case_id)
 
                     pdf = client.get(f"/api/v1/scan/{scan_id}/report")
                     self.assertEqual(pdf.status_code, 200)
                     self.assertTrue(pdf.content.startswith(b"%PDF"))
+
+                    # Second user cannot access first user's live MongoDB investigation
+                    other_client = TestClient(app)
+                    other_reg = other_client.post(
+                        "/api/v1/auth/register",
+                        json={
+                            "email": "second-live@verishade.test",
+                            "password": "LiveMongoPassword!2026",
+                            "full_name": "Second Tester",
+                        },
+                        headers={"Origin": "http://localhost:5173"},
+                    )
+                    self.assertEqual(other_reg.status_code, 201)
+                    self.assertEqual(other_client.get(f"/api/v1/scan/{scan_id}").status_code, 404)
+
+                    # Logout revokes session in real MongoDB
+                    client.post("/api/v1/auth/logout", headers=headers)
+                    self.assertEqual(client.get(f"/api/v1/scan/{scan_id}").status_code, 401)
             finally:
                 async def _drop_test_db():
                     from motor.motor_asyncio import AsyncIOMotorClient

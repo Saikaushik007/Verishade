@@ -29,7 +29,7 @@ from app.core.security import (
     verify_password,
 )
 from app.db.mongodb import DB_EXCEPTIONS, mongodb, raise_db_unavailable
-from app.models.case import QuarantineAssignRequest
+from app.models.case import LegacyArtifactMigrationRequest, QuarantineAssignRequest
 from app.models.security import (
     AdminPrivilegeUpdateRequest,
     AdminRoleUpdateRequest,
@@ -42,6 +42,10 @@ from app.models.security import (
     RegisterRequest,
     ResetPasswordRequest,
     UserPublic,
+)
+from app.services.artifact_vault import (
+    get_storage_backend,
+    migrate_legacy_investigation_artifacts,
 )
 from app.services.audit_logger import record_audit_event
 from app.services.password_recovery import complete_password_reset, initiate_password_recovery
@@ -638,8 +642,12 @@ async def admin_operational_telemetry(
     cfg = get_settings()
     mongo_ok = await mongodb.ping()
     redis_ok = await redis_client.ping()
+    try:
+        vault_ok = await get_storage_backend().health_check()
+    except Exception:
+        vault_ok = False
     redis_required = cfg.is_production
-    healthy = mongo_ok and (redis_ok or not redis_required)
+    healthy = mongo_ok and vault_ok and (redis_ok or not redis_required)
 
     return {
         "status": "healthy" if healthy else "degraded",
@@ -658,6 +666,12 @@ async def admin_operational_telemetry(
             "redis": {
                 "status": "connected" if redis_ok else "unavailable",
                 "required": redis_required,
+            },
+            "artifact_vault": {
+                "backend": cfg.VERISHADE_VAULT_BACKEND,
+                "status": "available" if vault_ok else "unavailable",
+                "retain_originals": cfg.VERISHADE_RETAIN_ORIGINALS,
+                "required": True,
             },
         },
         "security_posture": {
@@ -774,4 +788,45 @@ async def admin_assign_quarantined_investigation(
         "owner_id": payload.target_user_id,
         "state": "assigned",
     }
+
+
+@admin_router.post("/investigations/{investigation_id}/migrate-artifacts")
+async def admin_migrate_legacy_artifacts(
+    investigation_id: str,
+    payload: LegacyArtifactMigrationRequest,
+    request: Request,
+    admin: UserPublic = Depends(require_admin),
+):
+    """Audited, reversible migration of a single legacy inline-base64 investigation into the vault."""
+    if not admin.elevated_evidence_access:
+        raise HTTPException(
+            status_code=403,
+            detail="Explicit elevated_evidence_access permission is required to migrate legacy investigation artifacts.",
+        )
+
+    db = await mongodb.require_db()
+    try:
+        doc = await db.analyses.find_one({"_id": investigation_id})
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Investigation not found.")
+
+    migration_summary = await migrate_legacy_investigation_artifacts(
+        db,
+        doc,
+        keep_legacy_inline=payload.keep_legacy_inline,
+    )
+    await record_audit_event(
+        action="admin.legacy_artifacts_migrate",
+        resource_type="investigation",
+        resource_id=investigation_id,
+        actor=admin,
+        target_user_id=str(doc.get("owner_id") or "quarantined_legacy"),
+        reason=payload.reason,
+        request=request,
+        details=migration_summary,
+        require_acknowledged=True,
+    )
+    return migration_summary
 

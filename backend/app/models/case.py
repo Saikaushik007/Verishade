@@ -33,6 +33,32 @@ class CaseActionEntry(BaseModel):
     detail: str
 
 
+class CaseRetentionHold(BaseModel):
+    active: bool = False
+    reason: str | None = None
+    placed_by_id: str | None = None
+    placed_by_email: str | None = None
+    placed_by_role: str | None = None
+    placed_at: datetime | None = None
+    released_by_id: str | None = None
+    released_by_email: str | None = None
+    released_at: datetime | None = None
+    release_reason: str | None = None
+
+
+class RetentionHoldRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(..., min_length=12, max_length=500)
+
+
+class LegacyArtifactMigrationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(..., min_length=12, max_length=500)
+    keep_legacy_inline: bool = True
+
+
 class CaseSummary(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
@@ -41,6 +67,7 @@ class CaseSummary(BaseModel):
     title: str
     description: str | None = None
     status: CaseStatus = "open"
+    retention_hold: CaseRetentionHold | None = None
     investigation_count: int = 0
     created_at: datetime
     updated_at: datetime

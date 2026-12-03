@@ -31,6 +31,8 @@ dist-ssr/
 # Logs & OS/editor metadata
 logs/
 *.log
+data/
+backend/data/
 .DS_Store
 Thumbs.db
 .idea/

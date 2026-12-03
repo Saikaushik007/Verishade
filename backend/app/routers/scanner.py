@@ -15,9 +15,22 @@ from app.models.security import UserPublic
 from app.routers.auth import get_current_user
 from app.routers.cases import make_case_action
 from app.services.access_control import fetch_authorized_investigation
+from app.services.artifact_vault import (
+    ALLOWED_ARTIFACT_KINDS,
+    decode_data_uri,
+    delete_investigation_artifacts,
+    list_artifact_descriptors,
+    public_artifacts_map,
+    resolve_visualizations_for_doc,
+    retrieve_verified_artifact,
+    rollback_stored_refs,
+    sanitize_analysis_doc_for_response,
+    store_artifact,
+)
 from app.services.audit_logger import record_audit_event
 from app.services.image_forensics import analyze_image
 from app.services.rate_limiter import enforce_rate_limit
+from app.services.retention_hold import ensure_investigation_not_under_hold
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -170,55 +183,106 @@ async def scan_file(
     analyzed_at = datetime.now(timezone.utc)
     processed_time = time.time() - start_time
 
-    ingestion = {
-        "original_sha256": hashes["sha256"],
-        "original_size_bytes": len(content),
-        "detected_mime_type": detected_type,
-        "sanitized_filename": filename,
-        "uploaded_at_utc": uploaded_at.isoformat(),
-        "analyzed_at_utc": analyzed_at.isoformat(),
-        "original_retained": False,
-        "preview_sha256": artifact_hashes.get("preview_sha256"),
-        "ela_sha256": artifact_hashes.get("ela_sha256"),
-        "processing_software": "VeriShade AI",
-        "engine_version": cfg.VERSION,
-        "c2pa_sdk_version": "0.39.0",
-        "analysis_basis_note": (
-            "Initial SHA-256 fingerprinting, metadata extraction, C2PA verification, and ELA ran on the original uploaded bytes. "
-            "Original uploads are not retained; only the derived 1200px JPEG preview (and PNG ELA artifact where applicable) is stored, "
-            "and any later external web image discovery searches that derived preview."
-        ),
-    }
-
-    from app.services.web_image_discovery import discovery_configuration
-    result = AnalysisResult(
-        _id=file_id,
-        owner_id=user.id,
-        case_id=clean_case_id,
-        filename=filename,
-        file_type=metadata.get("mime_type") or content_type,
-        upload_timestamp=uploaded_at,
-        trust_score=trust_score,
-        processed_time=processed_time,
-        verdict=verdict,
-        evidence_chain=evidence_chain,
-        transformations=[],
-        metadata=metadata,
-        ingestion=ingestion,
-        correlation=correlation,
-        provenance=provenance,
-        discovery=discovery_configuration(),
-    )
+    # Stage 6.2 — Persist binary artifacts in the Evidence Artifact Vault outside MongoDB.
+    # Original uploads are retained only when VERISHADE_RETAIN_ORIGINALS=true.
+    retain_original = bool(cfg.VERISHADE_RETAIN_ORIGINALS)
+    stored_artifacts: dict[str, dict] = {}
+    stored_refs_for_rollback: list[dict] = []
+    response_visualizations: dict[str, str | None] | None = None
 
     try:
-        insert_result = await db.analyses.insert_one(result.model_dump(by_alias=True))
-    except DB_EXCEPTIONS as exc:
-        raise_db_unavailable(exc)
-    if insert_result is not None and getattr(insert_result, "acknowledged", True) is False:
-        raise HTTPException(
-            status_code=503,
-            detail="Investigation record could not be durably persisted by the database.",
+        if retain_original:
+            original_ref = await store_artifact(
+                content,
+                content_type=detected_type or (content_type or "application/octet-stream"),
+                artifact_kind="original",
+            )
+            stored_artifacts["original"] = original_ref
+            stored_refs_for_rollback.append(original_ref)
+
+        forensics_block = metadata.get("forensics")
+        if isinstance(forensics_block, dict) and isinstance(forensics_block.get("visualizations"), dict):
+            viz_block = forensics_block.pop("visualizations")
+            response_visualizations = dict(viz_block)
+
+            preview_uri = viz_block.get("image_preview")
+            if isinstance(preview_uri, str) and preview_uri.startswith("data:"):
+                preview_raw, preview_mime = decode_data_uri(preview_uri)
+                preview_ref = await store_artifact(
+                    preview_raw,
+                    content_type=preview_mime,
+                    artifact_kind="preview",
+                )
+                stored_artifacts["preview"] = preview_ref
+                stored_refs_for_rollback.append(preview_ref)
+
+            ela_uri = viz_block.get("ela_heatmap")
+            if isinstance(ela_uri, str) and ela_uri.startswith("data:"):
+                ela_raw, ela_mime = decode_data_uri(ela_uri)
+                ela_ref = await store_artifact(
+                    ela_raw,
+                    content_type=ela_mime,
+                    artifact_kind="ela",
+                )
+                stored_artifacts["ela"] = ela_ref
+                stored_refs_for_rollback.append(ela_ref)
+
+        ingestion = {
+            "original_sha256": hashes["sha256"],
+            "original_size_bytes": len(content),
+            "detected_mime_type": detected_type,
+            "sanitized_filename": filename,
+            "uploaded_at_utc": uploaded_at.isoformat(),
+            "analyzed_at_utc": analyzed_at.isoformat(),
+            "original_retained": retain_original,
+            "preview_sha256": artifact_hashes.get("preview_sha256"),
+            "ela_sha256": artifact_hashes.get("ela_sha256"),
+            "processing_software": "VeriShade AI",
+            "engine_version": cfg.VERSION,
+            "c2pa_sdk_version": "0.39.0",
+            "analysis_basis_note": (
+                "Initial SHA-256 fingerprinting, metadata extraction, C2PA verification, and ELA ran on the original uploaded bytes. "
+                + (
+                    "The original upload and derived artifacts are stored in the Evidence Artifact Vault with distinct SHA-256 digests."
+                    if retain_original
+                    else "Original uploads are not retained; only the derived 1200px JPEG preview (and PNG ELA artifact where applicable) is stored in the Evidence Artifact Vault, and any later external web image discovery searches that derived preview."
+                )
+            ),
+        }
+
+        from app.services.web_image_discovery import discovery_configuration
+        result = AnalysisResult(
+            _id=file_id,
+            owner_id=user.id,
+            case_id=clean_case_id,
+            filename=filename,
+            file_type=metadata.get("mime_type") or content_type,
+            upload_timestamp=uploaded_at,
+            trust_score=trust_score,
+            processed_time=processed_time,
+            verdict=verdict,
+            evidence_chain=evidence_chain,
+            transformations=[],
+            metadata=metadata,
+            ingestion=ingestion,
+            artifacts=stored_artifacts,
+            correlation=correlation,
+            provenance=provenance,
+            discovery=discovery_configuration(),
         )
+
+        try:
+            insert_result = await db.analyses.insert_one(result.model_dump(by_alias=True))
+        except DB_EXCEPTIONS as exc:
+            raise_db_unavailable(exc)
+        if insert_result is not None and getattr(insert_result, "acknowledged", True) is False:
+            raise HTTPException(
+                status_code=503,
+                detail="Investigation record could not be durably persisted by the database.",
+            )
+    except Exception:
+        await rollback_stored_refs(stored_refs_for_rollback)
+        raise
 
     if linked_case is not None and clean_case_id:
         history = list(linked_case.get("history") or [])
@@ -261,7 +325,11 @@ async def scan_file(
             "outcome": "success",
         },
     )
-    return result
+    sanitized_payload = sanitize_analysis_doc_for_response(
+        result.model_dump(by_alias=True),
+        hydrated_visualizations=response_visualizations,
+    )
+    return AnalysisResult(**sanitized_payload)
 
 
 @router.get("/scan/{scan_id}", response_model=AnalysisResult)
@@ -276,7 +344,9 @@ async def get_scan_result(
         request=request,
         action="read",
     )
-    return AnalysisResult(**doc)
+    hydrated_viz = await resolve_visualizations_for_doc(doc, request=request, actor=user)
+    sanitized = sanitize_analysis_doc_for_response(doc, hydrated_visualizations=hydrated_viz)
+    return AnalysisResult(**sanitized)
 
 
 @router.get("/scans", response_model=list[AnalysisResult])
@@ -306,7 +376,7 @@ async def list_scans(
         docs = await cursor.to_list(length=limit)
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
-    return [AnalysisResult(**doc) for doc in docs]
+    return [AnalysisResult(**sanitize_analysis_doc_for_response(doc)) for doc in docs]
 
 
 @router.delete("/scan/{scan_id}")
@@ -323,12 +393,21 @@ async def delete_scan(
         allow_elevated_admin=False,
     )
     db = await mongodb.require_db()
+    await ensure_investigation_not_under_hold(
+        db,
+        doc,
+        action="delete_investigation",
+        actor=user,
+        request=request,
+    )
     try:
         del_res = await db.analyses.delete_one({"_id": scan_id, "owner_id": user.id})
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
     if del_res is not None and getattr(del_res, "acknowledged", True) is False:
         raise HTTPException(status_code=503, detail="Evidence deletion was not acknowledged.")
+
+    removed_vault_objects = await delete_investigation_artifacts(doc)
 
     linked_case_id = doc.get("case_id")
     if linked_case_id and getattr(db, "cases", None) is not None:
@@ -360,6 +439,7 @@ async def delete_scan(
             "filename": doc.get("filename"),
             "original_sha256": doc.get("ingestion", {}).get("original_sha256")
             or doc.get("metadata", {}).get("hashes", {}).get("sha256"),
+            "removed_vault_objects": removed_vault_objects,
         },
         require_acknowledged=True,
     )
@@ -511,10 +591,76 @@ async def get_scan_visualizations(
         request=request,
         action="visualizations",
     )
-    visualizations = doc.get("metadata", {}).get("forensics", {}).get("visualizations")
+    visualizations = await resolve_visualizations_for_doc(doc, request=request, actor=user)
     if not visualizations:
         raise HTTPException(status_code=404, detail="No image visualizations are available for this investigation")
     return visualizations
+
+
+@router.get("/scan/{scan_id}/artifacts")
+async def list_scan_artifacts(
+    scan_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    doc = await fetch_authorized_investigation(
+        scan_id,
+        user=user,
+        request=request,
+        action="artifacts_list",
+    )
+    return {
+        "id": scan_id,
+        "artifacts": list_artifact_descriptors(doc),
+    }
+
+
+@router.get("/scan/{scan_id}/artifacts/{artifact_kind}")
+async def download_scan_artifact(
+    scan_id: str,
+    artifact_kind: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    normalized_kind = (artifact_kind or "").strip().lower()
+    if normalized_kind not in ALLOWED_ARTIFACT_KINDS:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid artifact kind. Expected one of: original, preview, ela.",
+        )
+
+    doc = await fetch_authorized_investigation(
+        scan_id,
+        user=user,
+        request=request,
+        action=f"artifact_download.{normalized_kind}",
+    )
+    raw_bytes, meta = await retrieve_verified_artifact(
+        doc,
+        normalized_kind,  # type: ignore[arg-type]
+        request=request,
+        actor=user,
+    )
+    ext_map = {
+        "image/jpeg": "jpg",
+        "image/png": "png",
+        "image/webp": "webp",
+        "image/gif": "gif",
+        "application/pdf": "pdf",
+    }
+    ext = ext_map.get(meta["content_type"], "bin")
+    safe_download_name = f"verishade-{normalized_kind}.{ext}"
+
+    return Response(
+        content=raw_bytes,
+        media_type=meta["content_type"],
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_download_name}"',
+            "X-Artifact-SHA256": meta["sha256"],
+            "X-Storage-Mode": meta["storage_mode"],
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 @router.get("/scan/{scan_id}/report")

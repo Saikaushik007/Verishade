@@ -3,6 +3,7 @@
 import asyncio
 import io
 import os
+import tempfile
 import unittest
 import uuid
 from unittest.mock import patch
@@ -69,9 +70,14 @@ class LiveInfrastructureIntegrationTests(unittest.TestCase):
                 "Live MongoDB service is not running locally; skipping live DB roundtrip (enforced in CI via VERISHADE_REQUIRE_LIVE_MONGO=1)."
             )
 
-        with patch.dict(
+        with tempfile.TemporaryDirectory(prefix="verishade_live_vault_") as vault_tmp, patch.dict(
             os.environ,
-            {"DATABASE_NAME": test_db_name, "MONGODB_CONNECT_TIMEOUT_MS": "2000"},
+            {
+                "DATABASE_NAME": test_db_name,
+                "MONGODB_CONNECT_TIMEOUT_MS": "2000",
+                "VERISHADE_VAULT_BACKEND": "local",
+                "VERISHADE_VAULT_LOCAL_DIR": vault_tmp,
+            },
             clear=False,
         ):
             app = create_app()
@@ -117,6 +123,11 @@ class LiveInfrastructureIntegrationTests(unittest.TestCase):
                     self.assertEqual(fetched.status_code, 200)
                     self.assertEqual(fetched.json()["filename"], "live_evidence.jpg")
                     self.assertEqual(fetched.json()["case_id"], case_id)
+
+                    artifact_dl = client.get(f"/api/v1/scan/{scan_id}/artifacts/preview")
+                    self.assertEqual(artifact_dl.status_code, 200)
+                    self.assertEqual(artifact_dl.headers.get("X-Storage-Mode"), "vault")
+                    self.assertTrue(artifact_dl.headers.get("X-Artifact-SHA256"))
 
                     pdf = client.get(f"/api/v1/scan/{scan_id}/report")
                     self.assertEqual(pdf.status_code, 200)

@@ -6,6 +6,7 @@ import ipaddress
 import os
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlparse
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -132,7 +133,21 @@ class Settings(BaseSettings):
     )
     VERISHADE_HSTS_MAX_AGE_SECONDS: int = Field(default=31536000, ge=0, le=63072000)
 
-    @field_validator("VERISHADE_ENV", "VERISHADE_LOG_FORMAT", mode="before")
+    # Phase 6 (Stage 6.2) — Pluggable Evidence Artifact Vault (local & optional S3/MinIO)
+    VERISHADE_VAULT_BACKEND: Literal["local", "s3"] = "local"
+    VERISHADE_VAULT_LOCAL_DIR: str = "./data/evidence_vault"
+    VERISHADE_RETAIN_ORIGINALS: bool = False
+    VERISHADE_S3_ENDPOINT_URL: str = ""
+    VERISHADE_S3_BUCKET: str = ""
+    VERISHADE_S3_REGION: str = "us-east-1"
+    VERISHADE_S3_ACCESS_KEY_ID: SecretStr = Field(default=SecretStr(""))
+    VERISHADE_S3_SECRET_ACCESS_KEY: SecretStr = Field(default=SecretStr(""))
+    VERISHADE_S3_KEY_PREFIX: str = "verishade-vault"
+    VERISHADE_S3_PATH_STYLE: bool = True
+    VERISHADE_S3_TIMEOUT_SECONDS: float = Field(default=15.0, gt=0.0, le=120.0)
+    VERISHADE_S3_VERIFY_TLS: bool = True
+
+    @field_validator("VERISHADE_ENV", "VERISHADE_LOG_FORMAT", "VERISHADE_VAULT_BACKEND", mode="before")
     @classmethod
     def _normalize_env(cls, value: object) -> object:
         if isinstance(value, str):
@@ -223,6 +238,31 @@ class Settings(BaseSettings):
             raise ConfigurationError(
                 "Configuration error: VERISHADE_CSP_POLICY must be a non-empty single-line policy string."
             )
+
+        if self.VERISHADE_VAULT_BACKEND == "local":
+            if not self.VERISHADE_VAULT_LOCAL_DIR.strip():
+                raise ConfigurationError(
+                    "Configuration error: VERISHADE_VAULT_LOCAL_DIR must be configured when VERISHADE_VAULT_BACKEND=local."
+                )
+        elif self.VERISHADE_VAULT_BACKEND == "s3":
+            endpoint = self.VERISHADE_S3_ENDPOINT_URL.strip()
+            parsed_endpoint = urlparse(endpoint)
+            if parsed_endpoint.scheme not in {"http", "https"} or not parsed_endpoint.netloc:
+                raise ConfigurationError(
+                    "Configuration error: VERISHADE_S3_ENDPOINT_URL must be a valid http:// or https:// URL when VERISHADE_VAULT_BACKEND=s3."
+                )
+            if not self.VERISHADE_S3_BUCKET.strip():
+                raise ConfigurationError(
+                    "Configuration error: VERISHADE_S3_BUCKET is required when VERISHADE_VAULT_BACKEND=s3."
+                )
+            if not self.VERISHADE_S3_ACCESS_KEY_ID.get_secret_value().strip() or not self.VERISHADE_S3_SECRET_ACCESS_KEY.get_secret_value().strip():
+                raise ConfigurationError(
+                    "Configuration error: VERISHADE_S3_ACCESS_KEY_ID and VERISHADE_S3_SECRET_ACCESS_KEY are required when VERISHADE_VAULT_BACKEND=s3."
+                )
+            if ".." in self.VERISHADE_S3_KEY_PREFIX:
+                raise ConfigurationError(
+                    "Configuration error: VERISHADE_S3_KEY_PREFIX cannot contain '..'."
+                )
 
         smtp_host = self.VERISHADE_SMTP_HOST.strip()
         smtp_from = self.VERISHADE_SMTP_FROM_EMAIL.strip()

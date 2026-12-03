@@ -33,6 +33,7 @@ class AnalysisResult(BaseModel):
     
     metadata: Dict[str, Any]
     ingestion: Dict[str, Any] = Field(default_factory=dict)
+    artifacts: Dict[str, Any] = Field(default_factory=dict)
     correlation: Dict[str, Any] = Field(default_factory=dict)
     provenance: Dict[str, Any] = Field(default_factory=dict)
     discovery: Dict[str, Any] = Field(default_factory=dict)

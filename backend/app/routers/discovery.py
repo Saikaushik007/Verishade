@@ -13,8 +13,10 @@ from app.db.mongodb import DB_EXCEPTIONS, mongodb, raise_db_unavailable
 from app.models.security import UserPublic
 from app.routers.auth import get_current_user
 from app.services.access_control import fetch_authorized_investigation
+from app.services.artifact_vault import retrieve_verified_artifact
 from app.services.audit_logger import record_audit_event
 from app.services.rate_limiter import consume_paid_discovery_quota, discovery_quota_available
+from app.services.retention_hold import ensure_investigation_not_under_hold
 from app.services.web_image_discovery import (
     discovery_configuration,
     discovery_enabled,
@@ -50,17 +52,26 @@ def _empty_record() -> dict:
     }
 
 
-def _preview_bytes(document: dict) -> bytes:
-    preview = document.get("metadata", {}).get("forensics", {}).get("visualizations", {}).get("image_preview")
-    if not isinstance(preview, str) or not preview.startswith("data:image/jpeg;base64,"):
-        raise HTTPException(
-            status_code=422,
-            detail="No stored investigation image preview is available for external discovery",
-        )
+async def _preview_bytes(
+    document: dict,
+    *,
+    request: Request | None = None,
+    actor: UserPublic | None = None,
+) -> bytes:
     try:
-        content = base64.b64decode(preview.split(",", 1)[1], validate=True)
-    except (ValueError, binascii.Error) as exc:
-        raise HTTPException(status_code=422, detail="The stored image preview could not be decoded") from exc
+        content, _meta = await retrieve_verified_artifact(
+            document,
+            "preview",
+            request=request,
+            actor=actor,
+        )
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise HTTPException(
+                status_code=422,
+                detail="No stored investigation image preview is available for external discovery",
+            ) from exc
+        raise
     if not content or len(content) > MAX_PREVIEW_BYTES:
         raise HTTPException(status_code=413, detail="The saved preview exceeds the external discovery size limit")
     return content
@@ -349,7 +360,7 @@ async def run_discovery(
         raise
 
     try:
-        preview_bytes = _preview_bytes(document)
+        preview_bytes = await _preview_bytes(document, request=request, actor=user)
         discovery = await run_external_discovery(preview_bytes, claim)
     except HTTPException as exc:
         discovery = {
@@ -432,7 +443,7 @@ async def delete_discovery(
     request: Request,
     user: UserPublic = Depends(get_current_user),
 ):
-    await fetch_authorized_investigation(
+    doc = await fetch_authorized_investigation(
         investigation_id,
         user=user,
         request=request,
@@ -440,6 +451,13 @@ async def delete_discovery(
         allow_elevated_admin=False,
     )
     db = await mongodb.require_db()
+    await ensure_investigation_not_under_hold(
+        db,
+        doc,
+        action="delete_discovery",
+        actor=user,
+        request=request,
+    )
     try:
         await db.analyses.update_one(
             {"_id": investigation_id, "owner_id": user.id},

@@ -9,10 +9,21 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from app.core.security import utc_now
 from app.db.mongodb import DB_EXCEPTIONS, mongodb, raise_db_unavailable
-from app.models.case import CaseCreateRequest, CaseDetail, CaseSummary, CaseUpdateRequest
+from app.models.case import (
+    CaseCreateRequest,
+    CaseDetail,
+    CaseSummary,
+    CaseUpdateRequest,
+    RetentionHoldRequest,
+)
 from app.models.security import UserPublic
 from app.routers.auth import get_current_user
 from app.services.audit_logger import record_audit_event
+from app.services.retention_hold import (
+    case_has_active_hold,
+    ensure_case_not_under_hold,
+    ensure_investigation_not_under_hold,
+)
 
 router = APIRouter()
 
@@ -253,6 +264,15 @@ async def attach_investigation_to_case(
     if not scan_doc or scan_doc.get("owner_id") != user.id:
         raise HTTPException(status_code=404, detail="Investigation not found.")
 
+    if scan_doc.get("case_id") and scan_doc.get("case_id") != case_id:
+        await ensure_investigation_not_under_hold(
+            db,
+            scan_doc,
+            action="reassign_investigation",
+            actor=user,
+            request=request,
+        )
+
     now = utc_now()
     history = list(case_doc.get("history") or [])
     history.append(
@@ -293,6 +313,12 @@ async def detach_investigation_from_case(
     user: UserPublic = Depends(get_current_user),
 ):
     case_doc = await _get_owned_case(case_id, user, request)
+    await ensure_case_not_under_hold(
+        case_doc,
+        action="detach_investigation",
+        actor=user,
+        request=request,
+    )
     db = await mongodb.require_db()
     try:
         scan_doc = await db.analyses.find_one({"_id": investigation_id})
@@ -333,6 +359,249 @@ async def detach_investigation_from_case(
     return await get_case(case_id, request, user)
 
 
+@router.post("/{case_id}/retention-hold", response_model=CaseDetail)
+async def apply_case_retention_hold(
+    case_id: str,
+    payload: RetentionHoldRequest,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Apply an audited retention hold to prevent deletion or unlinking of case evidence."""
+    db = await mongodb.require_db()
+    try:
+        case_doc = await db.cases.find_one({"_id": case_id})
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
+
+    if not case_doc:
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    is_owner = case_doc.get("owner_id") == user.id
+    is_elevated_admin = user.role == "admin" and user.elevated_evidence_access
+    if not is_owner and not is_elevated_admin:
+        await record_audit_event(
+            action="case.access_denied",
+            resource_type="case",
+            resource_id=case_id,
+            actor=user,
+            target_user_id=str(case_doc.get("owner_id") or ""),
+            outcome="denied",
+            request=request,
+        )
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    if user.role not in {"analyst", "admin"}:
+        await record_audit_event(
+            action="case.retention_hold_apply_denied",
+            resource_type="case",
+            resource_id=case_id,
+            actor=user,
+            outcome="denied",
+            request=request,
+            details={"reason": "insufficient_role"},
+            require_acknowledged=True,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Only authorized analysts or administrators can apply retention holds.",
+        )
+
+    if case_has_active_hold(case_doc):
+        raise HTTPException(status_code=409, detail="Case already has an active retention hold.")
+
+    cleaned_reason = " ".join(payload.reason.strip().split())[:500]
+    if len(cleaned_reason) < 12:
+        raise HTTPException(status_code=422, detail="Retention hold reason must be at least 12 characters.")
+
+    now = utc_now()
+    hold_doc = {
+        "active": True,
+        "reason": cleaned_reason,
+        "placed_by_id": user.id,
+        "placed_by_email": user.email,
+        "placed_by_role": user.role,
+        "placed_at": now,
+        "released_by_id": None,
+        "released_by_email": None,
+        "released_at": None,
+        "release_reason": None,
+    }
+    history = list(case_doc.get("history") or [])
+    history.append(
+        make_case_action(
+            user,
+            "retention_hold_applied",
+            f"Applied retention hold: {cleaned_reason}",
+        )
+    )
+
+    try:
+        res = await db.cases.update_one(
+            {"_id": case_id},
+            {"$set": {"retention_hold": hold_doc, "history": history[-200:], "updated_at": now}},
+        )
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
+    if res is not None and getattr(res, "acknowledged", True) is False:
+        raise HTTPException(status_code=503, detail="Retention hold update was not acknowledged.")
+
+    await record_audit_event(
+        action="case.retention_hold_apply",
+        resource_type="case",
+        resource_id=case_id,
+        actor=user,
+        target_user_id=str(case_doc.get("owner_id") or ""),
+        reason=cleaned_reason,
+        request=request,
+        details={"elevated_override": not is_owner},
+        require_acknowledged=True,
+    )
+
+    updated = {**case_doc, "retention_hold": hold_doc, "history": history[-200:], "updated_at": now}
+    try:
+        cursor = (
+            db.analyses.find(
+                {"owner_id": case_doc.get("owner_id"), "case_id": case_id},
+                _SCAN_SUMMARY_PROJECTION,
+            )
+            .sort("upload_timestamp", -1)
+            .limit(200)
+        )
+        investigations = await cursor.to_list(length=200)
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
+
+    return CaseDetail(**updated, investigation_count=len(investigations), investigations=investigations)
+
+
+@router.post("/{case_id}/retention-hold/release", response_model=CaseDetail)
+async def release_case_retention_hold(
+    case_id: str,
+    payload: RetentionHoldRequest,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Release an active case retention hold according to RBAC and record a mandatory audit trail."""
+    db = await mongodb.require_db()
+    try:
+        case_doc = await db.cases.find_one({"_id": case_id})
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
+
+    if not case_doc:
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    is_owner = case_doc.get("owner_id") == user.id
+    is_elevated_admin = user.role == "admin" and user.elevated_evidence_access
+    if not is_owner and not is_elevated_admin:
+        await record_audit_event(
+            action="case.access_denied",
+            resource_type="case",
+            resource_id=case_id,
+            actor=user,
+            target_user_id=str(case_doc.get("owner_id") or ""),
+            outcome="denied",
+            request=request,
+        )
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    if user.role not in {"analyst", "admin"}:
+        await record_audit_event(
+            action="case.retention_hold_release_denied",
+            resource_type="case",
+            resource_id=case_id,
+            actor=user,
+            outcome="denied",
+            request=request,
+            details={"reason": "insufficient_role"},
+            require_acknowledged=True,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Regular users cannot release retention holds.",
+        )
+
+    if not case_has_active_hold(case_doc):
+        raise HTTPException(status_code=409, detail="Case does not have an active retention hold.")
+
+    existing_hold = dict(case_doc.get("retention_hold") or {})
+    if existing_hold.get("placed_by_role") == "admin" and user.role != "admin":
+        await record_audit_event(
+            action="case.retention_hold_release_denied",
+            resource_type="case",
+            resource_id=case_id,
+            actor=user,
+            outcome="denied",
+            request=request,
+            details={"reason": "admin_hold_requires_admin_release"},
+            require_acknowledged=True,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="A retention hold placed by an administrator can only be released by an administrator.",
+        )
+
+    cleaned_reason = " ".join(payload.reason.strip().split())[:500]
+    if len(cleaned_reason) < 12:
+        raise HTTPException(status_code=422, detail="Release reason must be at least 12 characters.")
+
+    now = utc_now()
+    released_hold = {
+        **existing_hold,
+        "active": False,
+        "released_by_id": user.id,
+        "released_by_email": user.email,
+        "released_at": now,
+        "release_reason": cleaned_reason,
+    }
+    history = list(case_doc.get("history") or [])
+    history.append(
+        make_case_action(
+            user,
+            "retention_hold_released",
+            f"Released retention hold: {cleaned_reason}",
+        )
+    )
+
+    try:
+        res = await db.cases.update_one(
+            {"_id": case_id},
+            {"$set": {"retention_hold": released_hold, "history": history[-200:], "updated_at": now}},
+        )
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
+    if res is not None and getattr(res, "acknowledged", True) is False:
+        raise HTTPException(status_code=503, detail="Retention hold release was not acknowledged.")
+
+    await record_audit_event(
+        action="case.retention_hold_release",
+        resource_type="case",
+        resource_id=case_id,
+        actor=user,
+        target_user_id=str(case_doc.get("owner_id") or ""),
+        reason=cleaned_reason,
+        request=request,
+        details={"elevated_override": not is_owner},
+        require_acknowledged=True,
+    )
+
+    updated = {**case_doc, "retention_hold": released_hold, "history": history[-200:], "updated_at": now}
+    try:
+        cursor = (
+            db.analyses.find(
+                {"owner_id": case_doc.get("owner_id"), "case_id": case_id},
+                _SCAN_SUMMARY_PROJECTION,
+            )
+            .sort("upload_timestamp", -1)
+            .limit(200)
+        )
+        investigations = await cursor.to_list(length=200)
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
+
+    return CaseDetail(**updated, investigation_count=len(investigations), investigations=investigations)
+
+
 @router.delete("/{case_id}")
 async def delete_case(
     case_id: str,
@@ -340,6 +609,12 @@ async def delete_case(
     user: UserPublic = Depends(get_current_user),
 ):
     case_doc = await _get_owned_case(case_id, user, request)
+    await ensure_case_not_under_hold(
+        case_doc,
+        action="delete_case",
+        actor=user,
+        request=request,
+    )
     db = await mongodb.require_db()
     try:
         # Unlink associated investigations rather than silently deleting evidence records.

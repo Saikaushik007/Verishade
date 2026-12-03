@@ -58,7 +58,8 @@ class MongoDB:
                 if isinstance(response, dict):
                     return bool(response.get("ok", 0))
                 return True
-            except Exception:
+            except Exception as exc:
+                logger.warning("MongoDB ping check failed (%s)", type(exc).__name__)
                 return False
         return True
 

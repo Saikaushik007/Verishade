@@ -8,6 +8,7 @@ import uuid
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+import httpx
 from PIL import Image
 
 from app.db.redis import redis_client
@@ -119,22 +120,29 @@ class LiveInfrastructureIntegrationTests(unittest.TestCase):
                     self.assertEqual(pdf.status_code, 200)
                     self.assertTrue(pdf.content.startswith(b"%PDF"))
 
-                    # Second user cannot access first user's live MongoDB investigation
-                    other_client = TestClient(app)
-                    other_reg = other_client.post(
-                        "/api/v1/auth/register",
-                        json={
-                            "email": "second-live@verishade.test",
-                            "password": "LiveMongoPassword!2026",
-                            "full_name": "Second Tester",
-                        },
-                        headers={"Origin": "http://localhost:5173"},
-                    )
-                    self.assertEqual(other_reg.status_code, 201)
-                    self.assertEqual(other_client.get(f"/api/v1/scan/{scan_id}").status_code, 404)
+                    # Second user cannot access first user's live MongoDB investigation.
+                    # Share the active TestClient transport/portal so requests execute on the same
+                    # ASGI lifespan event loop as Motor & Redis while keeping an isolated cookie jar.
+                    with httpx.Client(
+                        transport=client._transport,
+                        base_url=str(client.base_url),
+                        headers={"user-agent": "testclient"},
+                    ) as other_client:
+                        other_reg = other_client.post(
+                            "/api/v1/auth/register",
+                            json={
+                                "email": "second-live@verishade.test",
+                                "password": "LiveMongoPassword!2026",
+                                "full_name": "Second Tester",
+                            },
+                            headers={"Origin": "http://localhost:5173"},
+                        )
+                        self.assertEqual(other_reg.status_code, 201, other_reg.text)
+                        self.assertEqual(other_client.get(f"/api/v1/scan/{scan_id}").status_code, 404)
 
-                    # Logout revokes session in real MongoDB
-                    client.post("/api/v1/auth/logout", headers=headers)
+                    # Logout revokes first user's session in real MongoDB
+                    logout_res = client.post("/api/v1/auth/logout", headers=headers)
+                    self.assertEqual(logout_res.status_code, 200, logout_res.text)
                     self.assertEqual(client.get(f"/api/v1/scan/{scan_id}").status_code, 401)
             finally:
                 async def _drop_test_db():
@@ -148,6 +156,81 @@ class LiveInfrastructureIntegrationTests(unittest.TestCase):
                         cleanup.close()
 
                 asyncio.run(_drop_test_db())
+
+    def test_multi_client_lifespan_preserves_motor_event_loop_affinity(self):
+        """Regression test reproducing Motor's single-event-loop affinity across two isolated cookie jars."""
+        from app.db.mongodb import mongodb
+        from app.services.rate_limiter import dev_memory_quota_store
+        from tests._memory_db import MemoryDatabase
+
+        class _LoopBoundDatabase(MemoryDatabase):
+            def __init__(self, bound_loop: asyncio.AbstractEventLoop):
+                super().__init__(online=True)
+                self._bound_loop = bound_loop
+
+            async def command(self, name: str) -> dict[str, float]:
+                if asyncio.get_running_loop() is not self._bound_loop:
+                    raise RuntimeError("Task got Future attached to a different loop")
+                return await super().command(name)
+
+        prev_db = mongodb.db
+        prev_redis = redis_client.client
+        dev_memory_quota_store.clear()
+
+        app = create_app()
+
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def _loop_bound_lifespan(_app):
+            mongodb.db = _LoopBoundDatabase(asyncio.get_running_loop())
+            redis_client.client = None
+            yield
+            mongodb.db = None
+
+        app.router.lifespan_context = _loop_bound_lifespan
+        try:
+            with TestClient(app) as first_client:
+                first_reg = first_client.post(
+                    "/api/v1/auth/register",
+                    json={
+                        "email": "loop1@verishade.test",
+                        "password": "LoopAffinityPassword!2026",
+                        "full_name": "First Client",
+                    },
+                    headers={"Origin": "http://localhost:5173"},
+                )
+                self.assertEqual(first_reg.status_code, 201, first_reg.text)
+
+                with httpx.Client(
+                    transport=first_client._transport,
+                    base_url=str(first_client.base_url),
+                    headers={"user-agent": "testclient"},
+                ) as second_client:
+                    second_reg = second_client.post(
+                        "/api/v1/auth/register",
+                        json={
+                            "email": "loop2@verishade.test",
+                            "password": "LoopAffinityPassword!2026",
+                            "full_name": "Second Client",
+                        },
+                        headers={"Origin": "http://localhost:5173"},
+                    )
+                    self.assertEqual(second_reg.status_code, 201, second_reg.text)
+                    self.assertEqual(
+                        second_client.get("/api/v1/auth/me").json()["user"]["email"],
+                        "loop2@verishade.test",
+                    )
+
+                # First client's session cookie remains intact after second_client exits
+                self.assertEqual(
+                    first_client.get("/api/v1/auth/me").json()["user"]["email"],
+                    "loop1@verishade.test",
+                )
+        finally:
+            dev_memory_quota_store.clear()
+            mongodb.db = prev_db
+            redis_client.client = prev_redis
 
 
 if __name__ == "__main__":

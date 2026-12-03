@@ -79,3 +79,18 @@ VeriShade uses **server-side opaque sessions delivered via `HttpOnly` cookies pa
   - `analyses(owner_id, upload_timestamp)`, `analyses(owner_id, case_id)`
   - `cases(owner_id, updated_at)`, `audit_logs(timestamp)`, `audit_logs(actor_id, timestamp)`
 - **Evidence ingestion metadata**: Records `original_sha256` (authoritative), `original_size_bytes`, `detected_mime_type`, `sanitized_filename`, `uploaded_at_utc`, `analyzed_at_utc`, `original_retained: false`, `preview_sha256`, `ela_sha256`, `engine_version`, and discovery consent/provider provenance, with explicit original-vs-preview disclosure in UI and PDF reports.
+
+---
+
+## 6. Phase 5 Release Verification Status
+
+**Status: COMPLETE (Official GitHub Actions CI Verified)**
+
+- **Repository**: `Saikaushik007/Verishade`
+- **Branch**: `phase-5-security`
+- **Verified Commit**: `b649d4c`
+- **Workflow**: `VeriShade CI` (`.github/workflows/ci.yml`)
+- **Confirmed CI Results**:
+  - **Backend (`Python 3.11` + live `mongo:7` + live `redis:7-alpine`)**: `71` tests executed, `71` passed, `0` skipped — including `test_live_mongodb_scan_persistence_readiness_and_report_roundtrip`, live Redis ping and atomic Lua quota enforcement, Motor single-loop lifespan regression test, C2PA native SDK verification, and all authentication, session revocation, CSRF/Origin, RBAC, quarantine, case management, and audit logging suites.
+  - **Frontend (`Node.js 20`)**: ESLint passed and production Vite build passed.
+

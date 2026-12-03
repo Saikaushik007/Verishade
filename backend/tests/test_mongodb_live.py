@@ -109,6 +109,8 @@ class LiveInfrastructureIntegrationTests(unittest.TestCase):
                         headers=headers,
                     )
                     self.assertEqual(uploaded.status_code, 200, uploaded.text)
+                    self.assertTrue(uploaded.headers.get("X-Request-ID"))
+                    self.assertEqual(uploaded.headers.get("X-Content-Type-Options"), "nosniff")
                     scan_id = uploaded.json()["_id"]
 
                     fetched = client.get(f"/api/v1/scan/{scan_id}")

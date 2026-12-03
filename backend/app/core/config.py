@@ -1,7 +1,8 @@
-"""Centralized, typed runtime configuration for VeriShade AI (Phases 1–5)."""
+"""Centralized, typed runtime configuration for VeriShade AI (Phases 1–6)."""
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from pathlib import Path
 from typing import Annotated, Literal
@@ -44,7 +45,7 @@ class Settings(BaseSettings):
 
     # Core application
     PROJECT_NAME: str = "VeriShade AI"
-    VERSION: str = "0.5.0"
+    VERSION: str = "0.6.0"
     API_V1_STR: str = "/api/v1"
     VERISHADE_ENV: Literal["development", "testing", "production"] = "development"
     CORS_ORIGINS: Annotated[list[str], NoDecode] = Field(
@@ -113,14 +114,39 @@ class Settings(BaseSettings):
     VERISHADE_SMTP_USE_TLS: bool = True
     VERISHADE_PASSWORD_RESET_TTL_MINUTES: int = Field(default=30, ge=5, le=1440)
 
-    @field_validator("VERISHADE_ENV", mode="before")
+    # Phase 6 (Stage 6.1) — Structured observability, trusted proxies & HTTP security headers
+    VERISHADE_LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    VERISHADE_LOG_FORMAT: Literal["json", "text"] = "json"
+    VERISHADE_TRUSTED_PROXIES: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    VERISHADE_CSP_POLICY: str = (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com data:; "
+        "img-src 'self' data: blob:; "
+        "connect-src 'self'; "
+        "object-src 'none'; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'"
+    )
+    VERISHADE_HSTS_MAX_AGE_SECONDS: int = Field(default=31536000, ge=0, le=63072000)
+
+    @field_validator("VERISHADE_ENV", "VERISHADE_LOG_FORMAT", mode="before")
     @classmethod
     def _normalize_env(cls, value: object) -> object:
         if isinstance(value, str):
             return value.strip().lower()
         return value
 
-    @field_validator("CORS_ORIGINS", mode="before")
+    @field_validator("VERISHADE_LOG_LEVEL", mode="before")
+    @classmethod
+    def _normalize_log_level(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+    @field_validator("CORS_ORIGINS", "VERISHADE_TRUSTED_PROXIES", mode="before")
     @classmethod
     def _parse_cors_origins(cls, value: object) -> list[str]:
         if isinstance(value, list):
@@ -160,12 +186,42 @@ class Settings(BaseSettings):
     def password_recovery_enabled(self) -> bool:
         return bool(self.VERISHADE_SMTP_HOST.strip() and self.VERISHADE_SMTP_FROM_EMAIL.strip())
 
+    def trusted_proxy_networks(
+        self,
+    ) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        """Parse and validate configured reverse-proxy CIDRs/IPs, rejecting wildcard /0 ranges."""
+        networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        for raw_entry in self.VERISHADE_TRUSTED_PROXIES:
+            candidate = raw_entry.strip()
+            if not candidate:
+                continue
+            try:
+                net = ipaddress.ip_network(candidate, strict=False)
+            except ValueError as exc:
+                raise ConfigurationError(
+                    f"Configuration error: Invalid CIDR or IP in VERISHADE_TRUSTED_PROXIES ({candidate!r})."
+                ) from exc
+            if net.prefixlen == 0:
+                raise ConfigurationError(
+                    "Configuration error: Wildcard 0.0.0.0/0 and ::/0 ranges are forbidden in VERISHADE_TRUSTED_PROXIES."
+                )
+            networks.append(net)
+        return tuple(networks)
+
     def validate_runtime_settings(self) -> None:
         """Validate security-critical configuration without exposing secret values."""
         anchors = self.VERISHADE_C2PA_TRUST_ANCHORS_FILE.strip()
         if anchors and not Path(anchors).is_file():
             raise ConfigurationError(
                 "Configuration error: VERISHADE_C2PA_TRUST_ANCHORS_FILE does not point to a readable PEM file."
+            )
+
+        self.trusted_proxy_networks()
+
+        csp = self.VERISHADE_CSP_POLICY.strip()
+        if not csp or "\r" in csp or "\n" in csp:
+            raise ConfigurationError(
+                "Configuration error: VERISHADE_CSP_POLICY must be a non-empty single-line policy string."
             )
 
         smtp_host = self.VERISHADE_SMTP_HOST.strip()

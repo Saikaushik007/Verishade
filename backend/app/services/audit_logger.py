@@ -8,43 +8,16 @@ from typing import Any, Literal
 
 from fastapi import HTTPException, Request
 
+from app.core.logging_config import get_request_id, redact_sensitive_data
 from app.core.security import client_ip, client_user_agent, utc_now
 from app.db.mongodb import DB_EXCEPTIONS, mongodb, raise_db_unavailable
 from app.models.security import UserPublic
 
 logger = logging.getLogger(__name__)
 
-_REDACTED_KEY_PARTS = (
-    "password",
-    "secret",
-    "token",
-    "cookie",
-    "credential",
-    "authorization",
-    "private_key",
-    "csrf",
-)
-
 
 def _sanitize_details(value: Any, depth: int = 0) -> Any:
-    if depth > 5:
-        return "[omitted]"
-    if isinstance(value, dict):
-        cleaned: dict[str, Any] = {}
-        for k, v in list(value.items())[:50]:
-            key_str = str(k)[:100]
-            if any(marker in key_str.lower() for marker in _REDACTED_KEY_PARTS):
-                cleaned[key_str] = "[REDACTED]"
-            else:
-                cleaned[key_str] = _sanitize_details(v, depth + 1)
-        return cleaned
-    if isinstance(value, list):
-        return [_sanitize_details(item, depth + 1) for item in value[:50]]
-    if isinstance(value, str):
-        return value[:1000]
-    if value is None or isinstance(value, (int, float, bool)):
-        return value
-    return str(value)[:300]
+    return redact_sensitive_data(value, depth=depth)
 
 
 async def record_audit_event(
@@ -73,10 +46,16 @@ async def record_audit_event(
         return None
 
     audit_id = str(uuid.uuid4())
+    req_id = (
+        getattr(getattr(request, "state", None), "request_id", None)
+        if request is not None
+        else None
+    ) or get_request_id()
     cleaned_reason = " ".join(reason.strip().split())[:500] if isinstance(reason, str) and reason.strip() else None
     entry = {
         "_id": audit_id,
         "timestamp": utc_now(),
+        "request_id": str(req_id)[:128] if req_id else None,
         "actor_id": actor.id if actor else None,
         "actor_email": actor.email if actor else (actor_email_override[:254] if actor_email_override else None),
         "actor_role": actor.role if actor else None,
@@ -103,4 +82,13 @@ async def record_audit_event(
             status_code=503,
             detail="Audit log entry was not acknowledged; privileged operation aborted.",
         )
+    logger.info(
+        "Audit event persisted",
+        extra={
+            "event": "service.audit_recorded",
+            "action": entry["action"],
+            "outcome": outcome,
+            "actor_id": entry["actor_id"],
+        },
+    )
     return audit_id

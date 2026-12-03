@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import logging
 from pathlib import Path
 import time
 import uuid
@@ -19,6 +20,7 @@ from app.services.image_forensics import analyze_image
 from app.services.rate_limiter import enforce_rate_limit
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 @router.post("/scan", response_model=AnalysisResult)
@@ -247,6 +249,16 @@ async def scan_file(
             "original_sha256": hashes["sha256"],
             "provenance_state": provenance.get("state"),
             "case_id": clean_case_id,
+        },
+    )
+    logger.info(
+        "Forensic investigation scan completed",
+        extra={
+            "event": "route.scan_completed",
+            "investigation_id": file_id,
+            "actor_id": user.id,
+            "duration_ms": round(processed_time * 1000.0, 2),
+            "outcome": "success",
         },
     )
     return result

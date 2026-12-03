@@ -182,6 +182,14 @@ async def enforce_rate_limit(
         backend = "dev_memory"
 
     if not allowed:
+        logger.warning(
+            "Request rate limit exceeded",
+            extra={
+                "event": "service.rate_limit_exceeded",
+                "action": scope,
+                "outcome": "denied",
+            },
+        )
         raise HTTPException(
             status_code=429,
             detail=detail,
@@ -239,6 +247,15 @@ async def consume_paid_discovery_quota(user_id: str) -> dict[str, Any]:
         backend = "dev_memory"
 
     if not allowed:
+        logger.warning(
+            "Paid discovery daily quota exceeded",
+            extra={
+                "event": "service.discovery_quota_exceeded",
+                "action": reason,
+                "actor_id": user_id,
+                "outcome": "denied",
+            },
+        )
         msg = (
             "The project-wide daily external discovery quota has been reached."
             if reason == "global_quota_exceeded"

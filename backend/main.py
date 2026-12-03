@@ -5,6 +5,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.core.config import get_settings
+from app.core.logging_config import configure_logging
+from app.core.middleware import ObservabilityAndSecurityMiddleware
 from app.db.mongodb import mongodb
 from app.db.redis import redis_client
 from app.routers import auth, cases, discovery, scanner
@@ -12,6 +14,7 @@ from app.routers import auth, cases, discovery, scanner
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    configure_logging()
     cfg = get_settings()
     cfg.validate_runtime_settings()
     await mongodb.connect()
@@ -22,6 +25,7 @@ async def lifespan(app: FastAPI):
 
 
 def create_app() -> FastAPI:
+    configure_logging()
     cfg = get_settings()
     application = FastAPI(
         title="VeriShade API",
@@ -58,7 +62,9 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Request-ID"],
     )
+    application.add_middleware(ObservabilityAndSecurityMiddleware)
 
     @application.get("/")
     async def root():

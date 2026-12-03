@@ -95,6 +95,7 @@ class AuditLogEntry(BaseModel):
 
     id: str = Field(..., alias="_id")
     timestamp: datetime
+    request_id: str | None = None
     actor_id: str | None = None
     actor_email: str | None = None
     actor_role: str | None = None

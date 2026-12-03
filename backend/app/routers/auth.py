@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pymongo.errors import DuplicateKeyError
 
 from app.core.config import get_settings
+from app.core.logging_config import get_request_id
 from app.core.security import (
     AuthenticatedContext,
     authenticate_session_request,
@@ -44,6 +46,10 @@ from app.models.security import (
 from app.services.audit_logger import record_audit_event
 from app.services.password_recovery import complete_password_reset, initiate_password_recovery
 from app.services.rate_limiter import enforce_rate_limit
+from app.services.telemetry import operational_metrics
+from app.db.redis import redis_client
+
+logger = logging.getLogger(__name__)
 
 auth_router = APIRouter()
 admin_router = APIRouter()
@@ -265,6 +271,14 @@ async def login_user(payload: LoginRequest, request: Request, response: Response
         resource_id=_session_id,
         actor=user_pub,
         request=request,
+    )
+    logger.info(
+        "User session authenticated",
+        extra={
+            "event": "route.auth_login",
+            "actor_id": user_pub.id,
+            "outcome": "success",
+        },
     )
     return AuthSessionResponse(
         user=user_pub,
@@ -614,6 +628,51 @@ async def admin_list_audit_logs(
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
     return [AuditLogEntry(**doc) for doc in docs]
+
+
+@admin_router.get("/telemetry")
+async def admin_operational_telemetry(
+    _admin: UserPublic = Depends(require_admin),
+):
+    """Return read-only operational latency, error, dependency, and security-posture telemetry."""
+    cfg = get_settings()
+    mongo_ok = await mongodb.ping()
+    redis_ok = await redis_client.ping()
+    redis_required = cfg.is_production
+    healthy = mongo_ok and (redis_ok or not redis_required)
+
+    return {
+        "status": "healthy" if healthy else "degraded",
+        "generated_at": utc_now().isoformat().replace("+00:00", "Z"),
+        "request_id": get_request_id(),
+        "service": {
+            "name": cfg.PROJECT_NAME,
+            "version": cfg.VERSION,
+            "environment": cfg.VERISHADE_ENV,
+        },
+        "dependencies": {
+            "mongodb": {
+                "status": "connected" if mongo_ok else "unavailable",
+                "required": True,
+            },
+            "redis": {
+                "status": "connected" if redis_ok else "unavailable",
+                "required": redis_required,
+            },
+        },
+        "security_posture": {
+            "log_format": cfg.VERISHADE_LOG_FORMAT,
+            "log_level": cfg.VERISHADE_LOG_LEVEL,
+            "trusted_proxies_enabled": bool(cfg.VERISHADE_TRUSTED_PROXIES),
+            "trusted_proxy_cidrs_count": len(cfg.VERISHADE_TRUSTED_PROXIES),
+            "csp_enabled": bool(cfg.VERISHADE_CSP_POLICY.strip()),
+            "hsts_enabled_in_production": cfg.VERISHADE_HSTS_MAX_AGE_SECONDS > 0,
+            "cookie_secure_effective": cfg.cookie_secure_effective,
+            "web_discovery_enabled": cfg.VERISHADE_WEB_DISCOVERY_ENABLED,
+            "password_recovery_enabled": cfg.password_recovery_enabled,
+        },
+        "metrics": operational_metrics.snapshot(),
+    }
 
 
 @admin_router.get("/quarantine")

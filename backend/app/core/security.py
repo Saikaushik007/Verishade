@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import ipaddress
+import logging
 import re
 import secrets
 import uuid
@@ -17,9 +19,11 @@ from argon2 import PasswordHasher, Type
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from fastapi import HTTPException, Request, Response
 
-from app.core.config import get_settings
+from app.core.config import ConfigurationError, get_settings
 from app.db.mongodb import DB_EXCEPTIONS, mongodb, raise_db_unavailable
 from app.models.security import UserPublic
+
+logger = logging.getLogger(__name__)
 
 _EMAIL_RE = re.compile(r"^[^@\s\x00-\x1f\x7f]+@[^@\s\x00-\x1f\x7f]+\.[^@\s\x00-\x1f\x7f]{2,}$")
 _DEV_EPHEMERAL_CSRF_SECRET = secrets.token_bytes(32)
@@ -255,10 +259,103 @@ def validate_request_origin(request: Request) -> None:
         )
 
 
+def _parse_ip_candidate(
+    raw_value: str | None,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    if not raw_value:
+        return None
+    candidate = raw_value.strip()
+    if not candidate or len(candidate) > 64:
+        return None
+    try:
+        parsed = ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+        return parsed.ipv4_mapped
+    return parsed
+
+
+def _ip_in_trusted_networks(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+) -> bool:
+    for net in networks:
+        if ip_obj.version == net.version and ip_obj in net:
+            return True
+    return False
+
+
+def is_trusted_proxy_peer(request: Request) -> bool:
+    """Return True only when the immediate TCP peer belongs to VERISHADE_TRUSTED_PROXIES."""
+    if not request.client or not request.client.host:
+        return False
+    direct_ip = _parse_ip_candidate(str(request.client.host))
+    if direct_ip is None:
+        return False
+    cfg = get_settings()
+    try:
+        networks = cfg.trusted_proxy_networks()
+    except ConfigurationError:
+        return False
+    return bool(networks and _ip_in_trusted_networks(direct_ip, networks))
+
+
+def request_is_https(request: Request) -> bool:
+    """Determine HTTPS transport securely (trusting X-Forwarded-Proto only from trusted proxies)."""
+    if request.url.scheme.lower() == "https":
+        return True
+    if is_trusted_proxy_peer(request):
+        forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+        return forwarded_proto == "https"
+    return False
+
+
 def client_ip(request: Request) -> str:
-    if request.client and request.client.host:
-        return str(request.client.host)[:64]
-    return "unknown"
+    """Resolve client IP, trusting forwarded headers strictly from configured proxy CIDRs."""
+    if not request.client or not request.client.host:
+        return "unknown"
+
+    direct_raw = str(request.client.host).strip()[:64]
+    direct_ip = _parse_ip_candidate(direct_raw)
+    if direct_ip is None:
+        return direct_raw or "unknown"
+
+    cfg = get_settings()
+    try:
+        trusted_networks = cfg.trusted_proxy_networks()
+    except ConfigurationError:
+        logger.warning("Ignoring VERISHADE_TRUSTED_PROXIES due to invalid CIDR configuration")
+        return str(direct_ip)
+
+    if not trusted_networks or not _ip_in_trusted_networks(direct_ip, trusted_networks):
+        return str(direct_ip)
+
+    # Combine all X-Forwarded-For header instances in wire order so duplicate early headers
+    # injected by an untrusted client remain on the left of proxy-appended addresses.
+    xff_values = request.headers.getlist("x-forwarded-for")
+    if xff_values:
+        hops = [part.strip() for raw in xff_values for part in raw.split(",") if part.strip()]
+        if hops:
+            parsed_right_to_left: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+            malformed = False
+            for hop in reversed(hops):
+                hop_ip = _parse_ip_candidate(hop)
+                if hop_ip is None:
+                    malformed = True
+                    break
+                parsed_right_to_left.append(hop_ip)
+                if not _ip_in_trusted_networks(hop_ip, trusted_networks):
+                    return str(hop_ip)
+            if not malformed and parsed_right_to_left:
+                # Every hop in the chain belonged to a trusted internal network; return leftmost hop.
+                return str(parsed_right_to_left[-1])
+
+    real_ip = _parse_ip_candidate(request.headers.get("x-real-ip"))
+    if real_ip is not None:
+        return str(real_ip)
+
+    return str(direct_ip)
 
 
 def client_user_agent(request: Request) -> str | None:

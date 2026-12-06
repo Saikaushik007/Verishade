@@ -6,9 +6,17 @@ import numpy as np
 from PIL import Image, ImageOps
 
 
-def perceptual_hash(content: bytes) -> str:
-    with Image.open(BytesIO(content)) as image:
-        pixels = np.asarray(ImageOps.grayscale(image).resize((32, 32), Image.Resampling.LANCZOS), dtype=np.float32)
+def perceptual_hash_from_image(image: Image.Image) -> str:
+    """Compute 64-bit DCT perceptual hash directly from an already-decoded Pillow image."""
+    gray = ImageOps.grayscale(image)
+    try:
+        resized = gray.resize((32, 32), Image.Resampling.LANCZOS)
+        try:
+            pixels = np.asarray(resized, dtype=np.float32)
+        finally:
+            resized.close()
+    finally:
+        gray.close()
 
     size = pixels.shape[0]
     axis = np.arange(size)
@@ -24,6 +32,12 @@ def perceptual_hash(content: bytes) -> str:
     for bit in bits:
         value = (value << 1) | int(bit)
     return f"{value:016x}"
+
+
+def perceptual_hash(content: bytes) -> str:
+    """Backward-compatible byte-based DCT perceptual hash helper."""
+    with Image.open(BytesIO(content)) as image:
+        return perceptual_hash_from_image(image)
 
 
 def hamming_distance(left: str, right: str) -> int:

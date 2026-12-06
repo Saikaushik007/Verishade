@@ -7,41 +7,87 @@ from io import BytesIO
 from PIL import Image, ImageOps
 
 from app.core.config import get_settings
-from app.services.ai_image_detector import detect_ai_image
-from app.services.ela_analyzer import analyze_ela
-from app.services.image_similarity import compare_with_records, perceptual_hash
-from app.services.metadata_analyzer import inspect_image_metadata
+from app.services.ai_image_detector import detect_ai_image_from_image
+from app.services.ela_analyzer import analyze_ela_from_image
+from app.services.image_similarity import compare_with_records, perceptual_hash_from_image
+from app.services.metadata_analyzer import inspect_image_metadata_from_image
 
 MAX_IMAGE_PIXELS = 20_000_000
 PREVIEW_SIZE = (1200, 1200)
+SUPPORTED_IMAGE_FORMATS = frozenset({"JPEG", "PNG", "WEBP", "GIF"})
 
 
-def analyze_image(content: bytes, sha256: str, prior_records: list[dict]) -> dict:
-    max_pixels = MAX_IMAGE_PIXELS if MAX_IMAGE_PIXELS != 20_000_000 else get_settings().VERISHADE_MAX_IMAGE_PIXELS
+def analyze_image(
+    content: bytes,
+    sha256: str,
+    prior_records: list[dict],
+    *,
+    include_data_uris: bool = True,
+) -> dict:
+    """Single-pass validated image forensic analysis reusing one decoded Pillow image.
+
+    Preserves untransposed RGB pixels for JPEG ELA 8x8 block alignment while applying
+    EXIF orientation transposition only to the derived 1200px visual preview.
+    """
+    max_pixels = (
+        MAX_IMAGE_PIXELS
+        if MAX_IMAGE_PIXELS != 20_000_000
+        else get_settings().VERISHADE_MAX_IMAGE_PIXELS
+    )
+
+    rgb_image: Image.Image | None = None
+    owns_rgb = False
     try:
-        with Image.open(BytesIO(content)) as probe:
-            image_format = probe.format
-            width, height = probe.size
-            if not image_format or image_format.upper() not in {"JPEG", "PNG", "WEBP", "GIF"}:
+        with Image.open(BytesIO(content)) as image:
+            image_format = image.format
+            width, height = image.size
+            if not image_format or image_format.upper() not in SUPPORTED_IMAGE_FORMATS:
                 raise ValueError("Unsupported or unrecognized image signature")
             if width < 1 or height < 1 or width * height > max_pixels:
                 raise ValueError("Image dimensions exceed the 20 megapixel analysis limit")
-            probe.verify()
+
+            # Extract Pillow EXIF metadata on the open handle before full pixel decode.
+            metadata = inspect_image_metadata_from_image(image)
+
+            # Single full pixel decode of the original image stream (validates compressed stream).
+            image.load()
+
+            # Compute DCT perceptual hash directly on the decoded image.
+            p_hash = perceptual_hash_from_image(image)
+
+            # Build derived 1200px visual preview (EXIF-transposed for display only).
+            transposed = ImageOps.exif_transpose(image)
+            preview_img = transposed.convert("RGB")
+            try:
+                preview_img.thumbnail(PREVIEW_SIZE, Image.Resampling.LANCZOS)
+                preview_buffer = BytesIO()
+                preview_img.save(preview_buffer, format="JPEG", quality=84, optimize=True)
+                preview_bytes = preview_buffer.getvalue()
+            finally:
+                preview_img.close()
+                if transposed is not image:
+                    transposed.close()
+
+            # Keep untransposed canonical RGB image for ELA (preserves 8x8 JPEG block alignment)
+            # and optional local AI model inference.
+            if image.mode == "RGB":
+                rgb_image = image
+                owns_rgb = False
+            else:
+                rgb_image = image.convert("RGB")
+                owns_rgb = True
+
+            ela = analyze_ela_from_image(rgb_image, image_format)
+            ai_result = detect_ai_image_from_image(rgb_image)
+    except ValueError:
+        raise
     except (Image.DecompressionBombError, OSError, SyntaxError) as exc:
         raise ValueError("The uploaded image is corrupted or cannot be decoded") from exc
+    finally:
+        if owns_rgb and rgb_image is not None:
+            rgb_image.close()
 
-    with Image.open(BytesIO(content)) as image:
-        image.load()
-        preview = ImageOps.exif_transpose(image).convert("RGB")
-        preview.thumbnail(PREVIEW_SIZE, Image.Resampling.LANCZOS)
-        preview_buffer = BytesIO()
-        preview.save(preview_buffer, format="JPEG", quality=84, optimize=True)
-
-    metadata = inspect_image_metadata(content)
-    p_hash = perceptual_hash(content)
     matches = compare_with_records(p_hash, sha256, prior_records)
-    ela = analyze_ela(content)
-    ai_result = detect_ai_image(content)
 
     findings = list(metadata["observations"])
     findings.append({
@@ -95,17 +141,16 @@ def analyze_image(content: bytes, sha256: str, prior_records: list[dict]) -> dic
         "score_impact": 0.0,
     })
 
-    preview_bytes = preview_buffer.getvalue()
     heatmap = ela.get("heatmap")
-    visualizations = {
-        "image_preview": "data:image/jpeg;base64," + base64.b64encode(preview_bytes).decode("ascii"),
-        "ela_heatmap": "data:image/png;base64," + base64.b64encode(heatmap).decode("ascii") if heatmap else None,
+    artifact_bytes = {
+        "preview": preview_bytes,
+        "ela": heatmap,
     }
     artifact_hashes = {
         "preview_sha256": hashlib.sha256(preview_bytes).hexdigest(),
         "ela_sha256": hashlib.sha256(heatmap).hexdigest() if heatmap else None,
     }
-    return {
+    output = {
         "format": image_format,
         "width": width,
         "height": height,
@@ -115,6 +160,12 @@ def analyze_image(content: bytes, sha256: str, prior_records: list[dict]) -> dic
         "ela": {key: value for key, value in ela.items() if key not in {"heatmap", "observations"}},
         "ai_detection": ai_result,
         "artifact_hashes": artifact_hashes,
-        "visualizations": visualizations,
+        "artifact_bytes": artifact_bytes,
         "findings": findings,
     }
+    if include_data_uris:
+        output["visualizations"] = {
+            "image_preview": "data:image/jpeg;base64," + base64.b64encode(preview_bytes).decode("ascii"),
+            "ela_heatmap": "data:image/png;base64," + base64.b64encode(heatmap).decode("ascii") if heatmap else None,
+        }
+    return output

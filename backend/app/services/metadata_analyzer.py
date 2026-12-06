@@ -6,10 +6,10 @@ from datetime import datetime
 from PIL import ExifTags, Image
 
 
-def inspect_image_metadata(content: bytes) -> dict:
-    with Image.open(BytesIO(content)) as image:
-        raw = image.getexif()
-        tags = {ExifTags.TAGS.get(key, str(key)): str(value)[:500] for key, value in raw.items()}
+def inspect_image_metadata_from_image(image: Image.Image) -> dict:
+    """Extract EXIF metadata observations from an already-open Pillow image (single-pass)."""
+    raw = image.getexif()
+    tags = {ExifTags.TAGS.get(key, str(key)): str(value)[:500] for key, value in raw.items()}
 
     observations = []
     software = tags.get("Software")
@@ -75,3 +75,9 @@ def inspect_image_metadata(content: bytes) -> dict:
             })
 
     return {"exif": tags, "observations": observations}
+
+
+def inspect_image_metadata(content: bytes) -> dict:
+    """Backward-compatible byte-based EXIF metadata inspector."""
+    with Image.open(BytesIO(content)) as image:
+        return inspect_image_metadata_from_image(image)

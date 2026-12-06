@@ -13,7 +13,8 @@ _pipeline_error: str | None = None
 _pipeline_lock = Lock()
 
 
-def detect_ai_image(content: bytes) -> dict:
+def detect_ai_image_from_image(rgb_image: Image.Image) -> dict:
+    """Run optional local AI-image classification directly on an already-decoded RGB Pillow image."""
     model_id = get_settings().VERISHADE_AI_MODEL_ID.strip()
     if not model_id:
         return {
@@ -44,8 +45,12 @@ def detect_ai_image(content: bytes) -> dict:
             }
 
         try:
-            with Image.open(BytesIO(content)) as image:
-                candidates = _pipeline(image.convert("RGB"), top_k=2)
+            rgb = rgb_image if rgb_image.mode == "RGB" else rgb_image.convert("RGB")
+            try:
+                candidates = _pipeline(rgb, top_k=2)
+            finally:
+                if rgb is not rgb_image:
+                    rgb.close()
         except Exception as exc:
             return {
                 "available": False,
@@ -66,3 +71,16 @@ def detect_ai_image(content: bytes) -> dict:
         "score_kind": "uncalibrated model output; not a probability",
         "reason": "A local model indicator was generated; it does not establish authenticity or manipulation." if top else "Model output did not contain the expected artificial/human labels.",
     }
+
+
+def detect_ai_image(content: bytes) -> dict:
+    """Backward-compatible byte-based optional AI-image classifier entrypoint."""
+    if not get_settings().VERISHADE_AI_MODEL_ID.strip():
+        return {
+            "available": False,
+            "status": "unavailable",
+            "model": None,
+            "reason": "No local AI-image model is configured. No AI-generation score was produced.",
+        }
+    with Image.open(BytesIO(content)) as image:
+        return detect_ai_image_from_image(image)

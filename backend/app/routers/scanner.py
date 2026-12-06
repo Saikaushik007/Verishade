@@ -19,6 +19,7 @@ from app.services.artifact_vault import (
     ALLOWED_ARTIFACT_KINDS,
     decode_data_uri,
     delete_investigation_artifacts,
+    encode_data_uri,
     list_artifact_descriptors,
     public_artifacts_map,
     resolve_visualizations_for_doc,
@@ -31,6 +32,7 @@ from app.services.audit_logger import record_audit_event
 from app.services.image_forensics import analyze_image
 from app.services.rate_limiter import enforce_rate_limit
 from app.services.retention_hold import ensure_investigation_not_under_hold
+from app.services.upload_stream import stream_upload_with_hashes
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -90,15 +92,10 @@ async def scan_file(
     uploaded_at = datetime.now(timezone.utc)
 
     start_time = time.time()
-    content = await file.read(max_upload_bytes + 1)
-    if not content:
-        raise HTTPException(status_code=400, detail="The uploaded file is empty")
-    if len(content) > max_upload_bytes:
-        raise HTTPException(status_code=413, detail="Files must be 25 MB or smaller")
-
-    # Calculate Hashes
-    from app.services.fingerprint import calculate_hashes
-    hashes = calculate_hashes(content)
+    content, hashes, _upload_size = await stream_upload_with_hashes(
+        file,
+        max_bytes=max_upload_bytes,
+    )
 
     # Extract Metadata
     from app.services.metadata import metadata_extractor
@@ -133,6 +130,7 @@ async def scan_file(
     observations = None
     correlation = {}
     artifact_hashes: dict[str, str | None] = {"preview_sha256": None, "ela_sha256": None}
+    raw_artifact_bytes: dict[str, bytes | None] | None = None
     if detected_type.startswith("image/"):
         # Scope local similarity strictly to the authenticated owner's investigations
         # so cross-user filenames and investigation IDs can never leak.
@@ -146,13 +144,18 @@ async def scan_file(
             raise_db_unavailable(exc)
         try:
             image_result = await run_in_threadpool(
-                analyze_image, content, hashes["sha256"], prior_records
+                analyze_image,
+                content,
+                hashes["sha256"],
+                prior_records,
+                include_data_uris=False,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=422, detail="Image forensic analysis failed safely") from exc
         observations = image_result.pop("findings")
+        raw_artifact_bytes = image_result.pop("artifact_bytes", None)
         artifact_hashes = image_result.get("artifact_hashes") or artifact_hashes
         metadata["forensics"] = image_result
 
@@ -201,7 +204,30 @@ async def scan_file(
             stored_refs_for_rollback.append(original_ref)
 
         forensics_block = metadata.get("forensics")
-        if isinstance(forensics_block, dict) and isinstance(forensics_block.get("visualizations"), dict):
+        if isinstance(raw_artifact_bytes, dict):
+            preview_raw = raw_artifact_bytes.get("preview")
+            ela_raw = raw_artifact_bytes.get("ela")
+            response_visualizations = {
+                "image_preview": encode_data_uri(preview_raw, "image/jpeg") if preview_raw else None,
+                "ela_heatmap": encode_data_uri(ela_raw, "image/png") if ela_raw else None,
+            }
+            if preview_raw:
+                preview_ref = await store_artifact(
+                    preview_raw,
+                    content_type="image/jpeg",
+                    artifact_kind="preview",
+                )
+                stored_artifacts["preview"] = preview_ref
+                stored_refs_for_rollback.append(preview_ref)
+            if ela_raw:
+                ela_ref = await store_artifact(
+                    ela_raw,
+                    content_type="image/png",
+                    artifact_kind="ela",
+                )
+                stored_artifacts["ela"] = ela_ref
+                stored_refs_for_rollback.append(ela_ref)
+        elif isinstance(forensics_block, dict) and isinstance(forensics_block.get("visualizations"), dict):
             viz_block = forensics_block.pop("visualizations")
             response_visualizations = dict(viz_block)
 

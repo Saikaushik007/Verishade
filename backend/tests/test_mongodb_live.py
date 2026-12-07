@@ -727,6 +727,217 @@ class LiveInfrastructureIntegrationTests(unittest.TestCase):
         ):
             asyncio.run(_verify_63c(vault_tmp))
 
+    def test_live_redis_stage6_3c3_wakeup_queue_roundtrip(self):
+        """Live Redis 7 verification of best-effort LPUSH -> BLPOP wake-up queue."""
+        require_live_redis = os.getenv("VERISHADE_REQUIRE_LIVE_REDIS", "").lower() in {"1", "true", "yes"}
+        from app.services.job_service import REDIS_JOB_WAKEUP_QUEUE
+        from app.services.worker_service import pop_redis_wakeup_job_id
+
+        async def _probe_and_roundtrip() -> str | None:
+            client = redis_client
+            prev = client.client
+            try:
+                if not await client.connect():
+                    return None
+                token_id = f"live-wakeup-{uuid.uuid4().hex[:10]}"
+                await client.client.lpush(REDIS_JOB_WAKEUP_QUEUE, token_id)
+                popped = await pop_redis_wakeup_job_id(client.client, timeout_seconds=2.0)
+                return popped if popped == token_id else f"mismatch:{popped}"
+            finally:
+                await client.close()
+                client.client = prev
+
+        res = asyncio.run(_probe_and_roundtrip())
+        if res is None:
+            if require_live_redis:
+                self.fail("VERISHADE_REQUIRE_LIVE_REDIS=1 is set, but Redis is not reachable.")
+            self.skipTest("Live Redis instance is not running on configured REDIS_URL.")
+        self.assertTrue(res.startswith("live-wakeup-"), f"Unexpected Redis wakeup result: {res}")
+
+    def test_live_mongodb_stage6_3c3_worker_claim_fencing_and_recovery(self):
+        """Live MongoDB 7 verification of concurrent worker claiming, C1 lease fencing, C6 shutdown release, and crash recovery."""
+        require_live_mongo = os.getenv("VERISHADE_REQUIRE_LIVE_MONGO", "").lower() in {"1", "true", "yes"}
+        test_db_name = f"verishade_live_63c3_{uuid.uuid4().hex[:10]}"
+
+        async def _probe_mongo() -> bool:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            probe_client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=800, connectTimeoutMS=800)
+            try:
+                res = await probe_client.admin.command("ping")
+                return bool(res.get("ok", 0))
+            except Exception:
+                return False
+            finally:
+                probe_client.close()
+
+        if not asyncio.run(_probe_mongo()):
+            if require_live_mongo:
+                self.fail("VERISHADE_REQUIRE_LIVE_MONGO=1 is set, but MongoDB is not reachable.")
+            self.skipTest("Live MongoDB service is not running locally; skipping live Stage 6.3C.3 worker verification.")
+
+        from datetime import datetime, timedelta, timezone
+        from app.db.indexes import ensure_security_indexes
+        from app.services.artifact_vault import store_staging_artifact
+        from app.services.job_service import activate_job_slot, reserve_active_job_slot
+        from app.services.worker_service import (
+            LeaseLostError,
+            assert_active_lease,
+            claim_next_job,
+            execute_claimed_job,
+            reclaim_expired_leases,
+            record_worker_heartbeat,
+            release_job_on_shutdown,
+            remove_worker_heartbeat,
+            renew_job_lease,
+        )
+
+        async def _verify_63c3() -> None:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=2000)
+            db = client[test_db_name]
+            now = datetime.now(timezone.utc)
+            try:
+                self.assertTrue(await ensure_security_indexes(db))
+
+                # Seed owner user + durable queued job
+                owner_id = str(uuid.uuid4())
+                await db.users.insert_one(
+                    {
+                        "_id": owner_id,
+                        "email": "worker-live@verishade.test",
+                        "email_normalized": "worker-live@verishade.test",
+                        "full_name": "Live Worker Owner",
+                        "role": "user",
+                        "is_active": True,
+                        "email_verified": True,
+                        "discovery_approved": False,
+                        "elevated_evidence_access": False,
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                )
+                job_id = str(uuid.uuid4())
+                planned_inv_id = str(uuid.uuid4())
+                img_bytes = _make_jpeg()
+                staging_ref = await store_staging_artifact(img_bytes, content_type="image/jpeg")
+                await reserve_active_job_slot(db, owner_id, max_active=5, slot_id=job_id)
+                await db.forensic_jobs.insert_one(
+                    {
+                        "_id": job_id,
+                        "job_type": "forensic_scan",
+                        "owner_id": owner_id,
+                        "case_id": None,
+                        "status": "queued",
+                        "stage": "queued",
+                        "filename": "live_worker.jpg",
+                        "suffix": ".jpg",
+                        "declared_content_type": "image/jpeg",
+                        "original_sha256": staging_ref["sha256"],
+                        "original_md5": "0" * 32,
+                        "original_size_bytes": len(img_bytes),
+                        "staging_ref": staging_ref,
+                        "attempt": 0,
+                        "max_attempts": 3,
+                        "next_retry_at": now,
+                        "worker_id": None,
+                        "lease_token": None,
+                        "lease_generation": 0,
+                        "lease_expires_at": None,
+                        "planned_investigation_id": planned_inv_id,
+                        "result_investigation_id": None,
+                        "completion_checkpoints": {
+                            "analysis_persisted": False,
+                            "case_history_recorded": False,
+                            "audit_recorded": False,
+                            "staging_cleaned": False,
+                        },
+                        "error": None,
+                        "request_id": "req-live-worker",
+                        "created_at": now,
+                        "started_at": None,
+                        "updated_at": now,
+                        "completed_at": None,
+                        "expires_at": None,
+                    }
+                )
+                await activate_job_slot(db, owner_id, job_id)
+
+                # 1. 6 workers compete concurrently on live MongoDB 7 -> exactly 1 winner
+                claims = await asyncio.gather(*[claim_next_job(db, f"live-w-{i}") for i in range(6)])
+                winners = [c for c in claims if c is not None]
+                self.assertEqual(len(winners), 1)
+                claimed = winners[0]
+                w_id = claimed["worker_id"]
+                w_tok = claimed["lease_token"]
+                w_gen = claimed["lease_generation"]
+
+                # 2. C1 lease renewal succeeds for owner, fails for other worker
+                self.assertTrue(
+                    await renew_job_lease(db, job_id=job_id, worker_id=w_id, lease_token=w_tok, lease_generation=w_gen)
+                )
+                self.assertFalse(
+                    await renew_job_lease(db, job_id=job_id, worker_id="other-w", lease_token=w_tok, lease_generation=w_gen)
+                )
+
+                # 3. C6 graceful shutdown bumps lease_generation & fences out old worker
+                self.assertTrue(
+                    await release_job_on_shutdown(db, job_id=job_id, worker_id=w_id, lease_token=w_tok, lease_generation=w_gen)
+                )
+                with self.assertRaises(LeaseLostError):
+                    await assert_active_lease(db, job_id=job_id, worker_id=w_id, lease_token=w_tok, lease_generation=w_gen)
+
+                # 4. Reclaim & execute to completion on live MongoDB 7
+                claimed_2 = await claim_next_job(db, "live-w-final", now=datetime.now(timezone.utc) + timedelta(seconds=2))
+                self.assertIsNotNone(claimed_2)
+                self.assertGreater(claimed_2["lease_generation"], w_gen)
+
+                # Simulate lease expiry + concurrent dual-sweeper recovery on live MongoDB 7
+                await db.forensic_jobs.update_one(
+                    {"_id": job_id},
+                    {"$set": {"lease_expires_at": now - timedelta(seconds=10)}},
+                )
+                sweep_a, sweep_b = await asyncio.gather(
+                    reclaim_expired_leases(db, jitter_fn=lambda lo, hi: 0.1),
+                    reclaim_expired_leases(db, jitter_fn=lambda lo, hi: 0.1),
+                )
+                self.assertEqual(sweep_a["requeued"] + sweep_b["requeued"], 1)
+
+                claimed_3 = await claim_next_job(db, "live-w-exec", now=datetime.now(timezone.utc) + timedelta(seconds=5))
+                self.assertIsNotNone(claimed_3)
+                outcome = await execute_claimed_job(db, claimed_3, worker_id="live-w-exec")
+                self.assertEqual(outcome, "completed")
+
+                final_job = await db.forensic_jobs.find_one({"_id": job_id})
+                self.assertEqual(final_job["status"], "completed")
+                self.assertEqual(final_job["result_investigation_id"], planned_inv_id)
+                self.assertIsNone(final_job["staging_ref"])
+                self.assertIsNotNone(await db.analyses.find_one({"_id": planned_inv_id}))
+                self.assertEqual(len((await db.user_job_quotas.find_one({"_id": owner_id}))["slots"]), 0)
+
+                # 5. Heartbeat upsert & cleanup
+                await record_worker_heartbeat(db, "live-w-exec", active_jobs=0, concurrency=2)
+                self.assertIsNotNone(await db.worker_heartbeats.find_one({"_id": "live-w-exec"}))
+                await remove_worker_heartbeat(db, "live-w-exec")
+                self.assertIsNone(await db.worker_heartbeats.find_one({"_id": "live-w-exec"}))
+            finally:
+                await client.drop_database(test_db_name)
+                client.close()
+
+        with tempfile.TemporaryDirectory(prefix="verishade_live_63c3_vault_") as vault_tmp, patch.dict(
+            os.environ,
+            {
+                "VERISHADE_VAULT_BACKEND": "local",
+                "VERISHADE_VAULT_LOCAL_DIR": vault_tmp,
+                "VERISHADE_RETAIN_ORIGINALS": "false",
+            },
+            clear=False,
+        ):
+            asyncio.run(_verify_63c3())
+
 
 if __name__ == "__main__":
     unittest.main()

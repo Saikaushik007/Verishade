@@ -48,6 +48,15 @@ from app.services.artifact_vault import (
     migrate_legacy_investigation_artifacts,
 )
 from app.services.audit_logger import record_audit_event
+from app.services.pagination import (
+    apply_keyset_filter,
+    build_descending_keyset_clause,
+    compute_filter_fingerprint,
+    decode_cursor,
+    encode_cursor,
+    format_sort_spec,
+    set_next_cursor_header,
+)
 from app.services.password_recovery import complete_password_reset, initiate_password_recovery
 from app.services.rate_limiter import enforce_rate_limit
 from app.services.telemetry import operational_metrics
@@ -619,19 +628,56 @@ async def admin_revoke_user_sessions(
 
 @admin_router.get("/audit-logs", response_model=list[AuditLogEntry])
 async def admin_list_audit_logs(
+    response: Response,
     limit: int = 100,
     action: str | None = None,
-    _admin: UserPublic = Depends(require_admin),
+    cursor: str | None = None,
+    admin: UserPublic = Depends(require_admin),
 ):
     db = await mongodb.require_db()
     limit = max(1, min(limit, 300))
-    query = {"action": action} if action else {}
+    cleaned_action = action.strip()[:120] if isinstance(action, str) and action.strip() else None
+    base_query: dict[str, object] = {"action": cleaned_action} if cleaned_action else {}
+
+    sort_fields = [("timestamp", -1), ("_id", -1)]
+    sort_spec = format_sort_spec(sort_fields)
+    flt = compute_filter_fingerprint({"action": cleaned_action})
+
+    query: dict[str, object] = base_query
+    if cursor is not None:
+        decoded = decode_cursor(
+            cursor,
+            user_id=admin.id,
+            endpoint="audit_logs",
+            filter_fingerprint=flt,
+            sort_spec=sort_spec,
+        )
+        query = apply_keyset_filter(
+            base_query,
+            build_descending_keyset_clause("timestamp", decoded),
+        )
+
     try:
-        cursor = db.audit_logs.find(query).sort("timestamp", -1).limit(limit)
-        docs = await cursor.to_list(length=limit)
+        db_cursor = db.audit_logs.find(query).sort(sort_fields).limit(limit + 1)
+        docs = await db_cursor.to_list(length=limit + 1)
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
-    return [AuditLogEntry(**doc) for doc in docs]
+
+    has_more = len(docs) > limit
+    page_docs = docs[:limit]
+    if has_more and page_docs:
+        last_doc = page_docs[-1]
+        next_cursor = encode_cursor(
+            user_id=admin.id,
+            endpoint="audit_logs",
+            filter_fingerprint=flt,
+            sort_spec=sort_spec,
+            timestamp=last_doc["timestamp"],
+            record_id=str(last_doc["_id"]),
+        )
+        set_next_cursor_header(response, next_cursor)
+
+    return [AuditLogEntry(**doc) for doc in page_docs]
 
 
 @admin_router.get("/telemetry")
@@ -692,7 +738,9 @@ async def admin_operational_telemetry(
 @admin_router.get("/quarantine")
 async def admin_list_quarantined_legacy_records(
     request: Request,
+    response: Response,
     limit: int = 100,
+    cursor: str | None = None,
     admin: UserPublic = Depends(require_admin),
 ):
     if not admin.elevated_evidence_access:
@@ -702,10 +750,30 @@ async def admin_list_quarantined_legacy_records(
         )
     db = await mongodb.require_db()
     limit = max(1, min(limit, 200))
+    base_query: dict[str, object] = {"owner_id": None}
+    sort_fields = [("upload_timestamp", -1), ("_id", -1)]
+    sort_spec = format_sort_spec(sort_fields)
+    flt = compute_filter_fingerprint({"quarantine": True})
+
+    query: dict[str, object] = base_query
+    if cursor is not None:
+        decoded = decode_cursor(
+            cursor,
+            user_id=admin.id,
+            endpoint="quarantine",
+            filter_fingerprint=flt,
+            sort_spec=sort_spec,
+            allow_legacy_id=True,
+        )
+        query = apply_keyset_filter(
+            base_query,
+            build_descending_keyset_clause("upload_timestamp", decoded),
+        )
+
     try:
-        cursor = (
+        db_cursor = (
             db.analyses.find(
-                {"owner_id": None},
+                query,
                 {
                     "_id": 1,
                     "filename": 1,
@@ -715,12 +783,27 @@ async def admin_list_quarantined_legacy_records(
                     "trust_score": 1,
                 },
             )
-            .sort("upload_timestamp", -1)
-            .limit(limit)
+            .sort(sort_fields)
+            .limit(limit + 1)
         )
-        items = await cursor.to_list(length=limit)
+        docs = await db_cursor.to_list(length=limit + 1)
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
+
+    has_more = len(docs) > limit
+    items = docs[:limit]
+    if has_more and items:
+        last_doc = items[-1]
+        next_cursor = encode_cursor(
+            user_id=admin.id,
+            endpoint="quarantine",
+            filter_fingerprint=flt,
+            sort_spec=sort_spec,
+            timestamp=last_doc["upload_timestamp"],
+            record_id=str(last_doc["_id"]),
+            allow_legacy_id=True,
+        )
+        set_next_cursor_header(response, next_cursor)
 
     await record_audit_event(
         action="admin.quarantine_list",

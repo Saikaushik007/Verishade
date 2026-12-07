@@ -30,12 +30,28 @@ from app.services.artifact_vault import (
 )
 from app.services.audit_logger import record_audit_event
 from app.services.image_forensics import analyze_image
+from app.services.pagination import (
+    apply_keyset_filter,
+    build_descending_keyset_clause,
+    compute_filter_fingerprint,
+    decode_cursor,
+    encode_cursor,
+    format_sort_spec,
+    set_next_cursor_header,
+)
 from app.services.rate_limiter import enforce_rate_limit
 from app.services.retention_hold import ensure_investigation_not_under_hold
 from app.services.upload_stream import stream_upload_with_hashes
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+SUPPORTED_IMAGE_MIME_TYPES: tuple[str, ...] = (
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+)
 
 
 @router.post("/scan", response_model=AnalysisResult)
@@ -136,9 +152,9 @@ async def scan_file(
         # so cross-user filenames and investigation IDs can never leak.
         try:
             cursor = db.analyses.find(
-                {"owner_id": user.id, "file_type": {"$regex": "^image/"}},
+                {"owner_id": user.id, "file_type": {"$in": list(SUPPORTED_IMAGE_MIME_TYPES)}},
                 {"_id": 1, "filename": 1, "metadata.hashes.sha256": 1, "metadata.forensics.perceptual_hash": 1},
-            ).sort("upload_timestamp", -1).limit(300)
+            ).sort([("upload_timestamp", -1), ("_id", -1)]).limit(300)
             prior_records = await cursor.to_list(length=300)
         except DB_EXCEPTIONS as exc:
             raise_db_unavailable(exc)
@@ -377,19 +393,44 @@ async def get_scan_result(
 
 @router.get("/scans", response_model=list[AnalysisResult])
 async def list_scans(
+    response: Response,
     limit: int = 10,
     case_id: str | None = None,
+    cursor: str | None = None,
     user: UserPublic = Depends(get_current_user),
 ):
     db = await mongodb.require_db()
     limit = max(1, min(limit, 100))
-    query: dict[str, object] = {"owner_id": user.id}
+    base_query: dict[str, object] = {"owner_id": user.id}
+    cleaned_case_id: str | None = None
     if case_id is not None:
         cleaned = case_id.strip()[:120]
-        query["case_id"] = cleaned if cleaned else None
+        cleaned_case_id = cleaned if cleaned else None
+        base_query["case_id"] = cleaned_case_id
+
+    sort_fields = [("upload_timestamp", -1), ("_id", -1)]
+    sort_spec = format_sort_spec(sort_fields)
+    flt = compute_filter_fingerprint(
+        {"case_id_filter_set": case_id is not None, "case_id": cleaned_case_id}
+    )
+
+    query: dict[str, object] = base_query
+    if cursor is not None:
+        decoded = decode_cursor(
+            cursor,
+            user_id=user.id,
+            endpoint="scans",
+            filter_fingerprint=flt,
+            sort_spec=sort_spec,
+            allow_legacy_id=True,
+        )
+        query = apply_keyset_filter(
+            base_query,
+            build_descending_keyset_clause("upload_timestamp", decoded),
+        )
 
     try:
-        cursor = db.analyses.find(query, {
+        db_cursor = db.analyses.find(query, {
             "metadata.forensics.visualizations": 0,
             "provenance.assertions": 0,
             "provenance.validation_entries": 0,
@@ -398,11 +439,27 @@ async def list_scans(
             "discovery.timeline": 0,
             "discovery.context_analysis": 0,
             "discovery.cross_source_correlation": 0,
-        }).sort("upload_timestamp", -1).limit(limit)
-        docs = await cursor.to_list(length=limit)
+        }).sort(sort_fields).limit(limit + 1)
+        docs = await db_cursor.to_list(length=limit + 1)
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
-    return [AnalysisResult(**sanitize_analysis_doc_for_response(doc)) for doc in docs]
+
+    has_more = len(docs) > limit
+    page_docs = docs[:limit]
+    if has_more and page_docs:
+        last_doc = page_docs[-1]
+        next_cursor = encode_cursor(
+            user_id=user.id,
+            endpoint="scans",
+            filter_fingerprint=flt,
+            sort_spec=sort_spec,
+            timestamp=last_doc["upload_timestamp"],
+            record_id=str(last_doc["_id"]),
+            allow_legacy_id=True,
+        )
+        set_next_cursor_header(response, next_cursor)
+
+    return [AnalysisResult(**sanitize_analysis_doc_for_response(doc)) for doc in page_docs]
 
 
 @router.delete("/scan/{scan_id}")

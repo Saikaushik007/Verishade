@@ -34,7 +34,9 @@ class _Cursor:
         self.items = list(items)
 
     def sort(self, field, direction=-1):
-        self.items.sort(key=lambda d: str(d.get(field, "")), reverse=(direction < 0))
+        specs = list(field) if isinstance(field, list) else [(field, direction)]
+        for key, spec_dir in reversed(specs):
+            self.items.sort(key=lambda d, k=key: str(d.get(k, "")), reverse=(spec_dir < 0))
         return self
 
     def limit(self, count):

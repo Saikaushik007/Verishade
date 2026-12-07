@@ -51,10 +51,40 @@ async def ensure_security_indexes(db: Any) -> bool:
             [("owner_id", ASCENDING), ("case_id", ASCENDING)],
             name="ix_analyses_owner_case",
         )
+        # Stage 6.3B additive compound & partial indexes (existing Phase 5 indexes preserved)
+        await db.analyses.create_index(
+            [("owner_id", ASCENDING), ("upload_timestamp", DESCENDING), ("_id", DESCENDING)],
+            name="ix_analyses_owner_uploaded_id",
+        )
+        await db.analyses.create_index(
+            [
+                ("owner_id", ASCENDING),
+                ("case_id", ASCENDING),
+                ("upload_timestamp", DESCENDING),
+                ("_id", DESCENDING),
+            ],
+            name="ix_analyses_owner_case_uploaded_id",
+        )
+        await db.analyses.create_index(
+            [
+                ("owner_id", ASCENDING),
+                ("upload_timestamp", DESCENDING),
+                ("_id", DESCENDING),
+                ("file_type", ASCENDING),
+            ],
+            name="ix_analyses_owner_images_uploaded",
+            partialFilterExpression={
+                "file_type": {"$in": ["image/jpeg", "image/png", "image/webp", "image/gif"]}
+            },
+        )
 
         await db.cases.create_index(
             [("owner_id", ASCENDING), ("updated_at", DESCENDING)],
             name="ix_cases_owner_updated",
+        )
+        await db.cases.create_index(
+            [("owner_id", ASCENDING), ("updated_at", DESCENDING), ("_id", DESCENDING)],
+            name="ix_cases_owner_updated_id",
         )
 
         await db.audit_logs.create_index(
@@ -62,10 +92,18 @@ async def ensure_security_indexes(db: Any) -> bool:
             name="ix_audit_logs_timestamp",
         )
         await db.audit_logs.create_index(
+            [("timestamp", DESCENDING), ("_id", DESCENDING)],
+            name="ix_audit_logs_timestamp_id",
+        )
+        await db.audit_logs.create_index(
+            [("action", ASCENDING), ("timestamp", DESCENDING), ("_id", DESCENDING)],
+            name="ix_audit_logs_action_timestamp_id",
+        )
+        await db.audit_logs.create_index(
             [("actor_id", ASCENDING), ("timestamp", DESCENDING)],
             name="ix_audit_logs_actor_timestamp",
         )
-        logger.info("MongoDB Phase 5 security indexes verified.")
+        logger.info("MongoDB Phase 5 + Stage 6.3B indexes verified.")
         return True
     except Exception as exc:
         logger.warning("Could not ensure MongoDB indexes at startup (%s).", type(exc).__name__)

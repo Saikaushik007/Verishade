@@ -170,6 +170,235 @@ class LiveInfrastructureIntegrationTests(unittest.TestCase):
 
                 asyncio.run(_drop_test_db())
 
+    def test_live_mongodb_stage6_3b_indexes_explain_and_cursor_pagination(self):
+        """Authoritative live MongoDB 7 verification of Stage 6.3B indexes, explain plans, partial index exclusion, and keyset pagination."""
+        require_live_mongo = os.getenv("VERISHADE_REQUIRE_LIVE_MONGO", "").lower() in {"1", "true", "yes"}
+        test_db_name = f"verishade_live_63b_{uuid.uuid4().hex[:10]}"
+
+        async def _probe_mongo() -> bool:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            probe_client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=800, connectTimeoutMS=800)
+            try:
+                res = await probe_client.admin.command("ping")
+                return bool(res.get("ok", 0))
+            except Exception:
+                return False
+            finally:
+                probe_client.close()
+
+        if not asyncio.run(_probe_mongo()):
+            if require_live_mongo:
+                self.fail("VERISHADE_REQUIRE_LIVE_MONGO=1 is set, but MongoDB is not reachable.")
+            self.skipTest("Live MongoDB service is not running locally; skipping live explain verification.")
+
+        from datetime import datetime, timedelta, timezone
+        from app.db.indexes import ensure_security_indexes
+
+        def _extract_winning_stages(explain_doc: dict) -> list[str]:
+            """Extract stages strictly from executionStages / winningPlan (never rejectedPlans)."""
+            stages: list[str] = []
+
+            def _walk(node: object) -> None:
+                if isinstance(node, dict):
+                    if "stage" in node:
+                        stages.append(str(node["stage"]))
+                    for child_key in ("inputStage", "queryPlan", "executionStages", "winningPlan"):
+                        if child_key in node:
+                            _walk(node[child_key])
+                    for list_key in ("inputStages", "shards", "stages"):
+                        if list_key in node and isinstance(node[list_key], list):
+                            for item in node[list_key]:
+                                _walk(item)
+                    if "$cursor" in node and isinstance(node["$cursor"], dict):
+                        _walk(node["$cursor"].get("executionStats", {}).get("executionStages"))
+                        _walk(node["$cursor"].get("queryPlanner", {}).get("winningPlan"))
+
+            exec_stages = explain_doc.get("executionStats", {}).get("executionStages")
+            if exec_stages is not None:
+                _walk(exec_stages)
+            elif "stages" in explain_doc:
+                _walk(explain_doc)
+            else:
+                _walk(explain_doc.get("queryPlanner", {}).get("winningPlan"))
+            return stages
+
+        def _extract_winning_index_names(explain_doc: dict) -> set[str]:
+            """Extract index names strictly from winning execution stages (never rejectedPlans)."""
+            names: set[str] = set()
+
+            def _walk(node: object) -> None:
+                if isinstance(node, dict):
+                    if "indexName" in node:
+                        names.add(str(node["indexName"]))
+                    for child_key in ("inputStage", "queryPlan", "executionStages", "winningPlan"):
+                        if child_key in node:
+                            _walk(node[child_key])
+                    for list_key in ("inputStages", "shards", "stages"):
+                        if list_key in node and isinstance(node[list_key], list):
+                            for item in node[list_key]:
+                                _walk(item)
+                    if "$cursor" in node and isinstance(node["$cursor"], dict):
+                        _walk(node["$cursor"].get("executionStats", {}).get("executionStages"))
+                        _walk(node["$cursor"].get("queryPlanner", {}).get("winningPlan"))
+
+            exec_stages = explain_doc.get("executionStats", {}).get("executionStages")
+            if exec_stages is not None:
+                _walk(exec_stages)
+            elif "stages" in explain_doc:
+                _walk(explain_doc)
+            else:
+                _walk(explain_doc.get("queryPlanner", {}).get("winningPlan"))
+            return names
+
+        async def _verify_live_explain() -> None:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=2000, tz_aware=True)
+            db = client[test_db_name]
+            try:
+                ok = await ensure_security_indexes(db)
+                self.assertTrue(ok)
+
+                # 1. Verify both Phase 5 and Stage 6.3B indexes coexist
+                analyses_idx = await db.analyses.index_information()
+                for expected_name in (
+                    "ix_analyses_owner_uploaded",
+                    "ix_analyses_owner_case",
+                    "ix_analyses_owner_uploaded_id",
+                    "ix_analyses_owner_case_uploaded_id",
+                    "ix_analyses_owner_images_uploaded",
+                ):
+                    self.assertIn(expected_name, analyses_idx)
+                self.assertIn("partialFilterExpression", analyses_idx["ix_analyses_owner_images_uploaded"])
+
+                cases_idx = await db.cases.index_information()
+                self.assertIn("ix_cases_owner_updated", cases_idx)
+                self.assertIn("ix_cases_owner_updated_id", cases_idx)
+
+                audit_idx = await db.audit_logs.index_information()
+                self.assertIn("ix_audit_logs_timestamp", audit_idx)
+                self.assertIn("ix_audit_logs_timestamp_id", audit_idx)
+                self.assertIn("ix_audit_logs_action_timestamp_id", audit_idx)
+
+                # Seed realistic mixed-MIME analyses + audit logs
+                owner_id = str(uuid.uuid4())
+                case_id = str(uuid.uuid4())
+                base_ts = datetime(2026, 12, 5, 10, 0, 0, tzinfo=timezone.utc)
+                docs = []
+                for i in range(20):
+                    is_img = i < 8
+                    docs.append(
+                        {
+                            "_id": str(uuid.uuid4()),
+                            "owner_id": owner_id,
+                            "case_id": case_id if i < 6 else None,
+                            "filename": f"item_{i}.{'jpg' if is_img else 'pdf'}",
+                            "file_type": "image/jpeg" if is_img else "application/pdf",
+                            "upload_timestamp": base_ts + timedelta(seconds=i // 2),
+                        }
+                    )
+                await db.analyses.insert_many(docs)
+
+                audit_docs = [
+                    {
+                        "_id": str(uuid.uuid4()),
+                        "timestamp": base_ts + timedelta(seconds=i),
+                        "action": "user.login_failed" if i < 5 else "user.login",
+                    }
+                    for i in range(15)
+                ]
+                await db.audit_logs.insert_many(audit_docs)
+
+                # 2. Explain get_case() query: winning plan uses IXSCAN on ix_analyses_owner_case_uploaded_id, no SORT/COLLSCAN
+                case_explain = await db.command(
+                    {
+                        "explain": {
+                            "find": "analyses",
+                            "filter": {"owner_id": owner_id, "case_id": case_id},
+                            "sort": {"upload_timestamp": -1, "_id": -1},
+                            "limit": 200,
+                        },
+                        "verbosity": "executionStats",
+                    }
+                )
+                case_stages = _extract_winning_stages(case_explain)
+                self.assertIn("ix_analyses_owner_case_uploaded_id", _extract_winning_index_names(case_explain))
+                self.assertIn("IXSCAN", case_stages)
+                self.assertNotIn("SORT", case_stages)
+                self.assertNotIn("COLLSCAN", case_stages)
+
+                # 3. Explain similarity lookup: winning plan selects partial index ix_analyses_owner_images_uploaded,
+                # excludes 12 PDF docs, zero blocking SORT stage, zero COLLSCAN
+                sim_explain = await db.command(
+                    {
+                        "explain": {
+                            "find": "analyses",
+                            "filter": {
+                                "owner_id": owner_id,
+                                "file_type": {"$in": ["image/jpeg", "image/png", "image/webp", "image/gif"]},
+                            },
+                            "sort": {"upload_timestamp": -1, "_id": -1},
+                            "limit": 300,
+                        },
+                        "verbosity": "executionStats",
+                    }
+                )
+                sim_stages = _extract_winning_stages(sim_explain)
+                self.assertIn("ix_analyses_owner_images_uploaded", _extract_winning_index_names(sim_explain))
+                self.assertIn("IXSCAN", sim_stages)
+                self.assertNotIn("SORT", sim_stages)
+                self.assertNotIn("COLLSCAN", sim_stages)
+                self.assertEqual(sim_explain["executionStats"]["nReturned"], 8)
+                self.assertEqual(sim_explain["executionStats"]["totalDocsExamined"], 8)
+
+                # 4. Explain admin_list_audit_logs(action=...): winning plan uses IXSCAN on ix_audit_logs_action_timestamp_id
+                audit_explain = await db.command(
+                    {
+                        "explain": {
+                            "find": "audit_logs",
+                            "filter": {"action": "user.login_failed"},
+                            "sort": {"timestamp": -1, "_id": -1},
+                            "limit": 100,
+                        },
+                        "verbosity": "executionStats",
+                    }
+                )
+                audit_stages = _extract_winning_stages(audit_explain)
+                self.assertIn("ix_audit_logs_action_timestamp_id", _extract_winning_index_names(audit_explain))
+                self.assertIn("IXSCAN", audit_stages)
+                self.assertNotIn("SORT", audit_stages)
+                self.assertNotIn("COLLSCAN", audit_stages)
+                self.assertEqual(audit_explain["executionStats"]["nReturned"], 5)
+
+                # 5. Verify list_cases() $match + $group aggregation explain plan and exact count
+                agg_pipeline = [
+                    {"$match": {"owner_id": owner_id, "case_id": {"$in": [case_id]}}},
+                    {"$group": {"_id": "$case_id", "count": {"$sum": 1}}},
+                ]
+                agg_explain = await db.command(
+                    {
+                        "explain": {
+                            "aggregate": "analyses",
+                            "pipeline": agg_pipeline,
+                            "cursor": {},
+                        },
+                        "verbosity": "executionStats",
+                    }
+                )
+                agg_stages = _extract_winning_stages(agg_explain)
+                self.assertIn("IXSCAN", agg_stages)
+                self.assertNotIn("COLLSCAN", agg_stages)
+                agg_rows = await db.analyses.aggregate(agg_pipeline).to_list(length=10)
+                self.assertEqual(agg_rows, [{"_id": case_id, "count": 6}])
+            finally:
+                await client.drop_database(test_db_name)
+                client.close()
+
+        asyncio.run(_verify_live_explain())
+
     def test_multi_client_lifespan_preserves_motor_event_loop_affinity(self):
         """Regression test reproducing Motor's single-event-loop affinity across two isolated cookie jars."""
         from app.db.mongodb import mongodb

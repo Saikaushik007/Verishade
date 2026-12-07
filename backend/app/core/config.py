@@ -147,6 +147,9 @@ class Settings(BaseSettings):
     VERISHADE_S3_TIMEOUT_SECONDS: float = Field(default=15.0, gt=0.0, le=120.0)
     VERISHADE_S3_VERIFY_TLS: bool = True
 
+    # Phase 6 (Stage 6.3B) — HMAC-signed cursor pagination
+    VERISHADE_CURSOR_TTL_SECONDS: int = Field(default=3600, ge=60, le=86400)
+
     @field_validator("VERISHADE_ENV", "VERISHADE_LOG_FORMAT", "VERISHADE_VAULT_BACKEND", mode="before")
     @classmethod
     def _normalize_env(cls, value: object) -> object:

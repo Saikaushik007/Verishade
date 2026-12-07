@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from app.core.security import utc_now
 from app.db.mongodb import DB_EXCEPTIONS, mongodb, raise_db_unavailable
@@ -19,6 +19,15 @@ from app.models.case import (
 from app.models.security import UserPublic
 from app.routers.auth import get_current_user
 from app.services.audit_logger import record_audit_event
+from app.services.pagination import (
+    apply_keyset_filter,
+    build_descending_keyset_clause,
+    compute_filter_fingerprint,
+    decode_cursor,
+    encode_cursor,
+    format_sort_spec,
+    set_next_cursor_header,
+)
 from app.services.retention_hold import (
     case_has_active_hold,
     ensure_case_not_under_hold,
@@ -88,13 +97,20 @@ async def _get_owned_case(case_id: str, user: UserPublic, request: Request) -> d
     return case_doc
 
 
-async def _count_case_investigations(db: Any, owner_id: str, case_id: str) -> int:
-    cursor = db.analyses.find(
-        {"owner_id": owner_id, "case_id": case_id},
-        {"_id": 1},
-    ).limit(500)
-    items = await cursor.to_list(length=500)
-    return len(items)
+async def _count_investigations_by_case_ids(
+    db: Any,
+    owner_id: str,
+    case_ids: list[str],
+) -> dict[str, int]:
+    """Count owned investigations per case in a single MongoDB $match+$group aggregation."""
+    if not case_ids:
+        return {}
+    pipeline = [
+        {"$match": {"owner_id": owner_id, "case_id": {"$in": case_ids}}},
+        {"$group": {"_id": "$case_id", "count": {"$sum": 1}}},
+    ]
+    rows = await db.analyses.aggregate(pipeline).to_list(length=len(case_ids))
+    return {str(row["_id"]): int(row.get("count", 0)) for row in rows if row.get("_id") is not None}
 
 
 @router.post("", response_model=CaseDetail, status_code=status.HTTP_201_CREATED)
@@ -140,26 +156,62 @@ async def create_case(
 
 @router.get("", response_model=list[CaseSummary])
 async def list_cases(
+    response: Response,
     include_archived: bool = False,
     limit: int = 100,
+    cursor: str | None = None,
     user: UserPublic = Depends(get_current_user),
 ):
     db = await mongodb.require_db()
     limit = max(1, min(limit, 200))
-    query: dict[str, Any] = {"owner_id": user.id}
+    base_query: dict[str, Any] = {"owner_id": user.id}
     if not include_archived:
-        query["status"] = {"$ne": "archived"}
+        base_query["status"] = {"$ne": "archived"}
+
+    sort_fields = [("updated_at", -1), ("_id", -1)]
+    sort_spec = format_sort_spec(sort_fields)
+    flt = compute_filter_fingerprint({"include_archived": bool(include_archived)})
+
+    query = base_query
+    if cursor is not None:
+        decoded = decode_cursor(
+            cursor,
+            user_id=user.id,
+            endpoint="cases",
+            filter_fingerprint=flt,
+            sort_spec=sort_spec,
+        )
+        query = apply_keyset_filter(
+            base_query,
+            build_descending_keyset_clause("updated_at", decoded),
+        )
 
     try:
-        cursor = db.cases.find(query, {"history": 0}).sort("updated_at", -1).limit(limit)
-        docs = await cursor.to_list(length=limit)
-        summaries: list[CaseSummary] = []
-        for doc in docs:
-            count = await _count_case_investigations(db, user.id, str(doc["_id"]))
-            summaries.append(CaseSummary(**doc, investigation_count=count))
+        db_cursor = db.cases.find(query, {"history": 0}).sort(sort_fields).limit(limit + 1)
+        docs = await db_cursor.to_list(length=limit + 1)
+        has_more = len(docs) > limit
+        page_docs = docs[:limit]
+        case_ids = [str(doc["_id"]) for doc in page_docs]
+        counts_by_case = await _count_investigations_by_case_ids(db, user.id, case_ids)
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
-    return summaries
+
+    if has_more and page_docs:
+        last_doc = page_docs[-1]
+        next_cursor = encode_cursor(
+            user_id=user.id,
+            endpoint="cases",
+            filter_fingerprint=flt,
+            sort_spec=sort_spec,
+            timestamp=last_doc["updated_at"],
+            record_id=str(last_doc["_id"]),
+        )
+        set_next_cursor_header(response, next_cursor)
+
+    return [
+        CaseSummary(**doc, investigation_count=counts_by_case.get(str(doc["_id"]), 0))
+        for doc in page_docs
+    ]
 
 
 @router.get("/{case_id}", response_model=CaseDetail)
@@ -176,7 +228,7 @@ async def get_case(
                 {"owner_id": user.id, "case_id": case_id},
                 _SCAN_SUMMARY_PROJECTION,
             )
-            .sort("upload_timestamp", -1)
+            .sort([("upload_timestamp", -1), ("_id", -1)])
             .limit(200)
         )
         investigations = await cursor.to_list(length=200)
@@ -464,7 +516,7 @@ async def apply_case_retention_hold(
                 {"owner_id": case_doc.get("owner_id"), "case_id": case_id},
                 _SCAN_SUMMARY_PROJECTION,
             )
-            .sort("upload_timestamp", -1)
+            .sort([("upload_timestamp", -1), ("_id", -1)])
             .limit(200)
         )
         investigations = await cursor.to_list(length=200)
@@ -592,7 +644,7 @@ async def release_case_retention_hold(
                 {"owner_id": case_doc.get("owner_id"), "case_id": case_id},
                 _SCAN_SUMMARY_PROJECTION,
             )
-            .sort("upload_timestamp", -1)
+            .sort([("upload_timestamp", -1), ("_id", -1)])
             .limit(200)
         )
         investigations = await cursor.to_list(length=200)

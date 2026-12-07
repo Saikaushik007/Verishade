@@ -48,6 +48,7 @@ from app.services.artifact_vault import (
     migrate_legacy_investigation_artifacts,
 )
 from app.services.audit_logger import record_audit_event
+from app.services.job_service import get_async_pipeline_status
 from app.services.pagination import (
     apply_keyset_filter,
     build_descending_keyset_clause,
@@ -694,6 +695,7 @@ async def admin_operational_telemetry(
         vault_ok = False
     redis_required = cfg.is_production
     healthy = mongo_ok and vault_ok and (redis_ok or not redis_required)
+    async_jobs_status = await get_async_pipeline_status(mongodb.db if mongo_ok else None)
 
     return {
         "status": "healthy" if healthy else "degraded",
@@ -720,6 +722,7 @@ async def admin_operational_telemetry(
                 "required": True,
             },
         },
+        "async_jobs": async_jobs_status,
         "security_posture": {
             "log_format": cfg.VERISHADE_LOG_FORMAT,
             "log_level": cfg.VERISHADE_LOG_LEVEL,

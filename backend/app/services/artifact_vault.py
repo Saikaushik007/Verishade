@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import copy
+from datetime import datetime, timedelta, timezone
 import hmac
 import logging
 from typing import Any, Literal
@@ -15,6 +16,7 @@ from app.core.config import get_settings
 from app.models.security import UserPublic
 from app.services.audit_logger import record_audit_event
 from app.services.storage import (
+    ArtifactIntegrityError,
     ArtifactNotFoundError,
     EvidenceStorageBackend,
     InvalidStorageKeyError,
@@ -26,6 +28,8 @@ from app.services.storage import (
     VaultStorageError,
     compute_sha256_hex,
     generate_opaque_storage_key,
+    validate_sha256_hex,
+    validate_storage_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -136,6 +140,206 @@ async def store_artifact(
         },
     )
     return ref.to_dict()
+
+
+async def store_staging_artifact(
+    data: bytes,
+    *,
+    content_type: str,
+    backend: EvidenceStorageBackend | None = None,
+) -> dict[str, Any]:
+    """Persist temporary job-staging bytes into the vault under an opaque key.
+
+    Staging artifacts are strictly internal to the durable job pipeline and are
+    never exposed through public ALLOWED_ARTIFACT_KINDS download endpoints.
+    """
+    active_backend = backend or get_storage_backend()
+    storage_key = generate_opaque_storage_key()
+    try:
+        ref = await active_backend.put_bytes(
+            storage_key,
+            data,
+            content_type=content_type or "application/octet-stream",
+        )
+    except StorageUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Evidence artifact storage is unavailable. Job could not be queued.",
+        ) from exc
+
+    logger.info(
+        "Staged job input persisted to vault",
+        extra={
+            "event": "vault.staging_stored",
+            "action": "staging",
+            "outcome": "success",
+        },
+    )
+    return ref.to_dict()
+
+
+async def delete_staging_ref(
+    staging_ref: dict[str, Any] | None,
+    *,
+    backend: EvidenceStorageBackend | None = None,
+) -> bool:
+    """Idempotent removal of a staged job input object from the vault.
+
+    Returns True when the object was deleted or is already absent; returns False
+    only when a validation or storage error prevents confirming removal.
+    """
+    if staging_ref is None:
+        return True
+    if not isinstance(staging_ref, dict):
+        return False
+    try:
+        ref = StoredArtifactRef.from_dict(staging_ref)
+        target_backend = backend or get_storage_backend(ref.backend)
+        await target_backend.delete(ref.storage_key)
+        return True
+    except Exception as exc:
+        logger.warning(
+            "Staged artifact cleanup encountered error (%s)",
+            type(exc).__name__,
+            extra={"event": "vault.staging_delete_warning", "error_type": type(exc).__name__},
+        )
+        return False
+
+
+async def retrieve_verified_staging_artifact(
+    staging_ref: dict[str, Any] | None,
+    *,
+    expected_sha256: str,
+    backend: EvidenceStorageBackend | None = None,
+) -> bytes:
+    """Read a staged job artifact through the vault and strictly verify its SHA-256 digest (M2).
+
+    Fails closed on invalid reference, unsupported backend, missing object, or
+    constant-time SHA-256 mismatch. Never exposed via public download endpoints.
+    """
+    if not isinstance(staging_ref, dict):
+        raise InvalidStorageKeyError("Staged artifact reference is missing or invalid.")
+
+    ref = StoredArtifactRef.from_dict(staging_ref)
+    normalized_expected = validate_sha256_hex(expected_sha256)
+    if not hmac.compare_digest(ref.sha256, normalized_expected):
+        raise ArtifactIntegrityError(
+            "Staged artifact metadata digest does not match expected job SHA-256.",
+            artifact_kind="staging",
+            expected_sha256=normalized_expected,
+            actual_sha256=ref.sha256,
+        )
+
+    target_backend = backend or get_storage_backend(ref.backend)
+    raw_bytes = await target_backend.get_bytes(ref.storage_key)
+    actual_sha256 = compute_sha256_hex(raw_bytes)
+    if not hmac.compare_digest(actual_sha256, normalized_expected):
+        raise ArtifactIntegrityError(
+            "Staged artifact bytes failed SHA-256 integrity verification.",
+            artifact_kind="staging",
+            expected_sha256=normalized_expected,
+            actual_sha256=actual_sha256,
+        )
+    return raw_bytes
+
+
+async def cleanup_orphan_staging_artifacts(
+    db: Any,
+    *,
+    max_age_hours: int | None = None,
+    backend: EvidenceStorageBackend | None = None,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    """Fail-safe, idempotent cleanup of aged unreferenced local vault objects (M2).
+
+    Because staging and canonical artifacts share the opaque `v1/<2>/<2>/<64>.bin`
+    keyspace, this routine cross-checks BOTH `db.forensic_jobs` (all docs with a
+    `staging_ref.storage_key`) and `db.analyses` (all canonical artifact refs)
+    before deleting any object older than `VERISHADE_STAGING_ORPHAN_MAX_AGE_HOURS`.
+    If reference collection fails for any reason, it aborts with zero deletions.
+    """
+    cfg = get_settings()
+    age_hours = max(1, int(max_age_hours if max_age_hours is not None else cfg.VERISHADE_STAGING_ORPHAN_MAX_AGE_HOURS))
+    target_backend = backend or get_storage_backend()
+    if not isinstance(target_backend, LocalVaultStorage):
+        return {"scanned": 0, "skipped_referenced": 0, "skipped_recent": 0, "deleted": 0}
+    if db is None:
+        raise StorageUnavailableError("Database handle is required for safe orphan artifact cleanup.")
+
+    # Fail-closed reference sweep across BOTH forensic_jobs and canonical analyses.
+    referenced_keys: set[str] = set()
+    try:
+        jobs_coll = getattr(db, "forensic_jobs", None)
+        if jobs_coll is None:
+            raise StorageUnavailableError("forensic_jobs collection unavailable for orphan check.")
+        job_docs = await jobs_coll.find(
+            {"staging_ref.storage_key": {"$type": "string"}},
+            {"staging_ref.storage_key": 1},
+        ).to_list(length=None)
+        for doc in job_docs:
+            key = (doc.get("staging_ref") or {}).get("storage_key")
+            if isinstance(key, str) and key:
+                referenced_keys.add(key)
+
+        analyses_coll = getattr(db, "analyses", None)
+        if analyses_coll is None:
+            raise StorageUnavailableError("analyses collection unavailable for orphan check.")
+        analysis_docs = await analyses_coll.find({}, {"artifacts": 1}).to_list(length=None)
+        for doc in analysis_docs:
+            arts = doc.get("artifacts")
+            if not isinstance(arts, dict):
+                continue
+            for kind in ALLOWED_ARTIFACT_KINDS:
+                raw_ref = arts.get(kind)
+                if isinstance(raw_ref, dict) and isinstance(raw_ref.get("storage_key"), str):
+                    referenced_keys.add(raw_ref["storage_key"])
+    except Exception as exc:
+        logger.warning(
+            "Orphan staging cleanup aborted safely because reference verification failed (%s)",
+            type(exc).__name__,
+            extra={"event": "vault.orphan_cleanup_aborted", "error_type": type(exc).__name__},
+        )
+        raise StorageUnavailableError("Orphan cleanup aborted: could not verify active references.") from exc
+
+    current_utc = now or datetime.now(timezone.utc)
+    cutoff = current_utc - timedelta(hours=age_hours)
+    root = target_backend.root_dir
+    if not root.exists():
+        return {"scanned": 0, "skipped_referenced": 0, "skipped_recent": 0, "deleted": 0}
+
+    scanned = 0
+    skipped_referenced = 0
+    skipped_recent = 0
+    deleted = 0
+
+    for candidate in root.rglob("*.bin"):
+        if not candidate.is_file() or candidate.is_symlink():
+            continue
+        rel_key = candidate.relative_to(root).as_posix()
+        try:
+            valid_key = validate_storage_key(rel_key)
+        except InvalidStorageKeyError:
+            continue
+        scanned += 1
+        if valid_key in referenced_keys:
+            skipped_referenced += 1
+            continue
+        try:
+            mtime_utc = datetime.fromtimestamp(candidate.stat().st_mtime, tz=timezone.utc)
+        except OSError:
+            continue
+        if mtime_utc > cutoff:
+            skipped_recent += 1
+            continue
+        if await target_backend.delete(valid_key):
+            deleted += 1
+
+    return {
+        "scanned": scanned,
+        "skipped_referenced": skipped_referenced,
+        "skipped_recent": skipped_recent,
+        "deleted": deleted,
+    }
 
 
 async def rollback_stored_refs(

@@ -14,6 +14,7 @@ ROUTE_GROUPS = (
     "admin",
     "cases",
     "scan",
+    "jobs",
     "provenance",
     "discovery",
     "health",
@@ -38,6 +39,8 @@ def classify_route_group(path: str) -> str:
         return "discovery"
     if "/provenance" in normalized and normalized.startswith("/api/v1/"):
         return "provenance"
+    if normalized.startswith("/api/v1/jobs"):
+        return "jobs"
     if normalized.startswith(("/api/v1/scan", "/api/v1/scans", "/api/v1/analyses", "/api/v1/investigations")):
         return "scan"
     return "other"

@@ -1,16 +1,13 @@
 from datetime import datetime, timezone
 import logging
-from pathlib import Path
 import time
-import uuid
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
-from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 
 from app.core.config import get_settings
 from app.db.mongodb import DB_EXCEPTIONS, mongodb, raise_db_unavailable
-from app.models.analysis import AnalysisResult, EvidenceItem
+from app.models.analysis import AnalysisResult
 from app.models.security import UserPublic
 from app.routers.auth import get_current_user
 from app.routers.cases import make_case_action
@@ -19,17 +16,17 @@ from app.services.artifact_vault import (
     ALLOWED_ARTIFACT_KINDS,
     decode_data_uri,
     delete_investigation_artifacts,
-    encode_data_uri,
     list_artifact_descriptors,
-    public_artifacts_map,
     resolve_visualizations_for_doc,
     retrieve_verified_artifact,
-    rollback_stored_refs,
     sanitize_analysis_doc_for_response,
-    store_artifact,
 )
 from app.services.audit_logger import record_audit_event
-from app.services.image_forensics import analyze_image
+from app.services.forensic_pipeline import (
+    SUPPORTED_IMAGE_MIME_TYPES,
+    run_forensic_pipeline,
+    sanitize_upload_filename,
+)
 from app.services.pagination import (
     apply_keyset_filter,
     build_descending_keyset_clause,
@@ -45,13 +42,6 @@ from app.services.upload_stream import stream_upload_with_hashes
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
-
-SUPPORTED_IMAGE_MIME_TYPES: tuple[str, ...] = (
-    "image/jpeg",
-    "image/png",
-    "image/webp",
-    "image/gif",
-)
 
 
 @router.post("/scan", response_model=AnalysisResult)
@@ -74,16 +64,7 @@ async def scan_file(
     )
 
     # Validate by filename and size before running any parsers.
-    allowed_extensions = {
-        ".jpg", ".jpeg", ".png", ".webp", ".gif",
-        ".mp4", ".mov", ".webm",
-        ".mp3", ".wav", ".m4a",
-        ".pdf", ".docx",
-    }
-    filename = Path((file.filename or "uploaded-file").replace("\\", "/")).name[:255]
-    suffix = Path(filename).suffix.lower()
-    if suffix not in allowed_extensions:
-        raise HTTPException(status_code=415, detail="Unsupported file extension")
+    filename, suffix = sanitize_upload_filename(file.filename)
 
     # Require active persistence before accepting an upload.
     db = await mongodb.require_db()
@@ -103,275 +84,39 @@ async def scan_file(
             )
 
     max_upload_bytes = cfg.VERISHADE_MAX_UPLOAD_BYTES
-    file_id = str(uuid.uuid4())
-    content_type = file.content_type
     uploaded_at = datetime.now(timezone.utc)
-
     start_time = time.time()
     content, hashes, _upload_size = await stream_upload_with_hashes(
         file,
         max_bytes=max_upload_bytes,
     )
 
-    # Extract Metadata
-    from app.services.metadata import metadata_extractor
-    try:
-        metadata = metadata_extractor.extract(content, filename)
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail="The file could not be safely parsed") from exc
-    detected_type = metadata.get("mime_type", "application/octet-stream")
-    if suffix in {".jpg", ".jpeg", ".png", ".webp", ".gif"} and not detected_type.startswith("image/"):
-        raise HTTPException(status_code=415, detail="The file contents do not match an image format")
-    if suffix in {".mp4", ".mov", ".webm"} and not detected_type.startswith("video/"):
-        raise HTTPException(status_code=415, detail="The file contents do not match a video format")
-    if suffix in {".mp3", ".wav", ".m4a"} and not detected_type.startswith("audio/"):
-        raise HTTPException(status_code=415, detail="The file contents do not match an audio format")
-    if suffix == ".pdf" and detected_type != "application/pdf":
-        raise HTTPException(status_code=415, detail="The file contents do not match a PDF")
-    if suffix == ".docx":
-        import zipfile
-        from io import BytesIO
-        if not zipfile.is_zipfile(BytesIO(content)):
-            raise HTTPException(status_code=415, detail="The file contents do not match a DOCX document")
-        with zipfile.ZipFile(BytesIO(content)) as docx:
-            names = set(docx.namelist())
-        if "[Content_Types].xml" not in names or "word/document.xml" not in names:
-            raise HTTPException(status_code=415, detail="The uploaded ZIP file is not a valid DOCX document")
-    metadata["hashes"] = hashes
-
-    # Provenance is a separate assessment. It never raises the factual trust score.
-    from app.services.provenance_verifier import verify_provenance
-    provenance = await verify_provenance(content, detected_type)
-
-    observations = None
-    correlation = {}
-    artifact_hashes: dict[str, str | None] = {"preview_sha256": None, "ela_sha256": None}
-    raw_artifact_bytes: dict[str, bytes | None] | None = None
-    if detected_type.startswith("image/"):
-        # Scope local similarity strictly to the authenticated owner's investigations
-        # so cross-user filenames and investigation IDs can never leak.
-        try:
-            cursor = db.analyses.find(
-                {"owner_id": user.id, "file_type": {"$in": list(SUPPORTED_IMAGE_MIME_TYPES)}},
-                {"_id": 1, "filename": 1, "metadata.hashes.sha256": 1, "metadata.forensics.perceptual_hash": 1},
-            ).sort([("upload_timestamp", -1), ("_id", -1)]).limit(300)
-            prior_records = await cursor.to_list(length=300)
-        except DB_EXCEPTIONS as exc:
-            raise_db_unavailable(exc)
-        try:
-            image_result = await run_in_threadpool(
-                analyze_image,
-                content,
-                hashes["sha256"],
-                prior_records,
-                include_data_uris=False,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail="Image forensic analysis failed safely") from exc
-        observations = image_result.pop("findings")
-        raw_artifact_bytes = image_result.pop("artifact_bytes", None)
-        artifact_hashes = image_result.get("artifact_hashes") or artifact_hashes
-        metadata["forensics"] = image_result
-
-    # Trust Engine Evaluation
-    from app.services.trust_engine import trust_engine
-    trust_score, verdict, evidence_chain = trust_engine.evaluate(metadata, observations)
-    provenance_evidence = {
-        "category": "Digital provenance",
-        "status": "verified" if provenance.get("state") in {"trusted_signer", "valid_signer_untrusted", "valid_trust_unestablished"} else "inconclusive",
-        "evidence_type": "verified_fact" if provenance.get("manifest_found") else "unknown",
-        "description": provenance.get("message") or {
-            "trusted_signer": "C2PA manifest validated and its signer is trusted under the active SDK trust policy.",
-            "valid_signer_untrusted": "C2PA cryptographic checks passed, but the signing identity is not trusted under the active policy.",
-            "valid_trust_unestablished": "C2PA cryptographic checks passed; signer trust is not established.",
-            "certificate_expired": "The C2PA validator reported an expired signing certificate.",
-            "certificate_revoked": "The C2PA validator reported a revoked signing certificate.",
-            "asset_binding_failure": "C2PA validation reported a failure in the asset-content binding.",
-            "manifest_validation_failed": "A C2PA manifest was present but validation failed or could not complete.",
-        }.get(provenance.get("state"), "C2PA provenance is unavailable or no manifest was found."),
-        "method": "Official c2pa-python SDK; embedded-only validation",
-        "limitations": "Provenance records do not establish factual truth; missing credentials are neutral.",
-        "score_impact": 0.0,
-    }
-    evidence_chain.append(EvidenceItem(**provenance_evidence))
-    from app.services.evidence_correlation import correlate_evidence
-    correlation = correlate_evidence([item.model_dump() for item in evidence_chain], provenance)
-
-    analyzed_at = datetime.now(timezone.utc)
-    processed_time = time.time() - start_time
-
-    # Stage 6.2 — Persist binary artifacts in the Evidence Artifact Vault outside MongoDB.
-    # Original uploads are retained only when VERISHADE_RETAIN_ORIGINALS=true.
-    retain_original = bool(cfg.VERISHADE_RETAIN_ORIGINALS)
-    stored_artifacts: dict[str, dict] = {}
-    stored_refs_for_rollback: list[dict] = []
-    response_visualizations: dict[str, str | None] | None = None
-
-    try:
-        if retain_original:
-            original_ref = await store_artifact(
-                content,
-                content_type=detected_type or (content_type or "application/octet-stream"),
-                artifact_kind="original",
-            )
-            stored_artifacts["original"] = original_ref
-            stored_refs_for_rollback.append(original_ref)
-
-        forensics_block = metadata.get("forensics")
-        if isinstance(raw_artifact_bytes, dict):
-            preview_raw = raw_artifact_bytes.get("preview")
-            ela_raw = raw_artifact_bytes.get("ela")
-            response_visualizations = {
-                "image_preview": encode_data_uri(preview_raw, "image/jpeg") if preview_raw else None,
-                "ela_heatmap": encode_data_uri(ela_raw, "image/png") if ela_raw else None,
-            }
-            if preview_raw:
-                preview_ref = await store_artifact(
-                    preview_raw,
-                    content_type="image/jpeg",
-                    artifact_kind="preview",
-                )
-                stored_artifacts["preview"] = preview_ref
-                stored_refs_for_rollback.append(preview_ref)
-            if ela_raw:
-                ela_ref = await store_artifact(
-                    ela_raw,
-                    content_type="image/png",
-                    artifact_kind="ela",
-                )
-                stored_artifacts["ela"] = ela_ref
-                stored_refs_for_rollback.append(ela_ref)
-        elif isinstance(forensics_block, dict) and isinstance(forensics_block.get("visualizations"), dict):
-            viz_block = forensics_block.pop("visualizations")
-            response_visualizations = dict(viz_block)
-
-            preview_uri = viz_block.get("image_preview")
-            if isinstance(preview_uri, str) and preview_uri.startswith("data:"):
-                preview_raw, preview_mime = decode_data_uri(preview_uri)
-                preview_ref = await store_artifact(
-                    preview_raw,
-                    content_type=preview_mime,
-                    artifact_kind="preview",
-                )
-                stored_artifacts["preview"] = preview_ref
-                stored_refs_for_rollback.append(preview_ref)
-
-            ela_uri = viz_block.get("ela_heatmap")
-            if isinstance(ela_uri, str) and ela_uri.startswith("data:"):
-                ela_raw, ela_mime = decode_data_uri(ela_uri)
-                ela_ref = await store_artifact(
-                    ela_raw,
-                    content_type=ela_mime,
-                    artifact_kind="ela",
-                )
-                stored_artifacts["ela"] = ela_ref
-                stored_refs_for_rollback.append(ela_ref)
-
-        ingestion = {
-            "original_sha256": hashes["sha256"],
-            "original_size_bytes": len(content),
-            "detected_mime_type": detected_type,
-            "sanitized_filename": filename,
-            "uploaded_at_utc": uploaded_at.isoformat(),
-            "analyzed_at_utc": analyzed_at.isoformat(),
-            "original_retained": retain_original,
-            "preview_sha256": artifact_hashes.get("preview_sha256"),
-            "ela_sha256": artifact_hashes.get("ela_sha256"),
-            "processing_software": "VeriShade AI",
-            "engine_version": cfg.VERSION,
-            "c2pa_sdk_version": "0.39.0",
-            "analysis_basis_note": (
-                "Initial SHA-256 fingerprinting, metadata extraction, C2PA verification, and ELA ran on the original uploaded bytes. "
-                + (
-                    "The original upload and derived artifacts are stored in the Evidence Artifact Vault with distinct SHA-256 digests."
-                    if retain_original
-                    else "Original uploads are not retained; only the derived 1200px JPEG preview (and PNG ELA artifact where applicable) is stored in the Evidence Artifact Vault, and any later external web image discovery searches that derived preview."
-                )
-            ),
-        }
-
-        from app.services.web_image_discovery import discovery_configuration
-        result = AnalysisResult(
-            _id=file_id,
-            owner_id=user.id,
-            case_id=clean_case_id,
-            filename=filename,
-            file_type=metadata.get("mime_type") or content_type,
-            upload_timestamp=uploaded_at,
-            trust_score=trust_score,
-            processed_time=processed_time,
-            verdict=verdict,
-            evidence_chain=evidence_chain,
-            transformations=[],
-            metadata=metadata,
-            ingestion=ingestion,
-            artifacts=stored_artifacts,
-            correlation=correlation,
-            provenance=provenance,
-            discovery=discovery_configuration(),
-        )
-
-        try:
-            insert_result = await db.analyses.insert_one(result.model_dump(by_alias=True))
-        except DB_EXCEPTIONS as exc:
-            raise_db_unavailable(exc)
-        if insert_result is not None and getattr(insert_result, "acknowledged", True) is False:
-            raise HTTPException(
-                status_code=503,
-                detail="Investigation record could not be durably persisted by the database.",
-            )
-    except Exception:
-        await rollback_stored_refs(stored_refs_for_rollback)
-        raise
-
-    if linked_case is not None and clean_case_id:
-        history = list(linked_case.get("history") or [])
-        history.append(
-            make_case_action(
-                user,
-                "investigation_uploaded",
-                f"Uploaded '{filename}' ({file_id}) into case.",
-            )
-        )
-        try:
-            await db.cases.update_one(
-                {"_id": clean_case_id, "owner_id": user.id},
-                {"$set": {"history": history[-200:], "updated_at": analyzed_at}},
-            )
-        except DB_EXCEPTIONS:
-            pass
-
-    await record_audit_event(
-        action="investigation.create",
-        resource_type="investigation",
-        resource_id=file_id,
-        actor=user,
+    result = await run_forensic_pipeline(
+        db=db,
+        user=user,
+        content=content,
+        hashes=hashes,
+        filename=filename,
+        suffix=suffix,
+        declared_content_type=file.content_type,
+        clean_case_id=clean_case_id,
+        linked_case=linked_case,
+        uploaded_at=uploaded_at,
         request=request,
-        details={
-            "filename": filename,
-            "detected_mime_type": detected_type,
-            "original_sha256": hashes["sha256"],
-            "provenance_state": provenance.get("state"),
-            "case_id": clean_case_id,
-        },
+        start_time=start_time,
+        decode_uri_fn=decode_data_uri,
     )
     logger.info(
         "Forensic investigation scan completed",
         extra={
             "event": "route.scan_completed",
-            "investigation_id": file_id,
+            "investigation_id": result.id,
             "actor_id": user.id,
-            "duration_ms": round(processed_time * 1000.0, 2),
+            "duration_ms": round(result.processed_time * 1000.0, 2),
             "outcome": "success",
         },
     )
-    sanitized_payload = sanitize_analysis_doc_for_response(
-        result.model_dump(by_alias=True),
-        hydrated_visualizations=response_visualizations,
-    )
-    return AnalysisResult(**sanitized_payload)
+    return result
 
 
 @router.get("/scan/{scan_id}", response_model=AnalysisResult)

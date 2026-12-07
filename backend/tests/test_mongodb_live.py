@@ -474,6 +474,259 @@ class LiveInfrastructureIntegrationTests(unittest.TestCase):
             mongodb.db = prev_db
             redis_client.client = prev_redis
 
+    def test_live_mongodb_stage6_3c_job_indexes_idempotency_and_quotas(self):
+        """Live MongoDB 7 verification of Stage 6.3C indexes, partial unique idempotency, and atomic quotas."""
+        require_live_mongo = os.getenv("VERISHADE_REQUIRE_LIVE_MONGO", "").lower() in {"1", "true", "yes"}
+        test_db_name = f"verishade_live_63c_{uuid.uuid4().hex[:10]}"
+
+        async def _probe_mongo() -> bool:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            probe_client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=800, connectTimeoutMS=800)
+            try:
+                res = await probe_client.admin.command("ping")
+                return bool(res.get("ok", 0))
+            except Exception:
+                return False
+            finally:
+                probe_client.close()
+
+        if not asyncio.run(_probe_mongo()):
+            if require_live_mongo:
+                self.fail("VERISHADE_REQUIRE_LIVE_MONGO=1 is set, but MongoDB is not reachable.")
+            self.skipTest("Live MongoDB service is not running locally; skipping live Stage 6.3C index verification.")
+
+        from datetime import datetime, timedelta, timezone
+        from fastapi import HTTPException
+        from pymongo.errors import DuplicateKeyError
+        from app.db.indexes import ensure_security_indexes
+        from app.models.security import UserPublic
+        from app.services.artifact_vault import store_staging_artifact
+        from app.services.job_service import (
+            ALL_JOB_STATUSES,
+            RESERVATION_TOMBSTONE_STATUS,
+            _reconcile_expired_reservations,
+            activate_job_slot,
+            cancel_owned_job,
+            fence_and_begin_commit_slot,
+            release_active_job_slot,
+            reserve_active_job_slot,
+        )
+
+        async def _verify_63c(vault_dir: str) -> None:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=2000)
+            db = client[test_db_name]
+            now = datetime.now(timezone.utc)
+            try:
+                # 1. Idempotent index creation (including L1 ix_jobs_owner_status_created_id)
+                ok = await ensure_security_indexes(db)
+                self.assertTrue(ok)
+                self.assertTrue(await ensure_security_indexes(db))
+
+                job_idx = await db.forensic_jobs.index_information()
+                for expected in (
+                    "uq_jobs_owner_idempotency",
+                    "ix_jobs_owner_created_id",
+                    "ix_jobs_owner_status",
+                    "ix_jobs_owner_status_created_id",
+                    "ix_jobs_dispatch_fifo",
+                    "ix_jobs_processing_lease",
+                    "ttl_jobs_terminal_expires_at",
+                ):
+                    self.assertIn(expected, job_idx)
+
+                hb_idx = await db.worker_heartbeats.index_information()
+                self.assertIn("ttl_worker_heartbeats_expires_at", hb_idx)
+
+                audit_idx = await db.audit_logs.index_information()
+                self.assertIn("uq_audit_logs_dedupe_key", audit_idx)
+
+                # 2. Partial unique index uq_jobs_owner_idempotency:
+                # Multiple docs WITHOUT idempotency_key coexist for the same owner.
+                await db.forensic_jobs.insert_one({"_id": "j-no-key-1", "owner_id": "u1", "status": "queued", "created_at": now})
+                await db.forensic_jobs.insert_one({"_id": "j-no-key-2", "owner_id": "u1", "status": "queued", "created_at": now})
+
+                # Duplicate (owner_id, idempotency_key) is rejected by MongoDB 7.
+                await db.forensic_jobs.insert_one({"_id": "j-key-1", "owner_id": "u1", "idempotency_key": "idem-live-0001", "status": "queued", "created_at": now})
+                with self.assertRaises(DuplicateKeyError):
+                    await db.forensic_jobs.insert_one({"_id": "j-key-2", "owner_id": "u1", "idempotency_key": "idem-live-0001", "status": "queued", "created_at": now})
+
+                # Same idempotency_key under a different owner succeeds.
+                await db.forensic_jobs.insert_one({"_id": "j-key-u2", "owner_id": "u2", "idempotency_key": "idem-live-0001", "status": "queued", "created_at": now})
+
+                # 3. Partial unique index uq_audit_logs_dedupe_key:
+                await db.audit_logs.insert_one({"_id": "a-no-dedupe-1", "action": "test", "timestamp": now})
+                await db.audit_logs.insert_one({"_id": "a-no-dedupe-2", "action": "test", "timestamp": now})
+                await db.audit_logs.insert_one({"_id": "a-dedupe-1", "action": "test", "dedupe_key": "job:live:1", "timestamp": now})
+                with self.assertRaises(DuplicateKeyError):
+                    await db.audit_logs.insert_one({"_id": "a-dedupe-2", "action": "test", "dedupe_key": "job:live:1", "timestamp": now})
+
+                # 4. Real quota reservation, activation, idempotent release, and concurrent burst cap:
+                burst_owner = "u-quota-live"
+
+                async def _attempt_reserve(idx: int) -> str | int:
+                    try:
+                        return await reserve_active_job_slot(db, burst_owner, max_active=3, slot_id=f"slot-{idx}")
+                    except HTTPException as exc:
+                        return exc.status_code
+
+                burst_results = await asyncio.gather(*[_attempt_reserve(i) for i in range(12)])
+                reserved_ids = [r for r in burst_results if isinstance(r, str)]
+                rejected_codes = [r for r in burst_results if isinstance(r, int)]
+                self.assertEqual(len(reserved_ids), 3, f"Expected exactly 3 reservations, got {burst_results}")
+                self.assertEqual(rejected_codes, [429] * 9)
+
+                quota_doc = await db.user_job_quotas.find_one({"_id": burst_owner})
+                self.assertEqual(len(quota_doc["slots"]), 3)
+
+                # Promote and idempotently release one slot twice -> still 2 slots left
+                await activate_job_slot(db, burst_owner, reserved_ids[0])
+                await release_active_job_slot(db, burst_owner, reserved_ids[0])
+                await release_active_job_slot(db, burst_owner, reserved_ids[0])
+                quota_after = await db.user_job_quotas.find_one({"_id": burst_owner})
+                self.assertEqual(len(quota_after["slots"]), 2)
+
+                # 5. cancel_owned_job ReturnDocument.BEFORE preserves pre-update staging_ref & cleans vault
+                cancel_owner = UserPublic(
+                    id="u-cancel-live",
+                    email="cancel-live@verishade.test",
+                    full_name="Cancel Live",
+                    role="user",
+                    is_active=True,
+                    email_verified=True,
+                    discovery_approved=False,
+                    elevated_evidence_access=False,
+                    created_at=now,
+                    updated_at=now,
+                )
+                cancel_job_id = str(uuid.uuid4())
+                await reserve_active_job_slot(db, cancel_owner.id, max_active=3, slot_id=cancel_job_id)
+                staging_ref = await store_staging_artifact(b"live-cancel-payload", content_type="image/jpeg")
+                await db.forensic_jobs.insert_one(
+                    {
+                        "_id": cancel_job_id,
+                        "owner_id": cancel_owner.id,
+                        "status": "queued",
+                        "stage": "queued",
+                        "filename": "cancel.jpg",
+                        "original_sha256": staging_ref["sha256"],
+                        "staging_ref": staging_ref,
+                        "attempt": 0,
+                        "max_attempts": 3,
+                        "completion_checkpoints": {"staging_cleaned": False},
+                        "created_at": now,
+                        "updated_at": now,
+                        "expires_at": None,
+                    }
+                )
+                await activate_job_slot(db, cancel_owner.id, cancel_job_id)
+                cancelled = await cancel_owned_job(db, cancel_job_id, user=cancel_owner, request=None)  # type: ignore[arg-type]
+                self.assertEqual(cancelled.status, "cancelled")
+
+                stored_after = await db.forensic_jobs.find_one({"_id": cancel_job_id})
+                self.assertIsNone(stored_after["staging_ref"])
+                self.assertTrue(stored_after["completion_checkpoints"]["staging_cleaned"])
+                self.assertIsNotNone(stored_after["expires_at"])
+
+                cancel_quota = await db.user_job_quotas.find_one({"_id": cancel_owner.id})
+                self.assertEqual(len(cancel_quota["slots"]), 0)
+
+                # 6. R-H1a & R-H1b on real MongoDB 7:
+                # Crash-interruption recovery (expired reserved/committing slot with existing queued job)
+                rh_owner = "u-rh1-live"
+                for idx in range(2):
+                    jid = f"rh-live-active-{idx}"
+                    await reserve_active_job_slot(db, rh_owner, max_active=3, slot_id=jid)
+                    await db.forensic_jobs.insert_one(
+                        {"_id": jid, "owner_id": rh_owner, "status": "queued", "created_at": now}
+                    )
+                    await activate_job_slot(db, rh_owner, jid)
+
+                crashed_id = "rh-live-crashed"
+                await reserve_active_job_slot(db, rh_owner, max_active=3, slot_id=crashed_id)
+                self.assertTrue(await fence_and_begin_commit_slot(db, rh_owner, crashed_id))
+                await db.forensic_jobs.insert_one(
+                    {"_id": crashed_id, "owner_id": rh_owner, "status": "queued", "created_at": now}
+                )
+                # Expire the committing slot to simulate crash before activate_job_slot
+                await db.user_job_quotas.update_one(
+                    {"_id": rh_owner, "slots.slot_id": crashed_id},
+                    {"$set": {"slots.$.reservation_expires_at": now - timedelta(seconds=120)}},
+                )
+                # Concurrent recovery on live MongoDB 7 promotes crashed_id to active (never prunes!)
+                await asyncio.gather(
+                    _reconcile_expired_reservations(db, rh_owner, datetime.now(timezone.utc)),
+                    _reconcile_expired_reservations(db, rh_owner, datetime.now(timezone.utc)),
+                )
+                rh_q = await db.user_job_quotas.find_one({"_id": rh_owner})
+                self.assertEqual(len(rh_q["slots"]), 3)
+                promoted = next(s for s in rh_q["slots"] if s["slot_id"] == crashed_id)
+                self.assertEqual(promoted["state"], "active")
+                self.assertIsNone(promoted["reservation_expires_at"])
+
+                # Quota cap remains enforced (429) after recovery
+                with self.assertRaises(HTTPException) as cap_exc:
+                    await reserve_active_job_slot(db, rh_owner, max_active=3, slot_id="rh-live-overflow")
+                self.assertEqual(cap_exc.exception.status_code, 429)
+
+                # R-H1b & F-H1: Expired reservation fencing + tombstone blocking stale insert on live MongoDB 7
+                fence_owner = "u-rh1b-live"
+                await reserve_active_job_slot(db, fence_owner, max_active=3, slot_id="rh-expired-fence")
+                await db.user_job_quotas.update_one(
+                    {"_id": fence_owner, "slots.slot_id": "rh-expired-fence"},
+                    {"$set": {"slots.$.reservation_expires_at": now - timedelta(seconds=30)}},
+                )
+                self.assertFalse(await fence_and_begin_commit_slot(db, fence_owner, "rh-expired-fence"))
+
+                # Expired committing slot with absent job -> concurrent reconcilers plant tombstone & free slot
+                tomb_owner = "u-fh1-tomb-live"
+                tomb_slot = "fh1-live-tomb-slot"
+                await reserve_active_job_slot(db, tomb_owner, max_active=3, slot_id=tomb_slot)
+                self.assertTrue(await fence_and_begin_commit_slot(db, tomb_owner, tomb_slot))
+                await db.user_job_quotas.update_one(
+                    {"_id": tomb_owner, "slots.slot_id": tomb_slot},
+                    {"$set": {"slots.$.reservation_expires_at": now - timedelta(seconds=30)}},
+                )
+                await asyncio.gather(
+                    _reconcile_expired_reservations(db, tomb_owner, datetime.now(timezone.utc)),
+                    _reconcile_expired_reservations(db, tomb_owner, datetime.now(timezone.utc)),
+                )
+                tomb_doc = await db.forensic_jobs.find_one({"_id": tomb_slot})
+                self.assertIsNotNone(tomb_doc)
+                self.assertEqual(tomb_doc["status"], RESERVATION_TOMBSTONE_STATUS)
+                # Permanent tombstone: expires_at MUST be None so ttl_jobs_terminal_expires_at never deletes it
+                self.assertIsNone(tomb_doc["expires_at"])
+                tomb_q = await db.user_job_quotas.find_one({"_id": tomb_owner})
+                self.assertEqual(len(tomb_q["slots"]), 0)
+
+                # Stale late insert_one with tomb_slot MUST fail with DuplicateKeyError on live MongoDB 7
+                with self.assertRaises(DuplicateKeyError):
+                    await db.forensic_jobs.insert_one(
+                        {"_id": tomb_slot, "owner_id": tomb_owner, "status": "queued", "created_at": now}
+                    )
+                # Normal user listing query excludes tombstones
+                visible = await db.forensic_jobs.find(
+                    {"owner_id": tomb_owner, "status": {"$in": list(ALL_JOB_STATUSES)}}
+                ).to_list(length=10)
+                self.assertEqual(visible, [])
+            finally:
+                await client.drop_database(test_db_name)
+                client.close()
+
+        with tempfile.TemporaryDirectory(prefix="verishade_live_63c_vault_") as vault_tmp, patch.dict(
+            os.environ,
+            {
+                "VERISHADE_VAULT_BACKEND": "local",
+                "VERISHADE_VAULT_LOCAL_DIR": vault_tmp,
+            },
+            clear=False,
+        ):
+            asyncio.run(_verify_63c(vault_tmp))
+
 
 if __name__ == "__main__":
     unittest.main()

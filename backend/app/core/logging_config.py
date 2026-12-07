@@ -14,6 +14,7 @@ import uuid
 from app.core.config import get_settings
 
 _REQUEST_ID_CTX: ContextVar[str | None] = ContextVar("verishade_request_id", default=None)
+_JOB_ID_CTX: ContextVar[str | None] = ContextVar("verishade_job_id", default=None)
 
 # Strict safe ASCII pattern for incoming X-Request-ID headers (blocks CRLF/log injection & oversized headers).
 _SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -71,6 +72,7 @@ _STRUCTURED_EXTRA_FIELDS = (
     "client_ip",
     "actor_id",
     "investigation_id",
+    "job_id",
     "action",
     "outcome",
     "error_type",
@@ -100,6 +102,21 @@ def set_request_id(request_id: str | None) -> Token[str | None]:
 def reset_request_id(token: Token[str | None]) -> None:
     """Restore previous request_id contextvar state."""
     _REQUEST_ID_CTX.reset(token)
+
+
+def get_job_id() -> str | None:
+    """Return the active correlated job_id for the current worker/request context."""
+    return _JOB_ID_CTX.get()
+
+
+def set_job_id(job_id: str | None) -> Token[str | None]:
+    """Bind job_id into the active contextvar and return its reset token."""
+    return _JOB_ID_CTX.set(job_id)
+
+
+def reset_job_id(token: Token[str | None]) -> None:
+    """Restore previous job_id contextvar state."""
+    _JOB_ID_CTX.reset(token)
 
 
 def is_sensitive_key(key: str) -> bool:
@@ -150,12 +167,17 @@ def redact_sensitive_data(value: Any, *, depth: int = 0) -> Any:
 
 
 class RequestCorrelationFilter(logging.Filter):
-    """Attach active request_id to every LogRecord emitted across middleware, routes, and services."""
+    """Attach active request_id and job_id to every LogRecord across middleware, routes, workers, and services."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         existing = getattr(record, "request_id", None)
         if not existing:
             record.request_id = get_request_id()
+        existing_job = getattr(record, "job_id", None)
+        if not existing_job:
+            active_job = get_job_id()
+            if active_job:
+                record.job_id = active_job
         return True
 
 

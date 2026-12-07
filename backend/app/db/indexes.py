@@ -103,7 +103,58 @@ async def ensure_security_indexes(db: Any) -> bool:
             [("actor_id", ASCENDING), ("timestamp", DESCENDING)],
             name="ix_audit_logs_actor_timestamp",
         )
-        logger.info("MongoDB Phase 5 + Stage 6.3B indexes verified.")
+        # Stage 6.3C additive durable job, worker heartbeat, and audit deduplication indexes
+        await db.audit_logs.create_index(
+            [("dedupe_key", ASCENDING)],
+            unique=True,
+            name="uq_audit_logs_dedupe_key",
+            partialFilterExpression={"dedupe_key": {"$type": "string"}},
+        )
+
+        forensic_jobs = getattr(db, "forensic_jobs", None)
+        if forensic_jobs is not None and callable(getattr(forensic_jobs, "create_index", None)):
+            await forensic_jobs.create_index(
+                [("owner_id", ASCENDING), ("idempotency_key", ASCENDING)],
+                unique=True,
+                name="uq_jobs_owner_idempotency",
+                partialFilterExpression={"idempotency_key": {"$type": "string"}},
+            )
+            await forensic_jobs.create_index(
+                [("owner_id", ASCENDING), ("created_at", DESCENDING), ("_id", DESCENDING)],
+                name="ix_jobs_owner_created_id",
+            )
+            await forensic_jobs.create_index(
+                [("owner_id", ASCENDING), ("status", ASCENDING)],
+                name="ix_jobs_owner_status",
+            )
+            await forensic_jobs.create_index(
+                [("owner_id", ASCENDING), ("status", ASCENDING), ("created_at", DESCENDING), ("_id", DESCENDING)],
+                name="ix_jobs_owner_status_created_id",
+            )
+            await forensic_jobs.create_index(
+                [("status", ASCENDING), ("next_retry_at", ASCENDING), ("created_at", ASCENDING)],
+                name="ix_jobs_dispatch_fifo",
+            )
+            await forensic_jobs.create_index(
+                [("status", ASCENDING), ("lease_expires_at", ASCENDING)],
+                name="ix_jobs_processing_lease",
+                partialFilterExpression={"status": "processing"},
+            )
+            await forensic_jobs.create_index(
+                [("expires_at", ASCENDING)],
+                expireAfterSeconds=0,
+                name="ttl_jobs_terminal_expires_at",
+            )
+
+        worker_heartbeats = getattr(db, "worker_heartbeats", None)
+        if worker_heartbeats is not None and callable(getattr(worker_heartbeats, "create_index", None)):
+            await worker_heartbeats.create_index(
+                [("expires_at", ASCENDING)],
+                expireAfterSeconds=0,
+                name="ttl_worker_heartbeats_expires_at",
+            )
+
+        logger.info("MongoDB Phase 5 + Stage 6.3B + Stage 6.3C indexes verified.")
         return True
     except Exception as exc:
         logger.warning("Could not ensure MongoDB indexes at startup (%s).", type(exc).__name__)

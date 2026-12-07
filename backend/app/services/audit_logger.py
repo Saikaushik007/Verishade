@@ -7,6 +7,7 @@ import uuid
 from typing import Any, Literal
 
 from fastapi import HTTPException, Request
+from pymongo.errors import DuplicateKeyError
 
 from app.core.logging_config import get_request_id, redact_sensitive_data
 from app.core.security import client_ip, client_user_agent, utc_now
@@ -33,6 +34,7 @@ async def record_audit_event(
     request: Request | None = None,
     details: dict[str, Any] | None = None,
     require_acknowledged: bool = False,
+    dedupe_key: str | None = None,
 ) -> str | None:
     """Persist an audit log record; fails closed when require_acknowledged=True."""
     db = await mongodb.require_db() if require_acknowledged else mongodb.db
@@ -69,8 +71,21 @@ async def record_audit_event(
         "user_agent": client_user_agent(request) if request is not None else None,
         "details": _sanitize_details(details or {}),
     }
+    if isinstance(dedupe_key, str) and dedupe_key.strip():
+        entry["dedupe_key"] = dedupe_key.strip()[:160]
     try:
         res = await audit_collection.insert_one(entry)
+    except DuplicateKeyError:
+        logger.info(
+            "Audit event deduplicated by dedupe_key",
+            extra={
+                "event": "service.audit_deduplicated",
+                "action": entry["action"],
+                "outcome": outcome,
+                "actor_id": entry["actor_id"],
+            },
+        )
+        return None
     except DB_EXCEPTIONS as exc:
         if require_acknowledged:
             raise_db_unavailable(exc)

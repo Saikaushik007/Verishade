@@ -150,6 +150,20 @@ class Settings(BaseSettings):
     # Phase 6 (Stage 6.3B) — HMAC-signed cursor pagination
     VERISHADE_CURSOR_TTL_SECONDS: int = Field(default=3600, ge=60, le=86400)
 
+    # Phase 6 (Stage 6.3C) — Durable background forensic jobs & worker controls
+    VERISHADE_JOB_MAX_ATTEMPTS: int = Field(default=3, ge=1, le=10)
+    VERISHADE_JOB_LEASE_SECONDS: int = Field(default=60, ge=15, le=600)
+    VERISHADE_JOB_RETRY_BASE_SECONDS: int = Field(default=5, ge=1, le=300)
+    VERISHADE_JOB_RETRY_MAX_SECONDS: int = Field(default=120, ge=5, le=3600)
+    VERISHADE_JOB_RETENTION_DAYS: int = Field(default=30, ge=1, le=365)
+    VERISHADE_MAX_ACTIVE_JOBS_PER_USER: int = Field(default=10, ge=1, le=200)
+    VERISHADE_WORKER_CONCURRENCY: int = Field(default=2, ge=1, le=16)
+    VERISHADE_WORKER_POLL_INTERVAL_SECONDS: float = Field(default=3.0, gt=0.2, le=60.0)
+    VERISHADE_WORKER_HEARTBEAT_SECONDS: float = Field(default=20.0, gt=1.0, le=300.0)
+    VERISHADE_WORKER_HEARTBEAT_STALE_SECONDS: int = Field(default=60, ge=10, le=600)
+    VERISHADE_WORKER_SHUTDOWN_GRACE_SECONDS: float = Field(default=30.0, ge=1.0, le=300.0)
+    VERISHADE_STAGING_ORPHAN_MAX_AGE_HOURS: int = Field(default=24, ge=1, le=720)
+
     @field_validator("VERISHADE_ENV", "VERISHADE_LOG_FORMAT", "VERISHADE_VAULT_BACKEND", mode="before")
     @classmethod
     def _normalize_env(cls, value: object) -> object:

@@ -9,7 +9,8 @@ from app.core.logging_config import configure_logging
 from app.core.middleware import ObservabilityAndSecurityMiddleware
 from app.db.mongodb import mongodb
 from app.db.redis import redis_client
-from app.routers import auth, cases, discovery, scanner
+from app.routers import auth, cases, discovery, jobs, scanner
+from app.services.job_service import get_async_pipeline_status
 
 
 @asynccontextmanager
@@ -51,6 +52,11 @@ def create_app() -> FastAPI:
     )
     application.include_router(scanner.router, prefix=cfg.API_V1_STR, tags=["scanner"])
     application.include_router(
+        jobs.router,
+        prefix=f"{cfg.API_V1_STR}/jobs",
+        tags=["jobs"],
+    )
+    application.include_router(
         discovery.router,
         prefix=f"{cfg.API_V1_STR}/discovery",
         tags=["discovery"],
@@ -86,6 +92,7 @@ def create_app() -> FastAPI:
         redis_ok = await redis_client.ping()
         redis_required = current.is_production
         ready = mongo_ok and (redis_ok or not redis_required)
+        async_status = await get_async_pipeline_status(mongodb.db if mongo_ok else None)
         payload = {
             "status": "healthy" if ready else "unavailable",
             "ready": ready,
@@ -100,6 +107,11 @@ def create_app() -> FastAPI:
                     "status": "connected" if redis_ok else "unavailable",
                     "required": redis_required,
                 },
+            },
+            "async_jobs": {
+                "worker_available": async_status["worker_available"],
+                "active_workers": async_status["active_workers"],
+                "required": False,
             },
         }
         return JSONResponse(status_code=200 if ready else 503, content=payload)

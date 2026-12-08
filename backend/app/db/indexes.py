@@ -77,6 +77,31 @@ async def ensure_security_indexes(db: Any) -> bool:
                 "file_type": {"$in": ["image/jpeg", "image/png", "image/webp", "image/gif"]}
             },
         )
+        # Stage 8.0 additive owner-scoped exact SHA-256 and 4x16-bit pHash band multikey indexes
+        await db.analyses.create_index(
+            [
+                ("owner_id", ASCENDING),
+                ("metadata.hashes.sha256", ASCENDING),
+                ("upload_timestamp", DESCENDING),
+                ("_id", DESCENDING),
+            ],
+            name="ix_analyses_owner_sha256",
+            partialFilterExpression={
+                "metadata.hashes.sha256": {"$type": "string"},
+            },
+        )
+        await db.analyses.create_index(
+            [
+                ("owner_id", ASCENDING),
+                ("metadata.forensics.phash_bands", ASCENDING),
+                ("upload_timestamp", DESCENDING),
+                ("_id", DESCENDING),
+            ],
+            name="ix_analyses_owner_phash_bands",
+            partialFilterExpression={
+                "metadata.forensics.phash_bands": {"$exists": True},
+            },
+        )
 
         await db.cases.create_index(
             [("owner_id", ASCENDING), ("updated_at", DESCENDING)],

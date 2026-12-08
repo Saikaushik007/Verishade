@@ -29,7 +29,8 @@ from app.services.artifact_vault import (
     store_artifact,
 )
 from app.services.audit_logger import record_audit_event
-from app.services.image_forensics import analyze_image
+from app.services.image_forensics import analyze_image, apply_similarity_results
+from app.services.image_similarity import fetch_similarity_candidates
 
 logger = logging.getLogger(__name__)
 
@@ -136,20 +137,11 @@ async def run_forensic_pipeline(
         if stage_callback is not None:
             await stage_callback("forensic_analysis")
         try:
-            cursor = db.analyses.find(
-                {"owner_id": user.id, "file_type": {"$in": list(SUPPORTED_IMAGE_MIME_TYPES)}},
-                {"_id": 1, "filename": 1, "metadata.hashes.sha256": 1, "metadata.forensics.perceptual_hash": 1},
-            ).sort([("upload_timestamp", -1), ("_id", -1)]).limit(300)
-            prior_records = await cursor.to_list(length=300)
-        except DB_EXCEPTIONS as exc:
-            raise_db_unavailable(exc)
-
-        try:
             image_result = await run_in_threadpool(
                 analyze_image,
                 content,
                 hashes["sha256"],
-                prior_records,
+                [],
                 include_data_uris=False,
             )
         except ValueError as exc:
@@ -159,6 +151,25 @@ async def run_forensic_pipeline(
         observations = image_result.pop("findings")
         raw_artifact_bytes = image_result.pop("artifact_bytes", None)
         artifact_hashes = image_result.get("artifact_hashes") or artifact_hashes
+
+        try:
+            candidates, similarity_search_truncated = await fetch_similarity_candidates(
+                db,
+                user.id,
+                sha256=hashes["sha256"],
+                image_hash=image_result.get("perceptual_hash"),
+                image_mime_types=SUPPORTED_IMAGE_MIME_TYPES,
+            )
+        except DB_EXCEPTIONS as exc:
+            raise_db_unavailable(exc)
+
+        apply_similarity_results(
+            image_result,
+            observations,
+            sha256=hashes["sha256"],
+            candidates=candidates,
+            similarity_search_truncated=similarity_search_truncated,
+        )
         metadata["forensics"] = image_result
 
     from app.services.trust_engine import trust_engine

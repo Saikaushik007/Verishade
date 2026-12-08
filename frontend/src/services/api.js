@@ -121,6 +121,47 @@ export async function listScans(limit = 50, caseId = undefined) {
   return (await api.get('/scans', { params })).data;
 }
 
+export async function listScansPage({ limit = 20, caseId = undefined, cursor = null } = {}) {
+  const params = { limit };
+  if (caseId !== undefined && caseId !== null && caseId !== '') params.case_id = caseId;
+  if (cursor) params.cursor = cursor;
+  const response = await api.get('/scans', { params });
+  return {
+    items: Array.isArray(response.data) ? response.data : [],
+    nextCursor: response.headers?.['x-next-cursor'] || null,
+  };
+}
+
+// --- Stage 6.3C: Durable Asynchronous Forensic Jobs ---
+
+export async function submitJob(file, { caseId = null, idempotencyKey = null } = {}) {
+  const body = new FormData();
+  body.append('file', file);
+  if (caseId) body.append('case_id', caseId);
+  const headers = {};
+  if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+  return (await api.post('/jobs', body, { headers })).data;
+}
+
+export async function listJobs({ status = null, limit = 25, cursor = null } = {}) {
+  const params = { limit };
+  if (status) params.status = status;
+  if (cursor) params.cursor = cursor;
+  const response = await api.get('/jobs', { params });
+  return {
+    items: Array.isArray(response.data) ? response.data : [],
+    nextCursor: response.headers?.['x-next-cursor'] || null,
+  };
+}
+
+export async function getJob(jobId) {
+  return (await api.get(`/jobs/${encodeURIComponent(jobId)}`)).data;
+}
+
+export async function cancelJob(jobId) {
+  return (await api.post(`/jobs/${encodeURIComponent(jobId)}/cancel`, {})).data;
+}
+
 export async function getScan(id) {
   return (await api.get(`/scan/${encodeURIComponent(id)}`)).data;
 }
@@ -193,6 +234,14 @@ export async function detachScanFromCase(caseId, scanId) {
   return (await api.delete(`/cases/${encodeURIComponent(caseId)}/investigations/${encodeURIComponent(scanId)}`)).data;
 }
 
+export async function applyCaseRetentionHold(caseId, reason) {
+  return (await api.post(`/cases/${encodeURIComponent(caseId)}/retention-hold`, { reason })).data;
+}
+
+export async function releaseCaseRetentionHold(caseId, reason) {
+  return (await api.post(`/cases/${encodeURIComponent(caseId)}/retention-hold/release`, { reason })).data;
+}
+
 // --- Administrator Console ---
 
 export async function adminListUsers() {
@@ -209,6 +258,41 @@ export async function adminUpdateUserPrivileges(userId, payload) {
 
 export async function adminListAuditLogs(limit = 50) {
   return (await api.get('/admin/audit-logs', { params: { limit } })).data;
+}
+
+export async function adminListAuditLogsPage({ limit = 50, action = '', cursor = null } = {}) {
+  const params = { limit };
+  if (action && action.trim()) params.action = action.trim();
+  if (cursor) params.cursor = cursor;
+  const response = await api.get('/admin/audit-logs', { params });
+  return {
+    items: Array.isArray(response.data) ? response.data : [],
+    nextCursor: response.headers?.['x-next-cursor'] || null,
+  };
+}
+
+export async function adminGetTelemetry() {
+  return (await api.get('/admin/telemetry')).data;
+}
+
+export async function adminListQuarantine({ limit = 50, cursor = null } = {}) {
+  const params = { limit };
+  if (cursor) params.cursor = cursor;
+  const response = await api.get('/admin/quarantine', { params });
+  return {
+    count: response.data?.count ?? 0,
+    items: Array.isArray(response.data?.items) ? response.data.items : [],
+    nextCursor: response.headers?.['x-next-cursor'] || null,
+  };
+}
+
+export async function adminAssignQuarantined(investigationId, { targetUserId, reason }) {
+  return (
+    await api.post(`/admin/quarantine/${encodeURIComponent(investigationId)}/assign`, {
+      target_user_id: targetUserId,
+      reason,
+    })
+  ).data;
 }
 
 // --- Health & Readiness ---

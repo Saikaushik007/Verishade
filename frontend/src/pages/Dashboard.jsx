@@ -1,6 +1,39 @@
-import { createElement, useEffect, useRef, useState } from 'react';
-import { Activity, ArrowDownLeft, ArrowRight, BadgeCheck, FileAudio2, FileImage, FileSearch2, FileText, Fingerprint, FolderKanban, History, Image as ImageIcon, LoaderCircle, LockKeyhole, ShieldAlert, ShieldCheck, Sparkles, Upload, Video } from 'lucide-react';
-import { getHealth, listCases, listScans, scanFile } from '../services/api';
+import { createElement, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Activity,
+  ArrowDownLeft,
+  ArrowRight,
+  BadgeCheck,
+  CheckCircle2,
+  Clock3,
+  FileAudio2,
+  FileImage,
+  FileSearch2,
+  FileText,
+  Fingerprint,
+  FolderKanban,
+  History,
+  Image as ImageIcon,
+  Layers,
+  LoaderCircle,
+  LockKeyhole,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Upload,
+  Video,
+  XCircle,
+} from 'lucide-react';
+import { getHealth, getScan, listCases, listScansPage, scanFile } from '../services/api';
+import {
+  ACTIVE_JOB_STATUSES,
+  CANCELLABLE_JOB_STATUSES,
+  JOB_STAGE_LABELS,
+  JOB_STAGE_SEQUENCE,
+  generateIdempotencyKey,
+  useJobQueue,
+} from '../hooks/useJobQueue';
 import ResultsView from '../components/ResultsView';
 
 const ACCEPT = '.jpg,.jpeg,.png,.webp,.gif,.mp4,.mov,.webm,.mp3,.wav,.m4a,.pdf,.docx';
@@ -13,28 +46,87 @@ const kinds = [
 
 const formatBytes = (bytes = 0) => (bytes > 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`);
 
+function dedupeScans(existing, incoming) {
+  const seen = new Set();
+  const merged = [];
+  for (const item of [...existing, ...incoming]) {
+    const id = item?.id || item?._id;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    merged.push(item);
+  }
+  return merged;
+}
+
 export default function Dashboard({ onAction, onOpenRecord, user }) {
   const picker = useRef(null);
   const previewRef = useRef(null);
+  const idempotencyKeyRef = useRef('');
+
   const [file, setFile] = useState(null);
   const [previewUrl, setPreviewUrl] = useState('');
   const [selectedCaseId, setSelectedCaseId] = useState('');
+  const [submissionMode, setSubmissionMode] = useState('async');
   const [cases, setCases] = useState([]);
   const [dragging, setDragging] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [syncLoading, setSyncLoading] = useState(false);
+  const [openingJobId, setOpeningJobId] = useState('');
   const [error, setError] = useState('');
   const [result, setResult] = useState(null);
+
   const [history, setHistory] = useState([]);
+  const [historyCursor, setHistoryCursor] = useState(null);
+  const [loadingMoreHistory, setLoadingMoreHistory] = useState(false);
+  const [historyNotice, setHistoryNotice] = useState('');
   const [health, setHealth] = useState('checking');
 
+  const loadRecentFirstPage = useCallback(async () => {
+    try {
+      const page = await listScansPage({ limit: 5 });
+      setHistory(page.items);
+      setHistoryCursor(page.nextCursor);
+      setHistoryNotice('');
+    } catch {
+      setHistory([]);
+      setHistoryCursor(null);
+    }
+  }, []);
+
+  const loadMoreRecent = useCallback(async () => {
+    if (!historyCursor || loadingMoreHistory) return;
+    setLoadingMoreHistory(true);
+    setHistoryNotice('');
+    try {
+      const page = await listScansPage({ limit: 5, cursor: historyCursor });
+      setHistory((prev) => dedupeScans(prev, page.items));
+      setHistoryCursor(page.nextCursor);
+    } catch (cause) {
+      if (cause?.response?.status === 400) {
+        setHistoryNotice('Pagination cursor expired or changed; refreshed to the latest investigations.');
+        await loadRecentFirstPage();
+      } else {
+        setHistoryNotice(cause?.response?.data?.detail || 'Could not load additional investigations.');
+      }
+    } finally {
+      setLoadingMoreHistory(false);
+    }
+  }, [historyCursor, loadingMoreHistory, loadRecentFirstPage]);
+
+  const jobQueue = useJobQueue({
+    pollIntervalMs: 2000,
+    onJobCompleted: () => {
+      loadRecentFirstPage();
+    },
+  });
+
   useEffect(() => {
-    listScans(4).then(setHistory).catch(() => setHistory([]));
+    loadRecentFirstPage();
     listCases(false).then(setCases).catch(() => setCases([]));
     getHealth().then(() => setHealth('online')).catch(() => setHealth('offline'));
     return () => {
       if (previewRef.current) URL.revokeObjectURL(previewRef.current);
     };
-  }, []);
+  }, [loadRecentFirstPage]);
 
   const chooseFile = (candidate) => {
     if (!candidate) return;
@@ -48,34 +140,86 @@ export default function Dashboard({ onAction, onOpenRecord, user }) {
       return;
     }
     setError('');
+    jobQueue.setError('');
     setResult(null);
     setFile(candidate);
+    idempotencyKeyRef.current = generateIdempotencyKey();
     if (previewRef.current) URL.revokeObjectURL(previewRef.current);
     previewRef.current = candidate.type.startsWith('image/') ? URL.createObjectURL(candidate) : null;
     setPreviewUrl(previewRef.current || '');
   };
 
-  const resetUpload = () => {
-    setResult(null);
+  const clearSelectedFile = () => {
     setFile(null);
+    idempotencyKeyRef.current = '';
     if (previewRef.current) URL.revokeObjectURL(previewRef.current);
     previewRef.current = null;
     setPreviewUrl('');
-    listScans(4).then(setHistory).catch(() => {});
+    if (picker.current) picker.current.value = '';
   };
 
+  const handleCaseChange = (nextCaseId) => {
+    setSelectedCaseId(nextCaseId);
+    if (file) {
+      idempotencyKeyRef.current = generateIdempotencyKey();
+    }
+  };
+
+  const resetUpload = () => {
+    setResult(null);
+    clearSelectedFile();
+    loadRecentFirstPage();
+  };
+
+  const busy = syncLoading || jobQueue.submitting;
+
   const investigate = async () => {
-    if (!file || loading) return;
-    setLoading(true);
+    if (!file || busy) return;
     setError('');
+    jobQueue.setError('');
+
+    if (submissionMode === 'async') {
+      try {
+        const key = idempotencyKeyRef.current || generateIdempotencyKey();
+        idempotencyKeyRef.current = key;
+        await jobQueue.enqueue(file, {
+          caseId: selectedCaseId || null,
+          idempotencyKey: key,
+        });
+        clearSelectedFile();
+      } catch {
+        // Error banner is populated by jobQueue.error; retain idempotencyKeyRef for retry safety.
+      }
+      return;
+    }
+
+    setSyncLoading(true);
     try {
       const data = await scanFile(file, selectedCaseId || null);
       setResult(data);
-      listScans(4).then(setHistory).catch(() => {});
+      loadRecentFirstPage();
     } catch (cause) {
       setError(cause?.response?.data?.detail || 'Could not complete investigation. Verify database readiness and try again.');
     } finally {
-      setLoading(false);
+      setSyncLoading(false);
+    }
+  };
+
+  const openCompletedJob = async (job) => {
+    if (!job?.result_investigation_id || openingJobId) return;
+    setOpeningJobId(job.job_id);
+    setError('');
+    try {
+      const analysis = await getScan(job.result_investigation_id);
+      if (onOpenRecord) {
+        onOpenRecord(analysis);
+      } else {
+        setResult(analysis);
+      }
+    } catch (cause) {
+      setError(cause?.response?.data?.detail || 'Could not load completed investigation result.');
+    } finally {
+      setOpeningJobId('');
     }
   };
 
@@ -92,6 +236,8 @@ export default function Dashboard({ onAction, onOpenRecord, user }) {
       </div>
     );
   }
+
+  const combinedError = error || jobQueue.error;
 
   return (
     <div className="page-wrap dashboard">
@@ -114,9 +260,31 @@ export default function Dashboard({ onAction, onOpenRecord, user }) {
             <div className="secure-chip"><LockKeyhole size={14} /> PRIVATE TO {user?.full_name?.toUpperCase() || 'YOU'}</div>
           </div>
 
+          <div className="mode-toggle-row">
+            <span className="mode-label"><Layers size={14}/> Processing mode</span>
+            <div className="filter-tabs" role="group" aria-label="Investigation processing mode">
+              <button
+                type="button"
+                className={submissionMode === 'async' ? 'selected' : ''}
+                onClick={() => setSubmissionMode('async')}
+                disabled={busy}
+              >
+                Durable async queue
+              </button>
+              <button
+                type="button"
+                className={submissionMode === 'sync' ? 'selected' : ''}
+                onClick={() => setSubmissionMode('sync')}
+                disabled={busy}
+              >
+                Direct sync scan
+              </button>
+            </div>
+          </div>
+
           <div className="case-assign-bar">
             <FolderKanban size={15}/>
-            <select value={selectedCaseId} onChange={(e) => setSelectedCaseId(e.target.value)} disabled={loading}>
+            <select value={selectedCaseId} onChange={(e) => handleCaseChange(e.target.value)} disabled={busy}>
               <option value="">Standalone investigation (assign to a case optionally)</option>
               {cases.map((c) => {
                 const cid = c.id || c._id;
@@ -141,7 +309,7 @@ export default function Dashboard({ onAction, onOpenRecord, user }) {
             {file ? (
               <>
                 <div className="drop-title">{file.name}</div>
-                <div className="drop-subtitle">{formatBytes(file.size)} · Ready for examination</div>
+                <div className="drop-subtitle">{formatBytes(file.size)} · Ready for {submissionMode === 'async' ? 'durable background queue' : 'direct synchronous examination'}</div>
               </>
             ) : (
               <>
@@ -158,11 +326,15 @@ export default function Dashboard({ onAction, onOpenRecord, user }) {
               ))}
             </div>
           </div>
-          {error && <div className="error-banner"><ShieldAlert size={17}/>{error}</div>}
+          {combinedError && <div className="error-banner"><ShieldAlert size={17}/><span>{combinedError}</span></div>}
           <div className="upload-footer">
-            <div className="privacy-note"><LockKeyhole size={14}/> Original SHA-256 recorded · originals not retained</div>
-            <button className="button-primary" onClick={investigate} disabled={!file || loading}>
-              {loading ? <><LoaderCircle size={17} className="spin"/> Examining evidence</> : <>Start investigation <ArrowRight size={17}/></>}
+            <div className="privacy-note"><LockKeyhole size={14}/> Original SHA-256 recorded · originals not retained by default</div>
+            <button className="button-primary" onClick={investigate} disabled={!file || busy}>
+              {busy ? (
+                <><LoaderCircle size={17} className="spin"/> {submissionMode === 'async' ? 'Enqueueing job' : 'Examining evidence'}</>
+              ) : (
+                <>{submissionMode === 'async' ? 'Queue background job' : 'Run sync investigation'} <ArrowRight size={17}/></>
+              )}
             </button>
           </div>
         </section>
@@ -189,10 +361,90 @@ export default function Dashboard({ onAction, onOpenRecord, user }) {
         </aside>
       </div>
 
+      {/* Stage 6.4: Durable Background Job Monitor */}
+      <div className="section-heading recent-heading">
+        <div>
+          <div className="eyebrow">DURABLE ASYNC PIPELINE</div>
+          <h2>Background forensic jobs</h2>
+        </div>
+        <button type="button" className="text-button" onClick={jobQueue.refreshJobs} disabled={jobQueue.loadingList}>
+          <RefreshCw size={14} className={jobQueue.hasActiveJobs ? 'spin' : ''}/> Refresh jobs
+        </button>
+      </div>
+      {jobQueue.pollWarning && <div className="status-note"><Clock3 size={15}/><span>{jobQueue.pollWarning}</span></div>}
+      <div className="recent-list job-queue-list">
+        {jobQueue.loadingList ? (
+          <div className="empty-recent"><LoaderCircle size={16} className="spin"/> Loading background job queue…</div>
+        ) : jobQueue.jobs.length ? jobQueue.jobs.map((job) => {
+          const isActive = ACTIVE_JOB_STATUSES.has(job.status);
+          const canCancel = CANCELLABLE_JOB_STATUSES.has(job.status);
+          const stageIndex = JOB_STAGE_SEQUENCE.indexOf(job.stage);
+          const statusTone = job.status === 'completed' ? 'good' : job.status === 'failed' || job.status === 'cancelled' ? 'flag' : 'mid';
+          return (
+            <div className="job-row" key={job.job_id}>
+              <div className="job-row-top">
+                <div className="recent-file-icon">
+                  {isActive ? <LoaderCircle size={17} className="spin"/> : job.status === 'completed' ? <CheckCircle2 size={17}/> : <XCircle size={17}/>}
+                </div>
+                <div className="recent-name">
+                  <b>{job.filename}</b>
+                  <small>
+                    Stage: {JOB_STAGE_LABELS[job.stage] || job.stage} · Attempt {job.attempt}/{job.max_attempts} · {new Date(job.created_at).toLocaleString()}
+                  </small>
+                </div>
+                <span className={`verdict-chip ${statusTone}`}>{job.status}</span>
+                <div className="row-actions">
+                  {canCancel && (
+                    <button
+                      type="button"
+                      className="text-button danger-text"
+                      disabled={jobQueue.cancellingId === job.job_id}
+                      onClick={() => jobQueue.cancel(job.job_id)}
+                    >
+                      {jobQueue.cancellingId === job.job_id ? 'Cancelling…' : 'Cancel'}
+                    </button>
+                  )}
+                  {job.status === 'completed' && job.result_investigation_id && (
+                    <button
+                      type="button"
+                      className="text-button"
+                      disabled={openingJobId === job.job_id}
+                      onClick={() => openCompletedJob(job)}
+                    >
+                      {openingJobId === job.job_id ? 'Opening…' : <>Open result <ArrowRight size={14}/></>}
+                    </button>
+                  )}
+                </div>
+              </div>
+              {isActive && (
+                <div className="job-stage-track" aria-label="Current processing stage">
+                  {JOB_STAGE_SEQUENCE.slice(0, -1).map((step, idx) => (
+                    <span
+                      key={step}
+                      className={`job-stage-pill ${idx < stageIndex ? 'done' : idx === stageIndex ? 'current' : ''}`}
+                    >
+                      {JOB_STAGE_LABELS[step]}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {job.error?.message && (
+                <div className="job-error-note">
+                  <ShieldAlert size={13}/> <span><b>{job.error.code}:</b> {job.error.message}</span>
+                </div>
+              )}
+            </div>
+          );
+        }) : (
+          <div className="empty-recent"><Layers size={17}/> Queued background forensic jobs will appear here with live stage progress.</div>
+        )}
+      </div>
+
       <div className="section-heading recent-heading">
         <div><div className="eyebrow">YOUR PRIVATE WORKSPACE</div><h2>Recent investigations</h2></div>
         <button className="text-button" onClick={() => onAction?.('logs')}>View archive <ArrowRight size={15}/></button>
       </div>
+      {historyNotice && <div className="status-note"><Clock3 size={15}/><span>{historyNotice}</span></div>}
       <div className="recent-list">
         {history.length ? history.map((item) => (
           <button
@@ -213,6 +465,13 @@ export default function Dashboard({ onAction, onOpenRecord, user }) {
           <div className="empty-recent"><History size={18}/> Investigations you run in your account will appear here.</div>
         )}
       </div>
+      {historyCursor && (
+        <div className="pagination-row">
+          <button type="button" className="text-button" onClick={loadMoreRecent} disabled={loadingMoreHistory}>
+            {loadingMoreHistory ? <><LoaderCircle size={14} className="spin"/> Loading next page…</> : <>Load more investigations <ArrowRight size={14}/></>}
+          </button>
+        </div>
+      )}
       <div className="footnote">
         <span>VERISHADE AI · EVIDENCE, EXPLAINED</span>
         <span>Signals support investigation; they do not establish factual truth on their own.</span>

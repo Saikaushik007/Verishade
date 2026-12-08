@@ -222,9 +222,9 @@ export default function App() {
       />
     </div>
   ) : activeTab === 'cases' ? (
-    <CasesView onOpenInvestigation={openArchiveRecord}/>
+    <CasesView onOpenInvestigation={openArchiveRecord} user={session.user}/>
   ) : activeTab === 'logs' ? (
-    <LogsView onSelect={openArchiveRecord}/>
+    <LogsView onSelect={openArchiveRecord} user={session.user}/>
   ) : activeTab === 'profile' ? (
     <ProfileView session={session} onSessionUpdate={setSession} onLogout={handleLogout}/>
   ) : activeTab === 'settings' ? (

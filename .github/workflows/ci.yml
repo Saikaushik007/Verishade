@@ -127,4 +127,4 @@ jobs:
         run: docker build -t verishade-frontend:ci ./frontend
 
       - name: Verify frontend Nginx configuration
-        run: docker run --rm verishade-frontend:ci nginx -t
+        run: docker run --rm --add-host=backend:127.0.0.1 verishade-frontend:ci nginx -t

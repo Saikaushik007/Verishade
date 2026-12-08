@@ -298,6 +298,16 @@ class Settings(BaseSettings):
                 "Configuration error: VERISHADE_COOKIE_SAMESITE='none' requires VERISHADE_COOKIE_SECURE=true."
             )
 
+        # Stage 6.3C.4 cross-field worker & retry operational invariants
+        if self.VERISHADE_JOB_RETRY_MAX_SECONDS < self.VERISHADE_JOB_RETRY_BASE_SECONDS:
+            raise ConfigurationError(
+                "Configuration error: VERISHADE_JOB_RETRY_MAX_SECONDS must be greater than or equal to VERISHADE_JOB_RETRY_BASE_SECONDS."
+            )
+        if self.VERISHADE_WORKER_HEARTBEAT_STALE_SECONDS <= self.VERISHADE_WORKER_HEARTBEAT_SECONDS:
+            raise ConfigurationError(
+                "Configuration error: VERISHADE_WORKER_HEARTBEAT_STALE_SECONDS must be strictly greater than VERISHADE_WORKER_HEARTBEAT_SECONDS."
+            )
+
         if self.is_production:
             secret = self.VERISHADE_SECRET_KEY.get_secret_value().strip()
             if len(secret) < 32 or secret.lower() in _PLACEHOLDER_SECRETS:
@@ -311,6 +321,10 @@ class Settings(BaseSettings):
             if not self.cookie_secure_effective:
                 raise ConfigurationError(
                     "Configuration error: VERISHADE_COOKIE_SECURE cannot be false when VERISHADE_ENV=production."
+                )
+            if self.VERISHADE_VAULT_BACKEND == "s3" and not self.VERISHADE_S3_VERIFY_TLS:
+                raise ConfigurationError(
+                    "Configuration error: VERISHADE_S3_VERIFY_TLS must be true when VERISHADE_ENV=production and VERISHADE_VAULT_BACKEND=s3."
                 )
 
 

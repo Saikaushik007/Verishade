@@ -22,7 +22,7 @@ class MongoDB:
     client: AsyncIOMotorClient | None = None
     db: Any = None
 
-    async def connect(self) -> bool:
+    async def connect(self, *, ensure_indexes: bool = True) -> bool:
         cfg = get_settings()
         timeout_ms = cfg.MONGODB_CONNECT_TIMEOUT_MS
         self.client = AsyncIOMotorClient(
@@ -35,10 +35,11 @@ class MongoDB:
         self.db = self.client[cfg.DATABASE_NAME]
         reachable = await self.ping()
         if reachable:
-            from app.db.indexes import ensure_security_indexes
+            if ensure_indexes:
+                from app.db.indexes import ensure_security_indexes
 
-            await ensure_security_indexes(self.db)
-            logger.info("MongoDB readiness verified (database=%s)", cfg.DATABASE_NAME)
+                await ensure_security_indexes(self.db)
+                logger.info("MongoDB readiness verified (database=%s)", cfg.DATABASE_NAME)
         else:
             logger.warning(
                 "MongoDB is not reachable at startup (database=%s); readiness probes and persistence routes will return 503 until MongoDB connects.",

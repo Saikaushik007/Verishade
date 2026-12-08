@@ -15,16 +15,21 @@ logger = logging.getLogger(__name__)
 class RedisClient:
     client: Any = None
 
-    async def connect(self) -> bool:
+    async def connect(self, *, socket_timeout_override: float | None = None) -> bool:
         cfg = get_settings()
-        timeout = cfg.REDIS_CONNECT_TIMEOUT_SECONDS
+        connect_timeout = cfg.REDIS_CONNECT_TIMEOUT_SECONDS
+        socket_timeout = (
+            float(socket_timeout_override)
+            if socket_timeout_override is not None
+            else connect_timeout
+        )
         self.client = redis.from_url(
             cfg.REDIS_URL,
             encoding="utf-8",
             decode_responses=True,
             protocol=2,
-            socket_connect_timeout=timeout,
-            socket_timeout=timeout,
+            socket_connect_timeout=connect_timeout,
+            socket_timeout=socket_timeout,
         )
         reachable = await self.ping()
         if reachable:

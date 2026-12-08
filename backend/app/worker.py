@@ -11,9 +11,14 @@ notifications are lost.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import logging
+import os
+from pathlib import Path
 import signal
+import sys
+import tempfile
 from typing import Any
 
 from app.core.config import get_settings
@@ -21,6 +26,7 @@ from app.core.logging_config import configure_logging
 from app.db.mongodb import mongodb
 from app.db.redis import redis_client
 from app.services.worker_service import (
+    check_worker_instance_health,
     claim_next_job,
     execute_claimed_job,
     make_worker_id,
@@ -31,6 +37,50 @@ from app.services.worker_service import (
 )
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_WORKER_ID_FILE = Path(tempfile.gettempdir()) / "verishade-worker.id"
+WORKER_REDIS_MIN_SOCKET_TIMEOUT_SECONDS = 5.0
+
+
+def _resolve_worker_id_file(override: str | Path | None = None) -> Path:
+    if override is not None:
+        return Path(override)
+    env_path = os.getenv("VERISHADE_WORKER_ID_FILE", "").strip()
+    if env_path:
+        return Path(env_path)
+    return DEFAULT_WORKER_ID_FILE
+
+
+def _write_worker_id_file(path: Path, worker_id: str) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(worker_id.strip(), encoding="utf-8")
+        tmp.replace(path)
+    except OSError as exc:
+        logger.warning(
+            "Could not persist worker identity file (%s)",
+            type(exc).__name__,
+            extra={"event": "worker.id_file_write_warning", "error_type": type(exc).__name__},
+        )
+
+
+def _remove_worker_id_file(path: Path, expected_worker_id: str) -> None:
+    try:
+        if path.is_file() and path.read_text(encoding="utf-8").strip() == expected_worker_id:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _read_worker_id_file(path: Path) -> str | None:
+    try:
+        if not path.is_file():
+            return None
+        val = path.read_text(encoding="utf-8").strip()
+        return val or None
+    except OSError:
+        return None
 
 
 class ForensicWorkerRunner:
@@ -218,19 +268,80 @@ class ForensicWorkerRunner:
             )
 
 
-async def run_worker_process() -> None:
+async def run_worker_healthcheck(
+    *,
+    worker_id: str | None = None,
+    worker_id_file: str | Path | None = None,
+) -> int:
+    """Instance-specific container healthcheck (`python -m app.worker --healthcheck`).
+
+    Returns exit code 0 iff MongoDB is reachable AND the specific worker instance
+    identified by `--worker-id`, `VERISHADE_WORKER_ID`, or the local worker identity
+    file has a fresh heartbeat within `VERISHADE_WORKER_HEARTBEAT_STALE_SECONDS`.
+    """
+    configure_logging()
+    target_worker_id = (
+        (worker_id or "").strip()
+        or os.getenv("VERISHADE_WORKER_ID", "").strip()
+        or (_read_worker_id_file(_resolve_worker_id_file(worker_id_file)) or "")
+    )
+    if not target_worker_id:
+        return 1
+
+    try:
+        # A4-M2: Read-only healthcheck connection (skip index DDL; connect() already pings).
+        connected = await mongodb.connect(ensure_indexes=False)
+        if not connected:
+            return 1
+        healthy = await check_worker_instance_health(mongodb.db, target_worker_id)
+        return 0 if healthy else 1
+    except Exception:
+        return 1
+    finally:
+        try:
+            await mongodb.close()
+        except Exception:
+            pass
+
+
+async def run_worker_process(
+    *,
+    worker_id: str | None = None,
+    worker_id_file: str | Path | None = None,
+) -> None:
     """Standalone process entrypoint connecting MongoDB + best-effort Redis and handling signals."""
     configure_logging()
     cfg = get_settings()
     cfg.validate_runtime_settings()
 
+    resolved_worker_id = (
+        (worker_id or "").strip()
+        or os.getenv("VERISHADE_WORKER_ID", "").strip()
+        or make_worker_id()
+    )
+    id_file = _resolve_worker_id_file(worker_id_file)
+
     try:
+        # A4-M3: Atomically overwrite any stale crashed-predecessor ID file BEFORE
+        # connecting to MongoDB/Redis so --healthcheck can never accept a dead
+        # predecessor's still-fresh heartbeat during startup or startup failure.
+        _write_worker_id_file(id_file, resolved_worker_id)
+
         # W-C1: Explicitly initialize MongoDB connection before requiring active DB readiness.
         await mongodb.connect()
         db = await mongodb.require_db()
-        await redis_client.connect()
+        # D-M2: Ensure Redis socket_timeout safely exceeds 1s BLPOP blocking timeout.
+        worker_redis_socket_timeout = max(
+            cfg.REDIS_CONNECT_TIMEOUT_SECONDS + 2.0,
+            WORKER_REDIS_MIN_SOCKET_TIMEOUT_SECONDS,
+        )
+        await redis_client.connect(socket_timeout_override=worker_redis_socket_timeout)
 
-        runner = ForensicWorkerRunner(db=db, redis_conn=redis_client.client)
+        runner = ForensicWorkerRunner(
+            db=db,
+            redis_conn=redis_client.client,
+            worker_id=resolved_worker_id,
+        )
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
@@ -241,6 +352,7 @@ async def run_worker_process() -> None:
 
         await runner.run()
     finally:
+        _remove_worker_id_file(id_file, resolved_worker_id)
         # O1: Close Redis then MongoDB independently so a close failure never skips
         # the other resource or masks an earlier startup/runner exception.
         try:
@@ -261,5 +373,43 @@ async def run_worker_process() -> None:
             )
 
 
+def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="VeriShade AI Forensic Background Worker")
+    parser.add_argument(
+        "--healthcheck",
+        action="store_true",
+        help="Verify MongoDB connectivity and a fresh heartbeat for this worker instance.",
+    )
+    parser.add_argument(
+        "--worker-id",
+        default=None,
+        help="Explicit worker instance ID (defaults to VERISHADE_WORKER_ID or instance ID file).",
+    )
+    parser.add_argument(
+        "--worker-id-file",
+        default=None,
+        help="Path to local worker instance ID file used by --healthcheck.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_cli_args(argv)
+    if args.healthcheck:
+        return asyncio.run(
+            run_worker_healthcheck(
+                worker_id=args.worker_id,
+                worker_id_file=args.worker_id_file,
+            )
+        )
+    asyncio.run(
+        run_worker_process(
+            worker_id=args.worker_id,
+            worker_id_file=args.worker_id_file,
+        )
+    )
+    return 0
+
+
 if __name__ == "__main__":
-    asyncio.run(run_worker_process())
+    sys.exit(main())

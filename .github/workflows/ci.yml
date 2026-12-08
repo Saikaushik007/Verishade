@@ -92,4 +92,39 @@ jobs:
 
       - name: Production build
         working-directory: frontend
+        env:
+          VITE_API_URL: ""
         run: npm run build
+
+      - name: Verify production bundle has no hardcoded localhost API URLs
+        working-directory: frontend
+        run: |
+          if grep -rn "localhost:8000" dist/assets/; then
+            echo "ERROR: Hardcoded localhost:8000 found in production bundle"
+            exit 1
+          fi
+
+  deployment-and-docker-validation:
+    name: Deployment (Compose Config & Docker Image Hardening)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate docker-compose.yml configuration
+        run: docker compose config -q
+
+      - name: Build backend container image
+        run: docker build -t verishade-backend:ci ./backend
+
+      - name: Verify backend non-root user and worker CLI
+        run: |
+          test "$(docker run --rm verishade-backend:ci id -u)" != "0"
+          docker run --rm verishade-backend:ci python -m app.worker --help
+
+      - name: Build frontend production container image
+        run: docker build -t verishade-frontend:ci ./frontend
+
+      - name: Verify frontend Nginx configuration
+        run: docker run --rm verishade-frontend:ci nginx -t

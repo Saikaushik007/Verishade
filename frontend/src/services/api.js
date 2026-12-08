@@ -53,7 +53,7 @@ export function apiDocsUrl() {
   if (configuredApi) {
     return `${configuredApi.replace(/\/api\/v1$/, '')}/docs`;
   }
-  return 'http://localhost:8000/docs';
+  return '/docs';
 }
 
 // --- Authentication & Profile ---

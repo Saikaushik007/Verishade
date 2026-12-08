@@ -582,8 +582,11 @@ class Stage63C3WorkerTests(unittest.TestCase):
             events.append("mongo.close")
             state["connected"] = False
 
-        async def _fake_redis_connect() -> bool:
+        redis_timeout_overrides: list[float | None] = []
+
+        async def _fake_redis_connect(*, socket_timeout_override: float | None = None) -> bool:
             events.append("redis.connect")
+            redis_timeout_overrides.append(socket_timeout_override)
             return False
 
         async def _fake_redis_close() -> None:

@@ -996,12 +996,45 @@ async def execute_claimed_job(
         reset_job_id(job_ctx_token)
 
 
+async def check_worker_instance_health(
+    db: Any,
+    worker_id: str,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Verify MongoDB responsiveness and a fresh heartbeat for a specific worker instance (C7/D-M3)."""
+    if db is None or not isinstance(worker_id, str) or not worker_id.strip():
+        return False
+    heartbeats = getattr(db, "worker_heartbeats", None)
+    if heartbeats is None:
+        return False
+    cfg = get_settings()
+    ts = now or datetime.now(timezone.utc)
+    fresh_cutoff = ts - timedelta(seconds=cfg.VERISHADE_WORKER_HEARTBEAT_STALE_SECONDS)
+    doc = await heartbeats.find_one(
+        {
+            "_id": worker_id.strip(),
+            "last_heartbeat_at": {"$gte": fresh_cutoff},
+        },
+        {"_id": 1, "last_heartbeat_at": 1},
+    )
+    return doc is not None
+
+
 async def pop_redis_wakeup_job_id(redis_conn: Any, *, timeout_seconds: float = 1.0) -> str | None:
     """Best-effort Redis wake-up consumer (`BLPOP`); returns job_id or None on timeout/outage."""
     if redis_conn is None:
         return None
+    blpop_timeout = max(1, int(round(timeout_seconds)))
     try:
-        item = await redis_conn.blpop(REDIS_JOB_WAKEUP_QUEUE, timeout=max(1, int(round(timeout_seconds))))
+        item = await redis_conn.blpop(REDIS_JOB_WAKEUP_QUEUE, timeout=blpop_timeout)
+    except (TimeoutError, asyncio.TimeoutError):
+        # Idle BLPOP socket timeout is benign; MongoDB fallback polling remains authoritative.
+        logger.debug(
+            "Redis wake-up BLPOP timed out waiting for notification",
+            extra={"event": "worker.redis_wakeup_timeout"},
+        )
+        return None
     except Exception as exc:
         logger.warning(
             "Redis wake-up BLPOP failed; falling back to MongoDB polling (%s)",

@@ -1,59 +1,143 @@
-version: '3.8'
+x-backend-common: &backend-common
+  build:
+    context: ./backend
+    args:
+      INSTALL_AI_MODEL: ${INSTALL_AI_MODEL:-false}
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    VERISHADE_ENV: ${VERISHADE_ENV:-development}
+    CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost:5173,http://localhost:5174,http://localhost:5179}
+    VERISHADE_PUBLIC_BASE_URL: ${VERISHADE_PUBLIC_BASE_URL:-http://localhost:5173}
+    MONGODB_URL: mongodb://mongo:27017
+    DATABASE_NAME: ${DATABASE_NAME:-verishade}
+    MONGODB_CONNECT_TIMEOUT_MS: ${MONGODB_CONNECT_TIMEOUT_MS:-3000}
+    REDIS_URL: redis://redis:6379/0
+    REDIS_CONNECT_TIMEOUT_SECONDS: ${REDIS_CONNECT_TIMEOUT_SECONDS:-2.0}
+    VERISHADE_SECRET_KEY: ${VERISHADE_SECRET_KEY:-}
+    VERISHADE_INITIAL_ADMIN_EMAIL: ${VERISHADE_INITIAL_ADMIN_EMAIL:-}
+    VERISHADE_AI_MODEL_ID: ${VERISHADE_AI_MODEL_ID:-}
+    VERISHADE_C2PA_TRUST_ANCHORS_FILE: ${VERISHADE_C2PA_TRUST_ANCHORS_FILE:-}
+    VERISHADE_WEB_DISCOVERY_ENABLED: ${VERISHADE_WEB_DISCOVERY_ENABLED:-false}
+    VERISHADE_WEB_DISCOVERY_PROVIDER: ${VERISHADE_WEB_DISCOVERY_PROVIDER:-google_vision}
+    GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:-}
+    GOOGLE_APPLICATION_CREDENTIALS: ${GOOGLE_APPLICATION_CREDENTIALS:-}
+    VERISHADE_LOG_LEVEL: ${VERISHADE_LOG_LEVEL:-INFO}
+    VERISHADE_LOG_FORMAT: ${VERISHADE_LOG_FORMAT:-json}
+    VERISHADE_TRUSTED_PROXIES: ${VERISHADE_TRUSTED_PROXIES:-}
+    VERISHADE_VAULT_BACKEND: ${VERISHADE_VAULT_BACKEND:-local}
+    VERISHADE_VAULT_LOCAL_DIR: /app/data/evidence_vault
+    VERISHADE_RETAIN_ORIGINALS: ${VERISHADE_RETAIN_ORIGINALS:-false}
+    VERISHADE_S3_ENDPOINT_URL: ${VERISHADE_S3_ENDPOINT_URL:-}
+    VERISHADE_S3_BUCKET: ${VERISHADE_S3_BUCKET:-}
+    VERISHADE_S3_REGION: ${VERISHADE_S3_REGION:-us-east-1}
+    VERISHADE_S3_ACCESS_KEY_ID: ${VERISHADE_S3_ACCESS_KEY_ID:-}
+    VERISHADE_S3_SECRET_ACCESS_KEY: ${VERISHADE_S3_SECRET_ACCESS_KEY:-}
+    VERISHADE_S3_KEY_PREFIX: ${VERISHADE_S3_KEY_PREFIX:-verishade-vault}
+    VERISHADE_S3_PATH_STYLE: ${VERISHADE_S3_PATH_STYLE:-true}
+    VERISHADE_S3_TIMEOUT_SECONDS: ${VERISHADE_S3_TIMEOUT_SECONDS:-15.0}
+    VERISHADE_S3_VERIFY_TLS: ${VERISHADE_S3_VERIFY_TLS:-true}
+    VERISHADE_CURSOR_TTL_SECONDS: ${VERISHADE_CURSOR_TTL_SECONDS:-3600}
+    VERISHADE_JOB_MAX_ATTEMPTS: ${VERISHADE_JOB_MAX_ATTEMPTS:-3}
+    VERISHADE_JOB_LEASE_SECONDS: ${VERISHADE_JOB_LEASE_SECONDS:-60}
+    VERISHADE_JOB_RETRY_BASE_SECONDS: ${VERISHADE_JOB_RETRY_BASE_SECONDS:-5}
+    VERISHADE_JOB_RETRY_MAX_SECONDS: ${VERISHADE_JOB_RETRY_MAX_SECONDS:-120}
+    VERISHADE_JOB_RETENTION_DAYS: ${VERISHADE_JOB_RETENTION_DAYS:-30}
+    VERISHADE_MAX_ACTIVE_JOBS_PER_USER: ${VERISHADE_MAX_ACTIVE_JOBS_PER_USER:-10}
+    VERISHADE_WORKER_CONCURRENCY: ${VERISHADE_WORKER_CONCURRENCY:-2}
+    VERISHADE_WORKER_POLL_INTERVAL_SECONDS: ${VERISHADE_WORKER_POLL_INTERVAL_SECONDS:-3.0}
+    VERISHADE_WORKER_HEARTBEAT_SECONDS: ${VERISHADE_WORKER_HEARTBEAT_SECONDS:-20.0}
+    VERISHADE_WORKER_HEARTBEAT_STALE_SECONDS: ${VERISHADE_WORKER_HEARTBEAT_STALE_SECONDS:-60}
+    VERISHADE_WORKER_SHUTDOWN_GRACE_SECONDS: ${VERISHADE_WORKER_SHUTDOWN_GRACE_SECONDS:-30.0}
+    VERISHADE_STAGING_ORPHAN_MAX_AGE_HOURS: ${VERISHADE_STAGING_ORPHAN_MAX_AGE_HOURS:-24}
+  volumes:
+    - vault_data:/app/data/evidence_vault
+    - model_cache:/home/verishade/.cache/huggingface
+  depends_on:
+    mongo:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
 
 services:
   backend:
-    build:
-      context: ./backend
-      args:
-        INSTALL_AI_MODEL: ${INSTALL_AI_MODEL:-false}
+    <<: *backend-common
     container_name: verishade-backend
     ports:
       - "8000:8000"
-    volumes:
-      - ./backend:/app
-      - model_cache:/root/.cache/huggingface
-    environment:
-      - MONGODB_URL=mongodb://mongo:27017
-      - REDIS_URL=redis://redis:6379/0
-      - VERISHADE_AI_MODEL_ID=${VERISHADE_AI_MODEL_ID:-}
-      - VERISHADE_WEB_DISCOVERY_ENABLED=${VERISHADE_WEB_DISCOVERY_ENABLED:-false}
-      - VERISHADE_WEB_DISCOVERY_PROVIDER=${VERISHADE_WEB_DISCOVERY_PROVIDER:-google_vision}
-      - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-}
-      - GOOGLE_APPLICATION_CREDENTIALS=${GOOGLE_APPLICATION_CREDENTIALS:-}
-    depends_on:
-      - mongo
-      - redis
-    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+    command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  worker:
+    <<: *backend-common
+    container_name: verishade-worker
+    command: ["python", "-m", "app.worker"]
+    stop_grace_period: 35s
+    mem_limit: 1536m
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.worker", "--healthcheck"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
 
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ""
     container_name: verishade-frontend
     ports:
-      - "5173:5173"
-    volumes:
-      - ./frontend:/app
-      - /app/node_modules
-    environment:
-      - VITE_API_URL=http://localhost:8000
+      - "5173:80"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
   mongo:
-    image: mongo:latest
+    image: mongo:7
     container_name: verishade-mongo
     ports:
       - "27017:27017"
     volumes:
       - mongo_data:/data/db
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "quit(db.adminCommand('ping').ok ? 0 : 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
 
   redis:
-    image: redis:alpine
+    image: redis:7-alpine
     container_name: verishade-redis
     ports:
       - "6379:6379"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
 
 volumes:
   mongo_data:
+  vault_data:
   model_cache:

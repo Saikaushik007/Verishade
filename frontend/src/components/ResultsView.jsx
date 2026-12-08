@@ -1,50 +1,409 @@
 import { useMemo, useState } from 'react';
-import { ArrowLeft, BadgeCheck, Check, CircleHelp, Clock3, Copy, Download, FileKey2, FileText, Fingerprint, GitBranch, Info, ShieldAlert, ShieldCheck } from 'lucide-react';
-import { reportUrl, resultEvidence, resultId, resultMime, resultSize } from '../services/api';
+import { ArrowLeft, BadgeCheck, Check, CircleHelp, Clock3, Copy, Download, FileKey2, FileText, Fingerprint, GitBranch, Info, LoaderCircle, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
+import { deleteScan, downloadReport, resultEvidence, resultId, resultMime, resultSize } from '../services/api';
 import CrossSourceIntelligence from './CrossSourceIntelligence';
 
-const bytes = (n) => n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(2)} MB` : `${(n / 1024).toFixed(1)} KB`;
-const displayValue = (value) => typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value ?? '—');
+const bytes = (n) => (n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(2)} MB` : `${(n / 1024).toFixed(1)} KB`);
+const displayValue = (value) => (typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value ?? '—'));
 const EMPTY_METADATA = {};
 
-export default function ResultsView({ data, assetPreview = '', onReset }) {
+export default function ResultsView({ data, user, assetPreview = '', onReset, onDeleted }) {
   const [copied, setCopied] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionError, setActionError] = useState('');
+
   const evidence = resultEvidence(data);
   const id = resultId(data) || 'unavailable';
+  const mimeType = resultMime(data);
+  const isImageInvestigation = mimeType.startsWith('image/');
   const metadata = data.metadata ?? EMPTY_METADATA;
-  const hash = metadata.hashes?.sha256;
+  const ingestion = data.ingestion || {};
+  const hash = ingestion.original_sha256 || metadata.hashes?.sha256;
   const forensics = metadata.forensics || {};
   const visualizations = forensics.visualizations || {};
   const aiDetection = forensics.ai_detection || { available: false };
   const correlation = data.correlation || {};
   const provenance = data.provenance || { state: 'verification_unavailable', manifest_found: null };
   const provenanceLabels = {
-    no_manifest: 'No embedded credentials', manifest_detected: 'Manifest detected',
-    manifest_validation_failed: 'Validation failed', asset_binding_failure: 'Asset binding failed',
-    certificate_expired: 'Signing certificate expired', certificate_revoked: 'Signing certificate revoked',
-    valid_signer_untrusted: 'Signature valid · signer untrusted', valid_trust_unestablished: 'Signature valid · trust unknown',
-    trusted_signer: 'Trusted under configured policy', unsupported_format: 'Format not supported',
-    verification_unavailable: 'Verification unavailable', verification_timeout: 'Verification timed out',
+    no_manifest: 'No embedded credentials',
+    manifest_detected: 'Manifest detected',
+    manifest_validation_failed: 'Validation failed',
+    asset_binding_failure: 'Asset binding failed',
+    certificate_expired: 'Signing certificate expired',
+    certificate_revoked: 'Signing certificate revoked',
+    valid_signer_untrusted: 'Signature valid · signer untrusted',
+    valid_trust_unestablished: 'Signature valid · trust unknown',
+    trusted_signer: 'Trusted under configured policy',
+    unsupported_format: 'Format not supported',
+    verification_unavailable: 'Verification unavailable',
+    verification_timeout: 'Verification timed out',
     remote_manifest_unavailable: 'Remote manifest not fetched',
   };
-  const provenanceTone = ['trusted_signer', 'valid_signer_untrusted', 'valid_trust_unestablished'].includes(provenance.state) ? 'good' : ['manifest_validation_failed', 'asset_binding_failure', 'certificate_expired', 'certificate_revoked'].includes(provenance.state) ? 'flag' : 'mid';
+  const provenanceTone = ['trusted_signer', 'valid_signer_untrusted', 'valid_trust_unestablished'].includes(provenance.state)
+    ? 'good'
+    : ['manifest_validation_failed', 'asset_binding_failure', 'certificate_expired', 'certificate_revoked'].includes(provenance.state)
+      ? 'flag'
+      : 'mid';
   const score = Math.max(0, Math.min(100, Number(data.trust_score) || 0));
   const verdictTone = score >= 80 ? 'good' : score >= 50 ? 'mid' : 'flag';
-  const metaRows = useMemo(() => Object.entries(metadata).flatMap(([key, value]) => ['hashes', 'forensics'].includes(key) ? [] : Object.entries(typeof value === 'object' && value !== null ? value : { value }).map(([subkey, subvalue]) => ({ key: key === 'value' ? subkey : `${key}.${subkey}`, value: displayValue(subvalue) }))), [metadata]);
-  const copyHash = async () => { if (!hash) return; await navigator.clipboard.writeText(hash); setCopied(true); setTimeout(() => setCopied(false), 1600); };
+  const metaRows = useMemo(
+    () => Object.entries(metadata).flatMap(([key, value]) => (
+      ['hashes', 'forensics'].includes(key)
+        ? []
+        : Object.entries(typeof value === 'object' && value !== null ? value : { value }).map(([subkey, subvalue]) => ({
+          key: key === 'value' ? subkey : `${key}.${subkey}`,
+          value: displayValue(subvalue),
+        }))
+    )),
+    [metadata],
+  );
 
-  return <div className="results-page">
-    <button className="back-link" onClick={onReset}><ArrowLeft size={16}/> New investigation</button>
-    <div className="results-title"><div><div className="eyebrow"><span className="eyebrow-dot"/> INVESTIGATION COMPLETE</div><h1>Evidence <span>brief.</span></h1></div><a className="button-primary report-button" href={reportUrl(id)} target="_blank" rel="noreferrer"><Download size={16}/> Download PDF report</a></div>
-    <section className="result-hero panel"><div className="score-ring" style={{ '--score': `${score * 3.6}deg` }}><div className="score-center"><strong>{score}</strong><span>indicator / 100</span></div></div><div className="result-summary"><span className={`verdict-chip ${verdictTone}`}><span className="verdict-dot"/>{data.verdict || 'Inconclusive'}</span><h2>{data.verdict === 'Inconclusive' ? 'The available evidence cannot decide.' : data.verdict === 'Suspicious Indicators' ? 'Some indicators merit review.' : data.verdict === 'Strong Manipulation Indicators' ? 'Multiple indicators merit review.' : 'Evidence summary'}</h2><p>This evidence-weighted indicator is a heuristic, not a calibrated probability that content is true or authentic. File identity, visual similarity and ELA observations do not establish origin.</p><div className="result-tags"><span><FileText size={14}/>{data.filename}</span><span><FileKey2 size={14}/>{resultMime(data)}</span><span><Clock3 size={14}/>{Number(data.processed_time || 0).toFixed(2)}s</span></div></div></section>
-    {forensics.width && <section className="panel visual-evidence"><div className="section-heading"><div><div className="eyebrow">IMAGE FORENSICS · {forensics.format}</div><h2>Visual evidence</h2></div><span className="count-chip">{forensics.width} × {forensics.height}</span></div><div className="visual-grid"><figure><div className="visual-frame">{assetPreview || visualizations.image_preview ? <img src={assetPreview || visualizations.image_preview} alt="Submitted image preview"/> : <div className="visual-empty">Image preview unavailable</div>}</div><figcaption><b>Submitted image</b><span>Preview only · {forensics.format} · {forensics.width} × {forensics.height}px</span></figcaption></figure><figure><div className="visual-frame heatmap-frame">{visualizations.ela_heatmap ? <img src={visualizations.ela_heatmap} alt="ELA difference visualization"/> : <div className="visual-empty">ELA unavailable for this format</div>}</div><figcaption><b>Error Level Analysis</b><span>{forensics.ela?.available ? `JPEG recompression difference · ${forensics.ela.outlier_tiles} relative outlier tiles` : forensics.ela?.reason || 'No ELA map was generated'}</span></figcaption></figure></div><div className="visual-caveat"><Info size={14}/><span>ELA highlights relative recompression differences. Texture, edges, prior saves and export settings can also create differences; the map does not prove editing.</span></div></section>}
-    <div className="result-metrics"><article className="metric-card"><div className="metric-icon lavender"><Fingerprint size={17}/></div><small>SHA-256 fingerprint</small><div className="hash-value">{hash ? `${hash.slice(0, 14)}…${hash.slice(-6)}` : 'Unavailable'}</div>{hash && <button className="copy-button" onClick={copyHash}>{copied ? <Check size={13}/> : <Copy size={13}/>} {copied ? 'Copied' : 'Copy hash'}</button>}</article><article className="metric-card"><div className="metric-icon mint"><FileText size={17}/></div><small>Evidence size</small><strong>{bytes(resultSize(data))}</strong><span>Detected file structure</span></article><article className="metric-card"><div className="metric-icon peach"><BadgeCheck size={17}/></div><small>Provenance assessment</small><strong>{provenanceLabels[provenance.state] || provenance.state}</strong><span>Separate from factual authenticity</span></article><article className="metric-card"><div className="metric-icon blue"><Clock3 size={17}/></div><small>Recorded at</small><strong>{data.upload_timestamp ? new Date(data.upload_timestamp).toLocaleDateString() : 'Today'}</strong><span>{data.upload_timestamp ? new Date(data.upload_timestamp).toLocaleTimeString() : 'Investigation complete'}</span></article></div>
-    <section className="panel provenance-panel"><div className="section-heading"><div><div className="eyebrow">DIGITAL PROVENANCE · C2PA CONTENT CREDENTIALS</div><h2>Declared origin &amp; edit history</h2></div><span className={`verdict-chip ${provenanceTone}`}>{provenanceLabels[provenance.state] || provenance.state}</span></div><p className="provenance-intro">{provenance.message || (provenance.manifest_found ? 'The official C2PA SDK inspected the embedded manifest.' : 'A missing manifest is neutral and does not indicate manipulation.')}</p><div className="provenance-facts"><div><small>Manifest validation</small><b>{provenance.validation_state || 'Not available'}</b></div><div><small>Claim signature</small><b>{provenance.signature_status || 'Not reported'}</b></div><div><small>Signer trust</small><b>{provenance.signer_trust || 'Unknown'}</b></div><div><small>Asset binding</small><b>{provenance.binding_status || 'Not reported'}</b></div><div><small>Signing certificate</small><b>{provenance.certificate_status || 'Not reported'}</b></div><div><small>Timestamp check</small><b>{provenance.timestamp_status || 'Not reported'}</b></div><div><small>Manifest records</small><b>{provenance.manifest_count ?? '—'}</b></div></div>{provenance.signature && <div className="provenance-signer"><BadgeCheck size={17}/><span><b>{provenance.signature.common_name || 'Signing identity not declared'}</b><small>{[provenance.signature.issuer, provenance.signature.alg && `Algorithm ${provenance.signature.alg}`, provenance.signature.time].filter(Boolean).join(' · ') || 'Certificate details unavailable'}</small></span></div>}{provenance.creators?.length > 0 && <p className="provenance-declared"><b>Declared creator:</b> {provenance.creators.join(', ')}</p>}{provenance.ai_declarations?.length > 0 && <details className="provenance-technical"><summary>Declared AI-related records ({provenance.ai_declarations.length})</summary>{provenance.ai_declarations.map((item, i) => <div key={i}><b>{item.label || item.action || item.source}</b><pre>{JSON.stringify(item, null, 2)}</pre></div>)}</details>}{provenance.timeline?.length > 0 && <div className="provenance-timeline"><b>Provenance timeline</b>{provenance.timeline.map((event, i) => <div className="timeline-row" key={`${event.event}-${i}`}><span className="timeline-dot"/><div><b>{event.event}</b><small>{event.when || 'Time unavailable'} · {event.certainty === 'declared' ? `Declared action${event.cryptographically_validated ? ' · claim signature validated' : ''}` : event.cryptographically_validated ? 'Cryptographically validated record' : 'Record validation unavailable'}{event.software ? ` · ${event.software}` : ''}</small></div></div>)}</div>}{provenance.ingredients?.length > 0 && <div className="provenance-related"><b>Ingredient assets</b>{provenance.ingredients.map((item, i) => <span key={i}>{item.title || 'Untitled ingredient'}{item.relationship ? ` · ${item.relationship}` : ''}</span>)}</div>}{provenance.validation_entries?.length > 0 && <details className="provenance-technical"><summary>Validation details ({provenance.validation_entries.length})</summary>{provenance.validation_entries.map((item, i) => <div key={`${item.code}-${i}`}><b className={item.level}>{item.level} · {item.code}</b><span>{item.explanation}</span></div>)}</details>}{provenance.assertions?.length > 0 && <details className="provenance-technical"><summary>Manifest assertions ({provenance.assertions.length})</summary>{provenance.assertions.map((item, i) => <div key={`${item.label}-${i}`}><b>{item.label}</b><pre>{JSON.stringify(item.data, null, 2)}</pre></div>)}</details>}{provenance.limitations?.map((item, i) => <div className="provenance-caveat" key={i}><Info size={14}/><span>{item}</span></div>)}</section>
-    <CrossSourceIntelligence investigationId={id} initialData={data.discovery || {}} localMatches={forensics.similarity_matches || []}/>
-    {forensics.width && <section className="panel similarity-panel"><div className="section-heading"><div><div className="eyebrow">LOCAL IMAGE COMPARISON</div><h2>Similar saved investigations</h2></div><span className="count-chip">Last 300 image cases</span></div>{forensics.similarity_matches?.length ? <div className="similarity-list">{forensics.similarity_matches.map((match) => <div className="similarity-row" key={match.investigation_id}><div className="similarity-mark"><Fingerprint size={16}/></div><div className="similarity-copy"><b>{match.filename}</b><small>{match.match_type === 'exact' ? 'Exact SHA-256 duplicate' : `Perceptual hash distance: ${match.hamming_distance} / 64 bits`}</small></div><span className={`match-kind ${match.match_type}`}>{match.match_type === 'exact' ? 'Exact match' : 'Visually similar'}</span></div>)}</div> : <div className="no-evidence"><Info size={16}/> No match was found in the recent stored investigation sample. This is not an internet-wide search.</div>}<div className="visual-caveat"><Info size={14}/><span>A perceptual-hash match indicates visual similarity only. It does not establish that two files share an origin, date, or context.</span></div></section>}
-    {forensics.width && <section className="panel correlation-panel"><div className="section-heading"><div><div className="eyebrow">EVIDENCE CORRELATION</div><h2>How the signals fit together</h2></div><GitBranch size={18} className="correlation-icon"/></div><div className="correlation-grid">{[['Observed facts', correlation.observed_facts], ['Supporting evidence', correlation.supporting], ['Indicators to review', correlation.concerns], ['Unknown or unavailable', correlation.unknowns]].map(([label, group]) => <div className="correlation-group" key={label}><b>{label}</b>{group?.length ? group.map((item, i) => <p key={`${item.category}-${i}`}><span>{item.category}</span>{item.description}</p>) : <p className="group-empty">No findings in this group.</p>}</div>)}</div>{correlation.conflicts?.length > 0 && <div className="conflict-note"><ShieldAlert size={15}/>{correlation.conflicts.join(' ')}</div>}{correlation.provenance_context?.map((context, i) => <div className="provenance-caveat" key={i}><Info size={14}/><span>{context}</span></div>)}<div className="next-steps"><b>What would help next</b>{(correlation.next_steps || []).map((step, i) => <p key={i}><span>{i + 1}</span>{step}</p>)}</div></section>}
-    <div className="results-columns"><section className="panel evidence-panel"><div className="section-heading"><div><div className="eyebrow">SIGNAL REVIEW</div><h2>What the engine found</h2></div><span className="count-chip">{evidence.length} findings</span></div>{evidence.length ? <div className="evidence-list">{evidence.map((item, index) => { const positive = item.status === 'verified'; return <article className="evidence-row" key={`${item.category}-${index}`}><div className={`evidence-status ${positive ? 'positive' : item.status === 'suspicious' || item.status === 'fake' ? 'caution' : ''}`}>{positive ? <ShieldCheck size={17}/> : item.status === 'suspicious' || item.status === 'fake' ? <ShieldAlert size={17}/> : <CircleHelp size={17}/>}</div><div className="evidence-copy"><div><b>{item.category}</b><span className={`status-label ${item.status}`}>{item.status}</span></div><p>{item.description}</p><small>{item.method || 'Backend evidence rule'} · impact {Number(item.score_impact || 0) > 0 ? '+' : ''}{item.score_impact ?? 0}</small>{item.limitations && <small className="finding-limitation">Limit: {item.limitations}</small>}</div></article>; })}</div> : <div className="no-evidence"><Info size={18}/> No evidence findings were returned by the current analysis rules.</div>}<div className="limitation-note"><Info size={15}/><span>{aiDetection.available ? 'The optional AI model output is an uncalibrated indicator and is excluded from the evidence-weighted score. ' : 'AI-image classification is unavailable until an optional local model is configured. No AI score was generated. '}ELA and perceptual similarity are limited indicators, not proof of manipulation or provenance.</span></div></section>
-      <aside className="panel metadata-panel"><div className="eyebrow">FILE DETAILS</div><h2>Metadata explorer</h2><div className="metadata-list">{metaRows.length ? metaRows.map((row) => <div className="metadata-row" key={row.key}><span>{row.key.replaceAll('_', ' ')}</span><b title={row.value}>{row.value}</b></div>) : <div className="no-evidence">No metadata was returned.</div>}</div><div className="record-id"><span>INVESTIGATION ID</span><code>{id}</code></div><div className="chain-note"><ShieldCheck size={16}/><span>Fingerprint recorded for this submitted file. This is not a complete chain of custody.</span></div></aside></div>
-    <div className="result-bottom"><span><Info size={14}/> Interpret findings in context. Missing data does not establish manipulation.</span><button className="text-button" onClick={onReset}>Investigate another file <ArrowLeft size={15}/></button></div>
-  </div>;
+  const copyHash = async () => {
+    if (!hash) return;
+    await navigator.clipboard.writeText(hash);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1600);
+  };
+
+  const handleDownloadPdf = async () => {
+    setActionBusy(true);
+    setActionError('');
+    try {
+      await downloadReport(id, data.filename);
+    } catch (cause) {
+      setActionError(cause?.response?.data?.detail || 'Could not download PDF report.');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleDeleteRecord = async () => {
+    if (!window.confirm(`Delete saved investigation '${data.filename}' permanently?`)) return;
+    setActionBusy(true);
+    setActionError('');
+    try {
+      await deleteScan(id);
+      (onDeleted || onReset)?.();
+    } catch (cause) {
+      setActionError(cause?.response?.data?.detail || 'Could not delete investigation record.');
+      setActionBusy(false);
+    }
+  };
+
+  return (
+    <div className="results-page">
+      <button className="back-link" onClick={onReset}><ArrowLeft size={16}/> Back to workspace</button>
+      <div className="results-title">
+        <div><div className="eyebrow"><span className="eyebrow-dot"/> INVESTIGATION COMPLETE</div><h1>Evidence <span>brief.</span></h1></div>
+        <div className="results-header-actions">
+          <button type="button" className="button-primary report-button" onClick={handleDownloadPdf} disabled={actionBusy || id === 'unavailable'}>
+            {actionBusy ? <LoaderCircle size={15} className="spin"/> : <Download size={16}/>} Download PDF report
+          </button>
+          <button type="button" className="text-button danger-text" onClick={handleDeleteRecord} disabled={actionBusy || id === 'unavailable'}>
+            <Trash2 size={14}/> Delete record
+          </button>
+        </div>
+      </div>
+
+      {actionError && <div className="error-banner"><ShieldAlert size={16}/><span>{actionError}</span></div>}
+
+      <section className="result-hero panel">
+        <div className="score-ring" style={{ '--score': `${score * 3.6}deg` }}>
+          <div className="score-center"><strong>{score}</strong><span>indicator / 100</span></div>
+        </div>
+        <div className="result-summary">
+          <span className={`verdict-chip ${verdictTone}`}><span className="verdict-dot"/>{data.verdict || 'Inconclusive'}</span>
+          <h2>
+            {data.verdict === 'Inconclusive'
+              ? 'The available evidence cannot decide.'
+              : data.verdict === 'Suspicious Indicators'
+                ? 'Some indicators merit review.'
+                : data.verdict === 'Strong Manipulation Indicators'
+                  ? 'Multiple indicators merit review.'
+                  : 'Evidence summary'}
+          </h2>
+          <p>
+            This uncalibrated evidence indicator is a heuristic summary (50 = neutral baseline), not a probability of authenticity.
+            SHA-256 identifies the submitted bytes; provenance and external web matches carry zero score weight.
+          </p>
+          <div className="result-tags">
+            <span><FileText size={14}/>{data.filename}</span>
+            <span><FileKey2 size={14}/>{mimeType}</span>
+            <span><Clock3 size={14}/>{Number(data.processed_time || 0).toFixed(2)}s</span>
+          </div>
+        </div>
+      </section>
+
+      {forensics.width && (
+        <section className="panel visual-evidence">
+          <div className="section-heading">
+            <div><div className="eyebrow">IMAGE FORENSICS · {forensics.format}</div><h2>Visual evidence</h2></div>
+            <span className="count-chip">{forensics.width} × {forensics.height}</span>
+          </div>
+          <div className="visual-grid">
+            <figure>
+              <div className="visual-frame">
+                {assetPreview || visualizations.image_preview
+                  ? <img src={assetPreview || visualizations.image_preview} alt="Submitted image preview"/>
+                  : <div className="visual-empty">Image preview unavailable</div>}
+              </div>
+              <figcaption>
+                <b>Derived 1200px preview (original not retained)</b>
+                <span>{forensics.format} · {forensics.width} × {forensics.height}px{ingestion.preview_sha256 ? ` · preview SHA-256 ${ingestion.preview_sha256.slice(0, 12)}…` : ''}</span>
+              </figcaption>
+            </figure>
+            <figure>
+              <div className="visual-frame heatmap-frame">
+                {visualizations.ela_heatmap
+                  ? <img src={visualizations.ela_heatmap} alt="ELA difference visualization"/>
+                  : <div className="visual-empty">ELA unavailable for this format</div>}
+              </div>
+              <figcaption>
+                <b>Error Level Analysis</b>
+                <span>{forensics.ela?.available ? `Computed on original JPEG bytes · ${forensics.ela.outlier_tiles} relative outlier tiles` : forensics.ela?.reason || 'No ELA map was generated'}</span>
+              </figcaption>
+            </figure>
+          </div>
+          <div className="visual-caveat">
+            <Info size={14}/>
+            <span>ELA highlights relative recompression differences computed on the submitted original bytes. Texture, edges, prior saves and export settings can also create differences; the map does not prove editing.</span>
+          </div>
+        </section>
+      )}
+
+      <div className="result-metrics">
+        <article className="metric-card">
+          <div className="metric-icon lavender"><Fingerprint size={17}/></div>
+          <small>Authoritative SHA-256 (Original)</small>
+          <div className="hash-value">{hash ? `${hash.slice(0, 14)}…${hash.slice(-6)}` : 'Unavailable'}</div>
+          {hash && <button className="copy-button" onClick={copyHash}>{copied ? <Check size={13}/> : <Copy size={13}/>} {copied ? 'Copied' : 'Copy SHA-256'}</button>}
+        </article>
+        <article className="metric-card">
+          <div className="metric-icon mint"><FileText size={17}/></div>
+          <small>Original size</small>
+          <strong>{bytes(ingestion.original_size_bytes ?? resultSize(data))}</strong>
+          <span>Original not retained on server</span>
+        </article>
+        <article className="metric-card">
+          <div className="metric-icon peach"><BadgeCheck size={17}/></div>
+          <small>Provenance assessment</small>
+          <strong>{provenanceLabels[provenance.state] || provenance.state}</strong>
+          <span>Separate from factual authenticity</span>
+        </article>
+        <article className="metric-card">
+          <div className="metric-icon blue"><Clock3 size={17}/></div>
+          <small>Recorded at (UTC)</small>
+          <strong>{data.upload_timestamp ? new Date(data.upload_timestamp).toLocaleDateString() : 'Today'}</strong>
+          <span>{data.upload_timestamp ? new Date(data.upload_timestamp).toLocaleTimeString() : 'Investigation complete'}</span>
+        </article>
+      </div>
+
+      <section className="panel provenance-panel">
+        <div className="section-heading">
+          <div><div className="eyebrow">DIGITAL PROVENANCE · C2PA CONTENT CREDENTIALS</div><h2>Declared origin &amp; edit history</h2></div>
+          <span className={`verdict-chip ${provenanceTone}`}>{provenanceLabels[provenance.state] || provenance.state}</span>
+        </div>
+        <p className="provenance-intro">
+          {provenance.message || (provenance.manifest_found ? 'The official C2PA SDK inspected the embedded manifest on the original uploaded file.' : 'A missing manifest is neutral and does not indicate manipulation.')}
+        </p>
+        <div className="provenance-facts">
+          <div><small>Manifest validation</small><b>{provenance.validation_state || 'Not available'}</b></div>
+          <div><small>Claim signature</small><b>{provenance.signature_status || 'Not reported'}</b></div>
+          <div><small>Signer trust</small><b>{provenance.signer_trust || 'Unknown'}</b></div>
+          <div><small>Asset binding</small><b>{provenance.binding_status || 'Not reported'}</b></div>
+          <div><small>Signing certificate</small><b>{provenance.certificate_status || 'Not reported'}</b></div>
+          <div><small>Timestamp check</small><b>{provenance.timestamp_status || 'Not reported'}</b></div>
+          <div><small>Manifest records</small><b>{provenance.manifest_count ?? '—'}</b></div>
+        </div>
+        {provenance.signature && (
+          <div className="provenance-signer">
+            <BadgeCheck size={17}/>
+            <span>
+              <b>{provenance.signature.common_name || 'Signing identity not declared'}</b>
+              <small>{[provenance.signature.issuer, provenance.signature.alg && `Algorithm ${provenance.signature.alg}`, provenance.signature.time].filter(Boolean).join(' · ') || 'Certificate details unavailable'}</small>
+            </span>
+          </div>
+        )}
+        {provenance.creators?.length > 0 && <p className="provenance-declared"><b>Declared creator:</b> {provenance.creators.join(', ')}</p>}
+        {provenance.ai_declarations?.length > 0 && (
+          <details className="provenance-technical">
+            <summary>Declared AI-related records ({provenance.ai_declarations.length})</summary>
+            {provenance.ai_declarations.map((item, i) => <div key={i}><b>{item.label || item.action || item.source}</b><pre>{JSON.stringify(item, null, 2)}</pre></div>)}
+          </details>
+        )}
+        {provenance.timeline?.length > 0 && (
+          <div className="provenance-timeline">
+            <b>Provenance timeline</b>
+            {provenance.timeline.map((event, i) => (
+              <div className="timeline-row" key={`${event.event}-${i}`}>
+                <span className="timeline-dot"/>
+                <div>
+                  <b>{event.event}</b>
+                  <small>
+                    {event.when || 'Time unavailable'} · {event.certainty === 'declared' ? `Declared action${event.cryptographically_validated ? ' · claim signature validated' : ''}` : event.cryptographically_validated ? 'Cryptographically validated record' : 'Record validation unavailable'}{event.software ? ` · ${event.software}` : ''}
+                  </small>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+        {provenance.ingredients?.length > 0 && (
+          <div className="provenance-related">
+            <b>Ingredient assets</b>
+            {provenance.ingredients.map((item, i) => <span key={i}>{item.title || 'Untitled ingredient'}{item.relationship ? ` · ${item.relationship}` : ''}</span>)}
+          </div>
+        )}
+        {provenance.validation_entries?.length > 0 && (
+          <details className="provenance-technical">
+            <summary>Validation details ({provenance.validation_entries.length})</summary>
+            {provenance.validation_entries.map((item, i) => <div key={`${item.code}-${i}`}><b className={item.level}>{item.level} · {item.code}</b><span>{item.explanation}</span></div>)}
+          </details>
+        )}
+        {provenance.assertions?.length > 0 && (
+          <details className="provenance-technical">
+            <summary>Manifest assertions ({provenance.assertions.length})</summary>
+            {provenance.assertions.map((item, i) => <div key={`${item.label}-${i}`}><b>{item.label}</b><pre>{JSON.stringify(item.data, null, 2)}</pre></div>)}
+          </details>
+        )}
+        {provenance.limitations?.map((item, i) => <div className="provenance-caveat" key={i}><Info size={14}/><span>{item}</span></div>)}
+      </section>
+
+      {isImageInvestigation && (
+        <CrossSourceIntelligence
+          key={id}
+          investigationId={id}
+          user={user}
+          initialData={data.discovery || {}}
+          localMatches={forensics.similarity_matches || []}
+        />
+      )}
+
+      {forensics.width && (
+        <section className="panel similarity-panel">
+          <div className="section-heading">
+            <div><div className="eyebrow">OWNER-SCOPED IMAGE COMPARISON</div><h2>Similar saved investigations in your account</h2></div>
+            <span className="count-chip">Your last 300 images</span>
+          </div>
+          {forensics.similarity_matches?.length ? (
+            <div className="similarity-list">
+              {forensics.similarity_matches.map((match) => (
+                <div className="similarity-row" key={match.investigation_id}>
+                  <div className="similarity-mark"><Fingerprint size={16}/></div>
+                  <div className="similarity-copy">
+                    <b>{match.filename}</b>
+                    <small>{match.match_type === 'exact' ? 'Exact SHA-256 duplicate in your account' : `Perceptual hash distance: ${match.hamming_distance} / 64 bits`}</small>
+                  </div>
+                  <span className={`match-kind ${match.match_type}`}>{match.match_type === 'exact' ? 'Exact match' : 'Visually similar'}</span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="no-evidence"><Info size={16}/> No match was found in your saved image investigations. Other users&apos; investigations are isolated and never searched.</div>
+          )}
+          <div className="visual-caveat"><Info size={14}/><span>A perceptual-hash match indicates visual similarity only. It does not establish that two files share an origin, date, or context.</span></div>
+        </section>
+      )}
+
+      {forensics.width && (
+        <section className="panel correlation-panel">
+          <div className="section-heading">
+            <div><div className="eyebrow">EVIDENCE CORRELATION</div><h2>How the signals fit together</h2></div>
+            <GitBranch size={18} className="correlation-icon"/>
+          </div>
+          <div className="correlation-grid">
+            {[['Observed facts', correlation.observed_facts], ['Supporting evidence', correlation.supporting], ['Indicators to review', correlation.concerns], ['Unknown or unavailable', correlation.unknowns]].map(([label, group]) => (
+              <div className="correlation-group" key={label}>
+                <b>{label}</b>
+                {group?.length ? group.map((item, i) => <p key={`${item.category}-${i}`}><span>{item.category}</span>{item.description}</p>) : <p className="group-empty">No findings in this group.</p>}
+              </div>
+            ))}
+          </div>
+          {correlation.conflicts?.length > 0 && <div className="conflict-note"><ShieldAlert size={15}/>{correlation.conflicts.join(' ')}</div>}
+          {correlation.provenance_context?.map((context, i) => <div className="provenance-caveat" key={i}><Info size={14}/><span>{context}</span></div>)}
+          <div className="next-steps">
+            <b>What would help next</b>
+            {(correlation.next_steps || []).map((step, i) => <p key={i}><span>{i + 1}</span>{step}</p>)}
+          </div>
+        </section>
+      )}
+
+      <div className="results-columns">
+        <section className="panel evidence-panel">
+          <div className="section-heading">
+            <div><div className="eyebrow">SIGNAL REVIEW</div><h2>What the engine found</h2></div>
+            <span className="count-chip">{evidence.length} findings</span>
+          </div>
+          {evidence.length ? (
+            <div className="evidence-list">
+              {evidence.map((item, index) => {
+                const positive = item.status === 'verified';
+                return (
+                  <article className="evidence-row" key={`${item.category}-${index}`}>
+                    <div className={`evidence-status ${positive ? 'positive' : item.status === 'suspicious' || item.status === 'fake' ? 'caution' : ''}`}>
+                      {positive ? <ShieldCheck size={17}/> : item.status === 'suspicious' || item.status === 'fake' ? <ShieldAlert size={17}/> : <CircleHelp size={17}/>}
+                    </div>
+                    <div className="evidence-copy">
+                      <div><b>{item.category}</b><span className={`status-label ${item.status}`}>{item.status}</span></div>
+                      <p>{item.description}</p>
+                      <small>{item.method || 'Backend evidence rule'} · impact {Number(item.score_impact || 0) > 0 ? '+' : ''}{item.score_impact ?? 0}</small>
+                      {item.limitations && <small className="finding-limitation">Limit: {item.limitations}</small>}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="no-evidence"><Info size={18}/> No evidence findings were returned by the current analysis rules.</div>
+          )}
+          <div className="limitation-note">
+            <Info size={15}/>
+            <span>
+              {aiDetection.available
+                ? 'The optional AI model output is an uncalibrated indicator and is excluded from the heuristic indicator score. '
+                : 'AI-image classification is unavailable until an optional local model is configured. No AI score was generated. '}
+              ELA and perceptual similarity are limited indicators, not proof of manipulation or provenance.
+            </span>
+          </div>
+        </section>
+
+        <aside className="panel metadata-panel">
+          <div className="eyebrow">FILE &amp; INGESTION RECORD</div>
+          <h2>Metadata explorer</h2>
+          <div className="metadata-list">
+            {ingestion.preview_sha256 && (
+              <div className="metadata-row">
+                <span>preview sha256</span>
+                <b title={ingestion.preview_sha256}>{ingestion.preview_sha256}</b>
+              </div>
+            )}
+            {ingestion.ela_sha256 && (
+              <div className="metadata-row">
+                <span>ela sha256</span>
+                <b title={ingestion.ela_sha256}>{ingestion.ela_sha256}</b>
+              </div>
+            )}
+            {metaRows.length ? metaRows.map((row) => (
+              <div className="metadata-row" key={row.key}>
+                <span>{row.key.replaceAll('_', ' ')}</span>
+                <b title={row.value}>{row.value}</b>
+              </div>
+            )) : <div className="no-evidence">No additional metadata was returned.</div>}
+          </div>
+          <div className="record-id"><span>INVESTIGATION ID</span><code>{id}</code></div>
+          <div className="chain-note">
+            <ShieldCheck size={16}/>
+            <span>
+              {ingestion.analysis_basis_note
+                || 'Original SHA-256 recorded during upload. Original file bytes are not retained; external discovery uses the derived 1200px preview.'}
+            </span>
+          </div>
+        </aside>
+      </div>
+
+      <div className="result-bottom">
+        <span><Info size={14}/> Interpret findings in context. Missing data does not establish manipulation.</span>
+        <button className="text-button" onClick={onReset}>Investigate another file <ArrowLeft size={15}/></button>
+      </div>
+    </div>
+  );
 }

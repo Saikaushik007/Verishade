@@ -1,0 +1,398 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Archive, ArrowLeft, ArrowUpRight, Clock3, Download, FolderKanban, FolderPlus, Link2, LoaderCircle, ShieldAlert, Trash2, Unlink } from 'lucide-react';
+import {
+  attachScanToCase,
+  createCase,
+  deleteCase,
+  detachScanFromCase,
+  downloadReport,
+  getCase,
+  listCases,
+  listScans,
+  updateCase,
+} from '../services/api';
+
+const STATUS_LABELS = {
+  open: 'Open',
+  in_review: 'In review',
+  closed: 'Closed',
+  archived: 'Archived',
+};
+
+export default function CasesView({ onOpenInvestigation }) {
+  const [cases, setCases] = useState([]);
+  const [showArchived, setShowArchived] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [activeCase, setActiveCase] = useState(null);
+  const [allScans, setAllScans] = useState([]);
+  const [attachId, setAttachId] = useState('');
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [editTitle, setEditTitle] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const loadCases = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const items = await listCases(showArchived);
+      setCases(items);
+    } catch (cause) {
+      setError(cause?.response?.data?.detail || 'Could not load investigation cases.');
+    } finally {
+      setLoading(false);
+    }
+  }, [showArchived]);
+
+  useEffect(() => {
+    loadCases();
+  }, [loadCases]);
+
+  const openCaseDetail = async (caseId) => {
+    setBusy(true);
+    setError('');
+    try {
+      const [detail, scans] = await Promise.all([getCase(caseId), listScans(100)]);
+      setActiveCase(detail);
+      setEditTitle(detail.title || '');
+      setEditDesc(detail.description || '');
+      setAllScans(scans || []);
+      setAttachId('');
+    } catch (cause) {
+      setError(cause?.response?.data?.detail || 'Could not open selected case.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const unlinkedScans = useMemo(() => {
+    if (!activeCase) return [];
+    const activeId = activeCase.id || activeCase._id;
+    return allScans.filter((scan) => (scan.case_id || null) !== activeId);
+  }, [allScans, activeCase]);
+
+  const handleCreate = async (event) => {
+    event.preventDefault();
+    if (!title.trim() || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      const created = await createCase({
+        title: title.trim(),
+        description: description.trim() || null,
+      });
+      setTitle('');
+      setDescription('');
+      await loadCases();
+      await openCaseDetail(created.id || created._id);
+    } catch (cause) {
+      setError(cause?.response?.data?.detail || 'Could not create case.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveMetadata = async (event) => {
+    event.preventDefault();
+    if (!activeCase || busy) return;
+    const caseId = activeCase.id || activeCase._id;
+    setBusy(true);
+    setError('');
+    try {
+      const updated = await updateCase(caseId, {
+        title: editTitle.trim(),
+        description: editDesc.trim(),
+      });
+      setActiveCase(updated);
+      await loadCases();
+    } catch (cause) {
+      setError(cause?.response?.data?.detail || 'Could not update case details.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStatusChange = async (nextStatus) => {
+    if (!activeCase || busy) return;
+    const caseId = activeCase.id || activeCase._id;
+    setBusy(true);
+    setError('');
+    try {
+      const updated = await updateCase(caseId, { status: nextStatus });
+      setActiveCase(updated);
+      await loadCases();
+    } catch (cause) {
+      setError(cause?.response?.data?.detail || 'Could not update case status.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAttach = async () => {
+    if (!activeCase || !attachId || busy) return;
+    const caseId = activeCase.id || activeCase._id;
+    setBusy(true);
+    setError('');
+    try {
+      const updated = await attachScanToCase(caseId, attachId);
+      setActiveCase(updated);
+      setAllScans(await listScans(100));
+      setAttachId('');
+      await loadCases();
+    } catch (cause) {
+      setError(cause?.response?.data?.detail || 'Could not attach investigation.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDetach = async (scanId) => {
+    if (!activeCase || busy) return;
+    const caseId = activeCase.id || activeCase._id;
+    setBusy(true);
+    setError('');
+    try {
+      const updated = await detachScanFromCase(caseId, scanId);
+      setActiveCase(updated);
+      setAllScans(await listScans(100));
+      await loadCases();
+    } catch (cause) {
+      setError(cause?.response?.data?.detail || 'Could not remove investigation from case.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteCase = async () => {
+    if (!activeCase || busy) return;
+    if (!window.confirm('Delete this case folder? Linked investigations will be unlinked and preserved in your archive.')) return;
+    const caseId = activeCase.id || activeCase._id;
+    setBusy(true);
+    setError('');
+    try {
+      await deleteCase(caseId);
+      setActiveCase(null);
+      await loadCases();
+    } catch (cause) {
+      setError(cause?.response?.data?.detail || 'Could not delete case.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (activeCase) {
+    const caseId = activeCase.id || activeCase._id;
+    return (
+      <div className="page-wrap cases-page">
+        <button className="back-link" onClick={() => setActiveCase(null)}>
+          <ArrowLeft size={16}/> Back to cases
+        </button>
+        <div className="archive-title">
+          <div>
+            <div className="eyebrow"><span className="eyebrow-dot"/> CASE WORKSPACE · {caseId.slice(0, 8)}</div>
+            <h1>{activeCase.title}</h1>
+            <p className="lead">{activeCase.description || 'No description recorded for this case yet.'}</p>
+          </div>
+          <div className="case-status-bar">
+            {Object.entries(STATUS_LABELS).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                disabled={busy}
+                className={`case-status-btn ${activeCase.status === key ? 'selected' : ''}`}
+                onClick={() => handleStatusChange(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {error && <div className="error-banner"><ShieldAlert size={16}/><span>{error}</span></div>}
+
+        <div className="case-detail-grid">
+          <section className="panel case-box">
+            <div className="section-heading">
+              <div><div className="eyebrow">LINKED DIGITAL EVIDENCE</div><h2>Case investigations</h2></div>
+              <span className="count-chip">{activeCase.investigations?.length || 0} files</span>
+            </div>
+
+            {activeCase.status !== 'archived' && (
+              <div className="case-attach-bar">
+                <select value={attachId} onChange={(e) => setAttachId(e.target.value)} disabled={busy || !unlinkedScans.length}>
+                  <option value="">{unlinkedScans.length ? 'Select an existing investigation to attach…' : 'No unlinked investigations available'}</option>
+                  {unlinkedScans.map((scan) => {
+                    const sid = scan.id || scan._id;
+                    return <option key={sid} value={sid}>{scan.filename} · {scan.verdict}</option>;
+                  })}
+                </select>
+                <button type="button" className="button-primary" onClick={handleAttach} disabled={!attachId || busy}>
+                  <Link2 size={14}/> Attach to case
+                </button>
+              </div>
+            )}
+
+            {activeCase.investigations?.length ? (
+              <div className="case-inv-list">
+                {activeCase.investigations.map((item) => {
+                  const sid = item.id || item._id;
+                  return (
+                    <div className="case-inv-row" key={sid}>
+                      <button type="button" className="archive-file" onClick={() => onOpenInvestigation?.(item)}>
+                        <span><b>{item.filename}</b><small>{item.file_type} · {new Date(item.upload_timestamp).toLocaleString()}</small></span>
+                        <ArrowUpRight size={14}/>
+                      </button>
+                      <span className={`verdict-chip ${item.trust_score >= 80 ? 'good' : item.trust_score >= 50 ? 'mid' : 'flag'}`}>
+                        {item.verdict}
+                      </span>
+                      <div className="row-actions">
+                        <button
+                          type="button"
+                          className="download-icon"
+                          title="Download PDF report"
+                          onClick={() => downloadReport(sid, item.filename).catch((e) => setError(e?.response?.data?.detail || 'Report download failed.'))}
+                        >
+                          <Download size={15}/>
+                        </button>
+                        <button
+                          type="button"
+                          className="download-icon danger-icon"
+                          title="Remove from case"
+                          onClick={() => handleDetach(sid)}
+                        >
+                          <Unlink size={15}/>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="empty-recent"><FolderKanban size={18}/> No investigations attached yet. Upload from Command Center or attach one above.</div>
+            )}
+          </section>
+
+          <aside className="case-side">
+            <form className="panel case-box" onSubmit={handleSaveMetadata}>
+              <div className="eyebrow">CASE DETAILS</div>
+              <h2>Update summary</h2>
+              <label className="form-field">
+                <span>Case title</span>
+                <input value={editTitle} required minLength={2} maxLength={160} onChange={(e) => setEditTitle(e.target.value)} />
+              </label>
+              <label className="form-field">
+                <span>Investigation notes &amp; scope</span>
+                <textarea rows={3} maxLength={2000} value={editDesc} onChange={(e) => setEditDesc(e.target.value)} />
+              </label>
+              <div className="case-form-actions">
+                <button type="submit" className="button-primary" disabled={busy}>Save changes</button>
+                <button type="button" className="text-button danger-text" onClick={handleDeleteCase} disabled={busy}>
+                  <Trash2 size={14}/> Delete case
+                </button>
+              </div>
+            </form>
+
+            <section className="panel case-box">
+              <div className="eyebrow">AUDIT TRAIL</div>
+              <h2>Case activity</h2>
+              <div className="case-history-list">
+                {(activeCase.history || []).slice().reverse().map((ev, idx) => (
+                  <div className="case-history-item" key={`${ev.timestamp}-${idx}`}>
+                    <Clock3 size={13}/>
+                    <div>
+                      <b>{ev.detail}</b>
+                      <small>{new Date(ev.timestamp).toLocaleString()} · {ev.actor_email}</small>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          </aside>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="page-wrap cases-page">
+      <div className="archive-title">
+        <div>
+          <div className="eyebrow"><span className="eyebrow-dot"/> INVESTIGATION MANAGEMENT</div>
+          <h1>Evidence <span>cases.</span></h1>
+          <p className="lead">Group related uploads, track review status, and maintain an auditable record of case actions.</p>
+        </div>
+        <label className="archive-toggle">
+          <input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} />
+          <span><Archive size={14}/> Show archived</span>
+        </label>
+      </div>
+
+      {error && <div className="error-banner"><ShieldAlert size={16}/><span>{error}</span></div>}
+
+      <div className="case-detail-grid">
+        <section className="panel case-box">
+          <div className="section-heading">
+            <div><div className="eyebrow">YOUR CASES</div><h2>Active &amp; saved cases</h2></div>
+            <span className="count-chip">{cases.length} cases</span>
+          </div>
+          {loading ? (
+            <div className="empty-recent"><LoaderCircle className="spin" size={18}/> Loading cases…</div>
+          ) : cases.length ? (
+            <div className="case-cards">
+              {cases.map((item) => {
+                const cid = item.id || item._id;
+                return (
+                  <button type="button" key={cid} className="case-card-row" onClick={() => openCaseDetail(cid)}>
+                    <div className="recent-file-icon"><FolderKanban size={18}/></div>
+                    <div className="recent-name">
+                      <b>{item.title}</b>
+                      <small>{item.description || 'No description'} · Updated {new Date(item.updated_at).toLocaleDateString()}</small>
+                    </div>
+                    <span className="count-chip">{item.investigation_count} file{item.investigation_count === 1 ? '' : 's'}</span>
+                    <span className={`verdict-chip ${item.status === 'open' ? 'good' : item.status === 'in_review' ? 'mid' : 'flag'}`}>
+                      {STATUS_LABELS[item.status] || item.status}
+                    </span>
+                    <ArrowUpRight size={15}/>
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="empty-recent"><FolderKanban size={18}/> No cases created yet. Open your first investigation case on the right.</div>
+          )}
+        </section>
+
+        <form className="panel case-box" onSubmit={handleCreate}>
+          <div className="eyebrow">NEW CASE</div>
+          <h2>Create a case</h2>
+          <label className="form-field">
+            <span>Case title</span>
+            <input
+              required
+              minLength={2}
+              maxLength={160}
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="e.g., November Storm Footage Verification"
+            />
+          </label>
+          <label className="form-field">
+            <span>Context &amp; claim notes (optional)</span>
+            <textarea
+              rows={4}
+              maxLength={2000}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Record the source claim, dates, or scope being investigated."
+            />
+          </label>
+          <button type="submit" className="button-primary" disabled={busy || !title.trim()}>
+            <FolderPlus size={16}/> Create investigation case
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}

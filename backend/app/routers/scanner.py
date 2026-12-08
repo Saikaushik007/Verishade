@@ -1,262 +1,523 @@
-from fastapi import APIRouter, UploadFile, File, HTTPException
-from fastapi.concurrency import run_in_threadpool
-from app.models.analysis import AnalysisResult, EvidenceItem
-from app.db.mongodb import mongodb
-from datetime import datetime
-import uuid
-from pathlib import Path
+from datetime import datetime, timezone
+import logging
+import time
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import Response
+
+from app.core.config import get_settings
+from app.db.mongodb import DB_EXCEPTIONS, mongodb, raise_db_unavailable
+from app.models.analysis import AnalysisResult
+from app.models.security import UserPublic
+from app.routers.auth import get_current_user
+from app.routers.cases import make_case_action
+from app.services.access_control import fetch_authorized_investigation
+from app.services.artifact_vault import (
+    ALLOWED_ARTIFACT_KINDS,
+    decode_data_uri,
+    delete_investigation_artifacts,
+    list_artifact_descriptors,
+    resolve_visualizations_for_doc,
+    retrieve_verified_artifact,
+    sanitize_analysis_doc_for_response,
+)
+from app.services.audit_logger import record_audit_event
+from app.services.forensic_pipeline import (
+    SUPPORTED_IMAGE_MIME_TYPES,
+    run_forensic_pipeline,
+    sanitize_upload_filename,
+)
+from app.services.pagination import (
+    apply_keyset_filter,
+    build_descending_keyset_clause,
+    compute_filter_fingerprint,
+    decode_cursor,
+    encode_cursor,
+    format_sort_spec,
+    set_next_cursor_header,
+)
+from app.services.rate_limiter import enforce_rate_limit
+from app.services.retention_hold import ensure_investigation_not_under_hold
+from app.services.upload_stream import stream_upload_with_hashes
 
 router = APIRouter()
-from app.services.image_forensics import analyze_image
+logger = logging.getLogger(__name__)
+
 
 @router.post("/scan", response_model=AnalysisResult)
-async def scan_file(file: UploadFile = File(...)):
+async def scan_file(
+    request: Request,
+    file: UploadFile = File(...),
+    case_id: str | None = Form(default=None),
+    user: UserPublic = Depends(get_current_user),
+):
     if not file:
         raise HTTPException(status_code=400, detail="No file uploaded")
-    
-    # Validate by filename and size before running any parsers. The server-side
-    # limit protects direct API clients as well as the browser upload control.
-    allowed_extensions = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".mov", ".webm", ".mp3", ".wav", ".m4a", ".pdf", ".docx"}
-    filename = Path((file.filename or "uploaded-file").replace("\\", "/")).name[:255]
-    suffix = Path(filename).suffix.lower()
-    if suffix not in allowed_extensions:
-        raise HTTPException(status_code=415, detail="Unsupported file extension")
 
-    # 1. Create initial record
-    file_id = str(uuid.uuid4())
-    content_type = file.content_type
-    
-    # Process file content
-    import time
-    start_time = time.time()
-    content = await file.read(25 * 1024 * 1024 + 1)
-    if not content:
-        raise HTTPException(status_code=400, detail="The uploaded file is empty")
-    if len(content) > 25 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Files must be 25 MB or smaller")
-    
-    # Calculate Hashes
-    from app.services.fingerprint import calculate_hashes
-    hashes = calculate_hashes(content)
-    
-    # Extract Metadata
-    from app.services.metadata import metadata_extractor
-    try:
-        metadata = metadata_extractor.extract(content, filename)
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail="The file could not be safely parsed") from exc
-    detected_type = metadata.get("mime_type", "application/octet-stream")
-    if suffix in {".jpg", ".jpeg", ".png", ".webp", ".gif"} and not detected_type.startswith("image/"):
-        raise HTTPException(status_code=415, detail="The file contents do not match an image format")
-    if suffix in {".mp4", ".mov", ".webm"} and not detected_type.startswith("video/"):
-        raise HTTPException(status_code=415, detail="The file contents do not match a video format")
-    if suffix in {".mp3", ".wav", ".m4a"} and not detected_type.startswith("audio/"):
-        raise HTTPException(status_code=415, detail="The file contents do not match an audio format")
-    if suffix == ".pdf" and detected_type != "application/pdf":
-        raise HTTPException(status_code=415, detail="The file contents do not match a PDF")
-    if suffix == ".docx":
-        import zipfile
-        from io import BytesIO
-        if not zipfile.is_zipfile(BytesIO(content)):
-            raise HTTPException(status_code=415, detail="The file contents do not match a DOCX document")
-        with zipfile.ZipFile(BytesIO(content)) as docx:
-            names = set(docx.namelist())
-        if "[Content_Types].xml" not in names or "word/document.xml" not in names:
-            raise HTTPException(status_code=415, detail="The uploaded ZIP file is not a valid DOCX document")
-    metadata["hashes"] = hashes
-
-    # Provenance is a separate assessment. It never raises the factual trust score.
-    from app.services.provenance_verifier import verify_provenance
-    provenance = await verify_provenance(content, detected_type)
-
-    observations = None
-    correlation = {}
-    if detected_type.startswith("image/"):
-        prior_records = []
-        if mongodb.db is not None:
-            cursor = mongodb.db.analyses.find(
-                {"file_type": {"$regex": "^image/"}},
-                {"_id": 1, "filename": 1, "metadata.hashes.sha256": 1, "metadata.forensics.perceptual_hash": 1},
-            ).sort("upload_timestamp", -1).limit(300)
-            prior_records = await cursor.to_list(length=300)
-        try:
-            image_result = await run_in_threadpool(
-                analyze_image, content, hashes["sha256"], prior_records
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail="Image forensic analysis failed safely") from exc
-        observations = image_result.pop("findings")
-        metadata["forensics"] = image_result
-    
-    # Trust Engine Evaluation
-    from app.services.trust_engine import trust_engine
-    trust_score, verdict, evidence_chain = trust_engine.evaluate(metadata, observations)
-    provenance_evidence = {
-        "category": "Digital provenance",
-        "status": "verified" if provenance.get("state") in {"trusted_signer", "valid_signer_untrusted", "valid_trust_unestablished"} else "inconclusive",
-        "evidence_type": "verified_fact" if provenance.get("manifest_found") else "unknown",
-        "description": provenance.get("message") or {
-            "trusted_signer": "C2PA manifest validated and its signer is trusted under the active SDK trust policy.",
-            "valid_signer_untrusted": "C2PA cryptographic checks passed, but the signing identity is not trusted under the active policy.",
-            "valid_trust_unestablished": "C2PA cryptographic checks passed; signer trust is not established.",
-            "certificate_expired": "The C2PA validator reported an expired signing certificate.",
-            "certificate_revoked": "The C2PA validator reported a revoked signing certificate.",
-            "asset_binding_failure": "C2PA validation reported a failure in the asset-content binding.",
-            "manifest_validation_failed": "A C2PA manifest was present but validation failed or could not complete.",
-        }.get(provenance.get("state"), "C2PA provenance is unavailable or no manifest was found."),
-        "method": "Official c2pa-python SDK; embedded-only validation",
-        "limitations": "Provenance records do not establish factual truth; missing credentials are neutral.",
-        "score_impact": 0.0,
-    }
-    evidence_chain.append(EvidenceItem(**provenance_evidence))
-    from app.services.evidence_correlation import correlate_evidence
-    correlation = correlate_evidence([item.model_dump() for item in evidence_chain], provenance)
-    
-    processed_time = time.time() - start_time
-    
-    # Build Analysis Result
-    from app.services.web_image_discovery import discovery_configuration
-    result = AnalysisResult(
-        _id=file_id,
-        filename=filename,
-        file_type=metadata.get("mime_type") or content_type,
-        upload_timestamp=datetime.utcnow(),
-        trust_score=trust_score,
-        processed_time=processed_time,
-        verdict=verdict,
-        evidence_chain=evidence_chain,
-        transformations=[],
-        metadata=metadata,
-        correlation=correlation,
-        provenance=provenance,
-        discovery=discovery_configuration(),
+    cfg = get_settings()
+    await enforce_rate_limit(
+        scope="scan_user",
+        subject=user.id,
+        limit=cfg.VERISHADE_SCAN_RATE_LIMIT_PER_MINUTE,
+        window_seconds=60,
+        detail="Upload rate limit reached. Please wait briefly before starting another investigation.",
     )
-    
-    # Save to MongoDB
-    if mongodb.db is not None:
-        await mongodb.db.analyses.insert_one(result.model_dump(by_alias=True))
-    
+
+    # Validate by filename and size before running any parsers.
+    filename, suffix = sanitize_upload_filename(file.filename)
+
+    # Require active persistence before accepting an upload.
+    db = await mongodb.require_db()
+    clean_case_id = (case_id or "").strip()[:120] or None
+    linked_case = None
+    if clean_case_id:
+        try:
+            linked_case = await db.cases.find_one({"_id": clean_case_id})
+        except DB_EXCEPTIONS as exc:
+            raise_db_unavailable(exc)
+        if not linked_case or linked_case.get("owner_id") != user.id:
+            raise HTTPException(status_code=404, detail="Selected investigation case was not found.")
+        if linked_case.get("status") == "archived":
+            raise HTTPException(
+                status_code=400,
+                detail="Reopen an archived case before uploading new evidence into it.",
+            )
+
+    max_upload_bytes = cfg.VERISHADE_MAX_UPLOAD_BYTES
+    uploaded_at = datetime.now(timezone.utc)
+    start_time = time.time()
+    content, hashes, _upload_size = await stream_upload_with_hashes(
+        file,
+        max_bytes=max_upload_bytes,
+    )
+
+    result = await run_forensic_pipeline(
+        db=db,
+        user=user,
+        content=content,
+        hashes=hashes,
+        filename=filename,
+        suffix=suffix,
+        declared_content_type=file.content_type,
+        clean_case_id=clean_case_id,
+        linked_case=linked_case,
+        uploaded_at=uploaded_at,
+        request=request,
+        start_time=start_time,
+        decode_uri_fn=decode_data_uri,
+    )
+    logger.info(
+        "Forensic investigation scan completed",
+        extra={
+            "event": "route.scan_completed",
+            "investigation_id": result.id,
+            "actor_id": user.id,
+            "duration_ms": round(result.processed_time * 1000.0, 2),
+            "outcome": "success",
+        },
+    )
     return result
 
+
 @router.get("/scan/{scan_id}", response_model=AnalysisResult)
-async def get_scan_result(scan_id: str):
-    if mongodb.db is None:
-         raise HTTPException(status_code=503, detail="Database not available")
-         
-    doc = await mongodb.db.analyses.find_one({"_id": scan_id})
-    if not doc:
-        raise HTTPException(status_code=404, detail="Scan not found")
-    
-    return AnalysisResult(**doc)
+async def get_scan_result(
+    scan_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    doc = await fetch_authorized_investigation(
+        scan_id,
+        user=user,
+        request=request,
+        action="read",
+    )
+    hydrated_viz = await resolve_visualizations_for_doc(doc, request=request, actor=user)
+    sanitized = sanitize_analysis_doc_for_response(doc, hydrated_visualizations=hydrated_viz)
+    return AnalysisResult(**sanitized)
+
 
 @router.get("/scans", response_model=list[AnalysisResult])
-async def list_scans(limit: int = 10):
-    if mongodb.db is None:
-         raise HTTPException(status_code=503, detail="Database not available")
-         
+async def list_scans(
+    response: Response,
+    limit: int = 10,
+    case_id: str | None = None,
+    cursor: str | None = None,
+    user: UserPublic = Depends(get_current_user),
+):
+    db = await mongodb.require_db()
     limit = max(1, min(limit, 100))
-    cursor = mongodb.db.analyses.find({}, {
-        "metadata.forensics.visualizations": 0,
-        "provenance.assertions": 0,
-        "provenance.validation_entries": 0,
-        "discovery.sources": 0,
-        "discovery.matches": 0,
-        "discovery.timeline": 0,
-        "discovery.context_analysis": 0,
-        "discovery.cross_source_correlation": 0,
-    }).sort("upload_timestamp", -1).limit(limit)
-    docs = await cursor.to_list(length=limit)
-    return [AnalysisResult(**doc) for doc in docs]
+    base_query: dict[str, object] = {"owner_id": user.id}
+    cleaned_case_id: str | None = None
+    if case_id is not None:
+        cleaned = case_id.strip()[:120]
+        cleaned_case_id = cleaned if cleaned else None
+        base_query["case_id"] = cleaned_case_id
+
+    sort_fields = [("upload_timestamp", -1), ("_id", -1)]
+    sort_spec = format_sort_spec(sort_fields)
+    flt = compute_filter_fingerprint(
+        {"case_id_filter_set": case_id is not None, "case_id": cleaned_case_id}
+    )
+
+    query: dict[str, object] = base_query
+    if cursor is not None:
+        decoded = decode_cursor(
+            cursor,
+            user_id=user.id,
+            endpoint="scans",
+            filter_fingerprint=flt,
+            sort_spec=sort_spec,
+            allow_legacy_id=True,
+        )
+        query = apply_keyset_filter(
+            base_query,
+            build_descending_keyset_clause("upload_timestamp", decoded),
+        )
+
+    try:
+        db_cursor = db.analyses.find(query, {
+            "metadata.forensics.visualizations": 0,
+            "provenance.assertions": 0,
+            "provenance.validation_entries": 0,
+            "discovery.sources": 0,
+            "discovery.matches": 0,
+            "discovery.timeline": 0,
+            "discovery.context_analysis": 0,
+            "discovery.cross_source_correlation": 0,
+        }).sort(sort_fields).limit(limit + 1)
+        docs = await db_cursor.to_list(length=limit + 1)
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
+
+    has_more = len(docs) > limit
+    page_docs = docs[:limit]
+    if has_more and page_docs:
+        last_doc = page_docs[-1]
+        next_cursor = encode_cursor(
+            user_id=user.id,
+            endpoint="scans",
+            filter_fingerprint=flt,
+            sort_spec=sort_spec,
+            timestamp=last_doc["upload_timestamp"],
+            record_id=str(last_doc["_id"]),
+            allow_legacy_id=True,
+        )
+        set_next_cursor_header(response, next_cursor)
+
+    return [AnalysisResult(**sanitize_analysis_doc_for_response(doc)) for doc in page_docs]
+
+
+@router.delete("/scan/{scan_id}")
+async def delete_scan(
+    scan_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    doc = await fetch_authorized_investigation(
+        scan_id,
+        user=user,
+        request=request,
+        action="delete",
+        allow_elevated_admin=False,
+    )
+    db = await mongodb.require_db()
+    await ensure_investigation_not_under_hold(
+        db,
+        doc,
+        action="delete_investigation",
+        actor=user,
+        request=request,
+    )
+    try:
+        del_res = await db.analyses.delete_one({"_id": scan_id, "owner_id": user.id})
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
+    if del_res is not None and getattr(del_res, "acknowledged", True) is False:
+        raise HTTPException(status_code=503, detail="Evidence deletion was not acknowledged.")
+
+    removed_vault_objects = await delete_investigation_artifacts(doc)
+
+    linked_case_id = doc.get("case_id")
+    if linked_case_id and getattr(db, "cases", None) is not None:
+        try:
+            case_doc = await db.cases.find_one({"_id": linked_case_id, "owner_id": user.id})
+            if case_doc:
+                history = list(case_doc.get("history") or [])
+                history.append(
+                    make_case_action(
+                        user,
+                        "investigation_deleted",
+                        f"Deleted investigation '{doc.get('filename', scan_id)}' ({scan_id}).",
+                    )
+                )
+                await db.cases.update_one(
+                    {"_id": linked_case_id, "owner_id": user.id},
+                    {"$set": {"history": history[-200:], "updated_at": datetime.now(timezone.utc)}},
+                )
+        except DB_EXCEPTIONS:
+            pass
+
+    await record_audit_event(
+        action="investigation.delete",
+        resource_type="investigation",
+        resource_id=scan_id,
+        actor=user,
+        request=request,
+        details={
+            "filename": doc.get("filename"),
+            "original_sha256": doc.get("ingestion", {}).get("original_sha256")
+            or doc.get("metadata", {}).get("hashes", {}).get("sha256"),
+            "removed_vault_objects": removed_vault_objects,
+        },
+        require_acknowledged=True,
+    )
+    return {"id": scan_id, "state": "deleted"}
 
 
 @router.get("/scan/{scan_id}/status")
-async def get_scan_status(scan_id: str):
-    if mongodb.db is None:
-        raise HTTPException(status_code=503, detail="Database not available")
-    exists = await mongodb.db.analyses.find_one({"_id": scan_id}, {"_id": 1})
-    if not exists:
-        raise HTTPException(status_code=404, detail="Scan not found")
+async def get_scan_status(
+    scan_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    await fetch_authorized_investigation(
+        scan_id,
+        user=user,
+        request=request,
+        action="status",
+    )
     return {"id": scan_id, "status": "completed"}
 
 
 @router.get("/scan/{scan_id}/evidence")
-async def get_scan_evidence(scan_id: str):
-    result = await get_scan_result(scan_id)
+async def get_scan_evidence(
+    scan_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    doc = await fetch_authorized_investigation(
+        scan_id,
+        user=user,
+        request=request,
+        action="evidence",
+    )
+    result = AnalysisResult(**doc)
     return {"id": scan_id, "evidence_chain": result.evidence_chain, "correlation": result.correlation}
 
 
 @router.get("/provenance/{scan_id}")
-async def get_provenance(scan_id: str):
-    result = await get_scan_result(scan_id)
+async def get_provenance(
+    scan_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    doc = await fetch_authorized_investigation(
+        scan_id,
+        user=user,
+        request=request,
+        action="provenance_read",
+    )
+    result = AnalysisResult(**doc)
     return {"id": scan_id, "provenance": result.provenance}
 
 
 @router.get("/provenance/{scan_id}/manifest")
-async def get_provenance_manifest(scan_id: str):
-    result = await get_scan_result(scan_id)
-    provenance = result.provenance
-    return {"id": scan_id, "state": provenance.get("state"),
-            "active_manifest": provenance.get("active_manifest"),
-            "manifest_count": provenance.get("manifest_count", 0),
-            "spec_version": provenance.get("spec_version"),
-            "signature": provenance.get("signature", {}),
-            "creators": provenance.get("creators", []),
-            "assertions": provenance.get("assertions", []),
-            "ingredients": provenance.get("ingredients", [])}
+async def get_provenance_manifest(
+    scan_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    doc = await fetch_authorized_investigation(
+        scan_id,
+        user=user,
+        request=request,
+        action="provenance_manifest",
+    )
+    provenance = doc.get("provenance") or {}
+    return {
+        "id": scan_id,
+        "state": provenance.get("state"),
+        "active_manifest": provenance.get("active_manifest"),
+        "manifest_count": provenance.get("manifest_count", 0),
+        "spec_version": provenance.get("spec_version"),
+        "signature": provenance.get("signature", {}),
+        "creators": provenance.get("creators", []),
+        "assertions": provenance.get("assertions", []),
+        "ingredients": provenance.get("ingredients", []),
+    }
 
 
 @router.get("/provenance/{scan_id}/timeline")
-async def get_provenance_timeline(scan_id: str):
-    result = await get_scan_result(scan_id)
-    return {"id": scan_id, "timeline": result.provenance.get("timeline", [])}
+async def get_provenance_timeline(
+    scan_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    doc = await fetch_authorized_investigation(
+        scan_id,
+        user=user,
+        request=request,
+        action="provenance_timeline",
+    )
+    provenance = doc.get("provenance") or {}
+    return {"id": scan_id, "timeline": provenance.get("timeline", [])}
 
 
 @router.get("/provenance/{scan_id}/validation")
-async def get_provenance_validation(scan_id: str):
-    result = await get_scan_result(scan_id)
-    provenance = result.provenance
-    return {"id": scan_id, "state": provenance.get("state"),
-            "validation_state": provenance.get("validation_state"),
-            "signature_status": provenance.get("signature_status", "not_reported"),
-            "spec_version": provenance.get("spec_version"),
-            "signer_trust": provenance.get("signer_trust", "unknown"),
-            "certificate_status": provenance.get("certificate_status", "not_reported"),
-            "timestamp_status": provenance.get("timestamp_status", "not_reported"),
-            "binding_status": provenance.get("binding_status", "unknown"),
-            "validation_entries": provenance.get("validation_entries", []),
-            "limitations": provenance.get("limitations", []),
-            "message": provenance.get("message")}
+async def get_provenance_validation(
+    scan_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    doc = await fetch_authorized_investigation(
+        scan_id,
+        user=user,
+        request=request,
+        action="provenance_validation",
+    )
+    provenance = doc.get("provenance") or {}
+    return {
+        "id": scan_id,
+        "state": provenance.get("state"),
+        "validation_state": provenance.get("validation_state"),
+        "signature_status": provenance.get("signature_status", "not_reported"),
+        "spec_version": provenance.get("spec_version"),
+        "signer_trust": provenance.get("signer_trust", "unknown"),
+        "certificate_status": provenance.get("certificate_status", "not_reported"),
+        "timestamp_status": provenance.get("timestamp_status", "not_reported"),
+        "binding_status": provenance.get("binding_status", "unknown"),
+        "validation_entries": provenance.get("validation_entries", []),
+        "limitations": provenance.get("limitations", []),
+        "message": provenance.get("message"),
+    }
 
 
 @router.get("/scan/{scan_id}/similarity")
-async def get_scan_similarity(scan_id: str):
-    result = await get_scan_result(scan_id)
-    return {"id": scan_id, "matches": result.metadata.get("forensics", {}).get("similarity_matches", [])}
+async def get_scan_similarity(
+    scan_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    doc = await fetch_authorized_investigation(
+        scan_id,
+        user=user,
+        request=request,
+        action="similarity",
+    )
+    return {"id": scan_id, "matches": doc.get("metadata", {}).get("forensics", {}).get("similarity_matches", [])}
 
 
 @router.get("/scan/{scan_id}/visualizations")
-async def get_scan_visualizations(scan_id: str):
-    result = await get_scan_result(scan_id)
-    visualizations = result.metadata.get("forensics", {}).get("visualizations")
+async def get_scan_visualizations(
+    scan_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    doc = await fetch_authorized_investigation(
+        scan_id,
+        user=user,
+        request=request,
+        action="visualizations",
+    )
+    visualizations = await resolve_visualizations_for_doc(doc, request=request, actor=user)
     if not visualizations:
         raise HTTPException(status_code=404, detail="No image visualizations are available for this investigation")
     return visualizations
 
+
+@router.get("/scan/{scan_id}/artifacts")
+async def list_scan_artifacts(
+    scan_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    doc = await fetch_authorized_investigation(
+        scan_id,
+        user=user,
+        request=request,
+        action="artifacts_list",
+    )
+    return {
+        "id": scan_id,
+        "artifacts": list_artifact_descriptors(doc),
+    }
+
+
+@router.get("/scan/{scan_id}/artifacts/{artifact_kind}")
+async def download_scan_artifact(
+    scan_id: str,
+    artifact_kind: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    normalized_kind = (artifact_kind or "").strip().lower()
+    if normalized_kind not in ALLOWED_ARTIFACT_KINDS:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid artifact kind. Expected one of: original, preview, ela.",
+        )
+
+    doc = await fetch_authorized_investigation(
+        scan_id,
+        user=user,
+        request=request,
+        action=f"artifact_download.{normalized_kind}",
+    )
+    raw_bytes, meta = await retrieve_verified_artifact(
+        doc,
+        normalized_kind,  # type: ignore[arg-type]
+        request=request,
+        actor=user,
+    )
+    ext_map = {
+        "image/jpeg": "jpg",
+        "image/png": "png",
+        "image/webp": "webp",
+        "image/gif": "gif",
+        "application/pdf": "pdf",
+    }
+    ext = ext_map.get(meta["content_type"], "bin")
+    safe_download_name = f"verishade-{normalized_kind}.{ext}"
+
+    return Response(
+        content=raw_bytes,
+        media_type=meta["content_type"],
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_download_name}"',
+            "X-Artifact-SHA256": meta["sha256"],
+            "X-Storage-Mode": meta["storage_mode"],
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
 @router.get("/scan/{scan_id}/report")
-async def generate_report(scan_id: str):
-    if mongodb.db is None:
-         raise HTTPException(status_code=503, detail="Database not available")
-         
-    doc = await mongodb.db.analyses.find_one({"_id": scan_id})
-    if not doc:
-        raise HTTPException(status_code=404, detail="Scan not found")
-    
+async def generate_report(
+    scan_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    doc = await fetch_authorized_investigation(
+        scan_id,
+        user=user,
+        request=request,
+        action="report_download",
+    )
     result = AnalysisResult(**doc)
-    
+
     from app.services.report import create_pdf_report
     pdf_content = create_pdf_report(result)
-    
-    from fastapi.responses import Response
-    return Response(content=pdf_content, media_type="application/pdf", headers={"Content-Disposition": f"attachment; filename=report_{scan_id}.pdf"})
+
+    await record_audit_event(
+        action="report.download",
+        resource_type="investigation",
+        resource_id=scan_id,
+        actor=user,
+        request=request,
+        details={"filename": result.filename},
+    )
+    return Response(
+        content=pdf_content,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename=report_{scan_id}.pdf"},
+    )

@@ -1,78 +1,22 @@
 import copy
 import io
 import os
-import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch, AsyncMock
+from unittest.mock import AsyncMock, patch
 
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from app.routers import scanner, discovery as discovery_router
+from app.db.mongodb import mongodb
+from app.db.redis import redis_client
+from app.routers import discovery as discovery_router
 from app.services.metadata import metadata_extractor
+from app.services.rate_limiter import dev_memory_quota_store
+from main import create_app
+from tests._memory_db import MemoryDatabase
 
-
-class Cursor:
-    def __init__(self, records, projection):
-        self.records = records
-        self.projection = projection or {}
-
-    def sort(self, *_args):
-        return self
-
-    def limit(self, count):
-        self.records = self.records[:count]
-        return self
-
-    async def to_list(self, length=None):
-        records = copy.deepcopy(self.records[:length])
-        if self.projection.get("metadata.forensics.visualizations") == 0:
-            for record in records:
-                record.get("metadata", {}).get("forensics", {}).pop("visualizations", None)
-        return records
-
-
-class Collection:
-    def __init__(self):
-        self.records = []
-
-    def find(self, query=None, projection=None):
-        query = query or {}
-        matches = self.records
-        if "file_type" in query:
-            prefix = query["file_type"]["$regex"].removeprefix("^")
-            matches = [item for item in matches if item.get("file_type", "").startswith(prefix)]
-        return Cursor(matches, projection)
-
-    async def find_one(self, query, _projection=None):
-        return copy.deepcopy(next((item for item in self.records if item.get("_id") == query.get("_id")), None))
-
-    async def insert_one(self, document):
-        self.records.append(copy.deepcopy(document))
-
-    async def update_one(self, query, update):
-        record = next((item for item in self.records if item.get("_id") == query.get("_id")), None)
-        if record is None:
-            return types.SimpleNamespace(matched_count=0, modified_count=0)
-        expected = query.get("discovery.state", {}).get("$ne")
-        if expected is not None and record.get("discovery", {}).get("state") == expected:
-            return types.SimpleNamespace(matched_count=0, modified_count=0)
-        for path, value in update.get("$set", {}).items():
-            parts = path.split(".")
-            target = record
-            for part in parts[:-1]:
-                target = target.setdefault(part, {})
-            target[parts[-1]] = copy.deepcopy(value)
-        for path in update.get("$unset", {}):
-            parts = path.split(".")
-            target = record
-            for part in parts[:-1]:
-                target = target.get(part, {})
-            if isinstance(target, dict):
-                target.pop(parts[-1], None)
-        return types.SimpleNamespace(matched_count=1, modified_count=1)
+ORIGIN = "http://localhost:5173"
 
 
 def png_bytes(color="navy"):
@@ -84,19 +28,48 @@ def png_bytes(color="navy"):
 
 class ScannerApiIntegrationTests(unittest.TestCase):
     def setUp(self):
-        self.collection = Collection()
-        self.previous_db = scanner.mongodb.db
-        scanner.mongodb.db = types.SimpleNamespace(analyses=self.collection)
-        app = FastAPI()
-        app.include_router(scanner.router, prefix="/api/v1")
-        app.include_router(discovery_router.router, prefix="/api/v1/discovery")
+        self.db = MemoryDatabase()
+        self.collection = self.db.analyses
+        self.previous_db = mongodb.db
+        self.previous_redis = redis_client.client
+        mongodb.db = self.db
+        redis_client.client = None
+        dev_memory_quota_store.clear()
+
+        app = create_app()
+        app.router.lifespan_context = None
         self.client = TestClient(app)
+
+        # Register a bootstrap-verified test investigator session
+        with patch.dict(
+            os.environ,
+            {"VERISHADE_INITIAL_ADMIN_EMAIL": "investigator@verishade.test"},
+            clear=False,
+        ):
+            reg = self.client.post(
+                "/api/v1/auth/register",
+                json={
+                    "email": "investigator@verishade.test",
+                    "password": "InvestigatorTestPass!2026",
+                    "full_name": "Test Investigator",
+                },
+                headers={"Origin": ORIGIN},
+            )
+            assert reg.status_code == 201, reg.text
+            self.csrf_token = reg.json()["csrf_token"]
+
         self.metadata_patch = patch.object(metadata_extractor, "extract", side_effect=self.fake_metadata)
         self.metadata_patch.start()
 
     def tearDown(self):
         self.metadata_patch.stop()
-        scanner.mongodb.db = self.previous_db
+        dev_memory_quota_store.clear()
+        mongodb.db = self.previous_db
+        redis_client.client = self.previous_redis
+
+    @property
+    def unsafe_headers(self) -> dict[str, str]:
+        return {"Origin": ORIGIN, "X-CSRF-Token": self.csrf_token}
 
     @staticmethod
     def fake_metadata(content, filename):
@@ -105,7 +78,11 @@ class ScannerApiIntegrationTests(unittest.TestCase):
         return {"mime_type": detected, "filename": filename, "size": len(content), "exif": {}}
 
     def upload(self, content=None, filename="sample.png"):
-        return self.client.post("/api/v1/scan", files={"file": (filename, content or png_bytes(), "image/png")})
+        return self.client.post(
+            "/api/v1/scan",
+            files={"file": (filename, content or png_bytes(), "image/png")},
+            headers=self.unsafe_headers,
+        )
 
     def test_upload_similarity_visuals_history_and_pdf_flow(self):
         first = self.upload()
@@ -113,6 +90,8 @@ class ScannerApiIntegrationTests(unittest.TestCase):
         first_result = first.json()
         self.assertEqual(first_result["verdict"], "Inconclusive")
         self.assertTrue(first_result["metadata"]["forensics"]["visualizations"]["image_preview"].startswith("data:image/jpeg;base64,"))
+        self.assertFalse(first_result["ingestion"]["original_retained"])
+        self.assertTrue(first_result["ingestion"]["preview_sha256"])
 
         second = self.upload()
         self.assertEqual(second.status_code, 200, second.text)
@@ -138,6 +117,7 @@ class ScannerApiIntegrationTests(unittest.TestCase):
         from pypdf import PdfReader
         pdf_text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(report.content)).pages)
         self.assertIn("Digital Provenance", pdf_text)
+        self.assertIn("Evidence Ingestion", pdf_text)
 
     def test_unsupported_and_corrupt_image_uploads_fail_with_client_errors(self):
         unsupported = self.upload(b"text", "payload.txt")
@@ -181,23 +161,37 @@ class ScannerApiIntegrationTests(unittest.TestCase):
             uploaded = self.upload()
             self.assertEqual(uploaded.status_code, 200, uploaded.text)
             scan_id = uploaded.json()["_id"]
-            no_consent = self.client.post(f"/api/v1/discovery/{scan_id}/run", json={"consent_to_external_processing": False})
+            no_consent = self.client.post(
+                f"/api/v1/discovery/{scan_id}/run",
+                json={"consent_to_external_processing": False},
+                headers=self.unsafe_headers,
+            )
             self.assertEqual(no_consent.status_code, 400)
             with patch.object(discovery_router, "run_external_discovery", new_callable=AsyncMock,
                               return_value=copy.deepcopy(discovery_data)) as provider:
-                first = self.client.post(f"/api/v1/discovery/{scan_id}/run", json={
-                    "consent_to_external_processing": True,
-                    "investigator_claim": "This image shows an event in Rio",
-                })
+                first = self.client.post(
+                    f"/api/v1/discovery/{scan_id}/run",
+                    json={
+                        "consent_to_external_processing": True,
+                        "investigator_claim": "This image shows an event in Rio",
+                    },
+                    headers=self.unsafe_headers,
+                )
                 self.assertEqual(first.status_code, 200, first.text)
                 self.assertFalse(first.json()["cached"])
+                self.assertTrue(first.json()["billable_call"])
                 self.assertEqual(first.json()["discovery"]["consent_given"], True)
                 self.assertTrue(first.json()["discovery"]["cross_source_correlation"]["supporting_evidence"])
-                cached = self.client.post(f"/api/v1/discovery/{scan_id}/run", json={
-                    "consent_to_external_processing": True,
-                    "investigator_claim": "An archival photograph from Rio",
-                })
+                cached = self.client.post(
+                    f"/api/v1/discovery/{scan_id}/run",
+                    json={
+                        "consent_to_external_processing": True,
+                        "investigator_claim": "An archival photograph from Rio",
+                    },
+                    headers=self.unsafe_headers,
+                )
                 self.assertTrue(cached.json()["cached"])
+                self.assertFalse(cached.json()["billable_call"])
                 self.assertEqual(cached.json()["discovery"]["investigator_claim"], "An archival photograph from Rio")
                 provider.assert_awaited_once()
 
@@ -208,7 +202,7 @@ class ScannerApiIntegrationTests(unittest.TestCase):
             report_text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(report.content)).pages)
             self.assertIn("Cross-Source Intelligence", report_text)
             self.assertIn("Rio Carnival", report_text)
-            deleted = self.client.delete(f"/api/v1/discovery/{scan_id}")
+            deleted = self.client.delete(f"/api/v1/discovery/{scan_id}", headers=self.unsafe_headers)
             self.assertEqual(deleted.status_code, 200)
             record = self.collection.records[0]
             self.assertNotIn("discovery", record)

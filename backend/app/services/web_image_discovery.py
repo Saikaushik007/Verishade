@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from app.core.config import get_settings
 from app.services.source_context_analyzer import analyze_source_context
 from app.services.source_metadata_extractor import normalize_source, safe_source_url
 from app.services.temporal_context_analyzer import analyze_temporal_context
@@ -29,18 +29,26 @@ class ProviderFailure(Exception):
         self.code = code
 
 
+def _effective_timeout() -> float:
+    if PROVIDER_TIMEOUT_SECONDS != 20:
+        return float(PROVIDER_TIMEOUT_SECONDS)
+    return get_settings().VERISHADE_WEB_DISCOVERY_TIMEOUT_SECONDS
+
+
 def discovery_enabled() -> bool:
-    return os.getenv("VERISHADE_WEB_DISCOVERY_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+    return get_settings().VERISHADE_WEB_DISCOVERY_ENABLED
 
 
 def discovery_configuration() -> dict[str, Any]:
-    enabled = discovery_enabled()
-    provider = os.getenv("VERISHADE_WEB_DISCOVERY_PROVIDER", PROVIDER_ID).strip().lower()
+    cfg = get_settings()
+    enabled = cfg.VERISHADE_WEB_DISCOVERY_ENABLED
+    provider = cfg.VERISHADE_WEB_DISCOVERY_PROVIDER.strip().lower() or PROVIDER_ID
     return {"enabled": enabled, "provider": provider,
             "provider_name": PROVIDER_LABEL if provider == PROVIDER_ID else provider,
             "state": "enabled" if enabled else "disabled",
             "transmits_image_externally": provider == PROVIDER_ID,
             "requires_explicit_consent": True,
+            "consent_policy_version": cfg.VERISHADE_CONSENT_POLICY_VERSION,
             "may_incur_charges": provider == PROVIDER_ID,
             "privacy_notice": "When you explicitly run discovery, the saved 1200-pixel investigation preview is sent to the configured provider." if enabled else "External image discovery is disabled. Local investigations continue to work.",
             "message": "Ready after Google Cloud Vision credentials and API access are configured." if enabled and provider == PROVIDER_ID else "External discovery is disabled by configuration." if not enabled else "The configured discovery provider is not available."}
@@ -149,7 +157,7 @@ class GoogleVisionWebDetectionProvider(ExternalDiscoveryProvider):
 
         try:
             image = image_factory(content=image_bytes)
-            response = client.web_detection(image=image, timeout=PROVIDER_TIMEOUT_SECONDS)
+            response = client.web_detection(image=image, timeout=_effective_timeout())
             error = _get(response, "error")
             if error and _get(error, "message"):
                 raise ProviderFailure("provider_invalid_response")
@@ -188,7 +196,7 @@ async def run_external_discovery(image_bytes: bytes, investigator_claim: str | N
     await _DISCOVERY_SLOTS.acquire()
     work = asyncio.create_task(asyncio.to_thread(provider.search, image_bytes))
     try:
-        provider_result = await asyncio.wait_for(asyncio.shield(work), timeout=PROVIDER_TIMEOUT_SECONDS)
+        provider_result = await asyncio.wait_for(asyncio.shield(work), timeout=_effective_timeout())
     except asyncio.TimeoutError:
         work.add_done_callback(lambda _task: _DISCOVERY_SLOTS.release())
         return {**config, "state": "failed", "error_code": "provider_timeout", "executed_at": timestamp,

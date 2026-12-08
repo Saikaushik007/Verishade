@@ -4,20 +4,151 @@ const configuredApi = import.meta.env.VITE_API_URL?.replace(/\/$/, '');
 const apiRoot = configuredApi
   ? configuredApi.endsWith('/api/v1') ? configuredApi : `${configuredApi}/api/v1`
   : '/api/v1';
-const api = axios.create({ baseURL: apiRoot, timeout: 30000 });
 
-export async function scanFile(file) {
+const api = axios.create({
+  baseURL: apiRoot,
+  timeout: 30000,
+  withCredentials: true,
+  headers: {
+    'X-Requested-With': 'VeriShadeWeb',
+  },
+});
+
+// CSRF token is held strictly in JavaScript memory (never in localStorage/sessionStorage).
+let csrfTokenInMemory = null;
+let unauthorizedHandler = null;
+
+export function setCsrfToken(token) {
+  csrfTokenInMemory = token || null;
+}
+
+export function setUnauthorizedHandler(fn) {
+  unauthorizedHandler = fn;
+}
+
+api.interceptors.request.use((config) => {
+  const method = (config.method || 'get').toUpperCase();
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && csrfTokenInMemory) {
+    config.headers = config.headers || {};
+    config.headers['X-CSRF-Token'] = csrfTokenInMemory;
+  }
+  return config;
+});
+
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    const status = error?.response?.status;
+    const url = error?.config?.url || '';
+    const isAuthProbe = ['/auth/me', '/auth/login', '/auth/register', '/auth/config'].some((p) => url.includes(p));
+    if (status === 401 && !isAuthProbe && typeof unauthorizedHandler === 'function') {
+      csrfTokenInMemory = null;
+      unauthorizedHandler(error?.response?.data?.detail || 'Your session has ended. Please sign in again.');
+    }
+    return Promise.reject(error);
+  },
+);
+
+export function apiDocsUrl() {
+  if (configuredApi) {
+    return `${configuredApi.replace(/\/api\/v1$/, '')}/docs`;
+  }
+  return '/docs';
+}
+
+// --- Authentication & Profile ---
+
+export async function getAuthConfig() {
+  return (await api.get('/auth/config')).data;
+}
+
+export async function getMe() {
+  const data = (await api.get('/auth/me')).data;
+  setCsrfToken(data.csrf_token);
+  return data;
+}
+
+export async function registerUser(payload) {
+  const data = (await api.post('/auth/register', payload)).data;
+  setCsrfToken(data.csrf_token);
+  return data;
+}
+
+export async function loginUser(payload) {
+  const data = (await api.post('/auth/login', payload)).data;
+  setCsrfToken(data.csrf_token);
+  return data;
+}
+
+export async function logoutUser() {
+  try {
+    return (await api.post('/auth/logout', {})).data;
+  } finally {
+    setCsrfToken(null);
+  }
+}
+
+export async function updateProfile(payload) {
+  return (await api.patch('/auth/profile', payload)).data;
+}
+
+export async function changePassword(payload) {
+  const data = (await api.post('/auth/change-password', payload)).data;
+  setCsrfToken(data.csrf_token);
+  return data;
+}
+
+export async function forgotPassword(email) {
+  return (await api.post('/auth/forgot-password', { email })).data;
+}
+
+export async function resetPassword(payload) {
+  return (await api.post('/auth/reset-password', payload)).data;
+}
+
+// --- Investigations & Authenticated Reports ---
+
+export async function scanFile(file, caseId = null) {
   const body = new FormData();
   body.append('file', file);
+  if (caseId) body.append('case_id', caseId);
   return (await api.post('/scan', body)).data;
 }
 
-export async function listScans(limit = 50) {
-  return (await api.get('/scans', { params: { limit } })).data;
+export async function listScans(limit = 50, caseId = undefined) {
+  const params = { limit };
+  if (caseId !== undefined) params.case_id = caseId;
+  return (await api.get('/scans', { params })).data;
 }
 
 export async function getScan(id) {
   return (await api.get(`/scan/${encodeURIComponent(id)}`)).data;
+}
+
+export async function deleteScan(id) {
+  return (await api.delete(`/scan/${encodeURIComponent(id)}`)).data;
+}
+
+export async function downloadReport(id, originalFilename = 'evidence') {
+  const response = await api.get(`/scan/${encodeURIComponent(id)}/report`, {
+    responseType: 'blob',
+  });
+  const blob = new Blob([response.data], { type: 'application/pdf' });
+  const blobUrl = window.URL.createObjectURL(blob);
+  const safeBase = String(originalFilename || id).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const link = document.createElement('a');
+  link.href = blobUrl;
+  link.download = `verishade_report_${safeBase}.pdf`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => window.URL.revokeObjectURL(blobUrl), 1500);
+}
+
+// --- External Cross-Source Discovery ---
+
+export async function getDiscoveryConfig() {
+  return (await api.get('/discovery/config')).data;
 }
 
 export async function runDiscovery(id, options) {
@@ -32,13 +163,60 @@ export async function deleteDiscovery(id) {
   return (await api.delete(`/discovery/${encodeURIComponent(id)}`)).data;
 }
 
-export async function getHealth() {
-  const healthUrl = import.meta.env.VITE_HEALTH_URL || (configuredApi ? `${configuredApi}/health` : '/health');
-  return (await axios.get(healthUrl, { timeout: 4000 })).data;
+// --- Case Management ---
+
+export async function listCases(includeArchived = false) {
+  return (await api.get('/cases', { params: { include_archived: includeArchived } })).data;
 }
 
-export function reportUrl(id) {
-  return `${api.defaults.baseURL}/scan/${encodeURIComponent(id)}/report`;
+export async function getCase(id) {
+  return (await api.get(`/cases/${encodeURIComponent(id)}`)).data;
+}
+
+export async function createCase(payload) {
+  return (await api.post('/cases', payload)).data;
+}
+
+export async function updateCase(id, payload) {
+  return (await api.patch(`/cases/${encodeURIComponent(id)}`, payload)).data;
+}
+
+export async function deleteCase(id) {
+  return (await api.delete(`/cases/${encodeURIComponent(id)}`)).data;
+}
+
+export async function attachScanToCase(caseId, scanId) {
+  return (await api.post(`/cases/${encodeURIComponent(caseId)}/investigations/${encodeURIComponent(scanId)}`, {})).data;
+}
+
+export async function detachScanFromCase(caseId, scanId) {
+  return (await api.delete(`/cases/${encodeURIComponent(caseId)}/investigations/${encodeURIComponent(scanId)}`)).data;
+}
+
+// --- Administrator Console ---
+
+export async function adminListUsers() {
+  return (await api.get('/admin/users')).data;
+}
+
+export async function adminUpdateUserRole(userId, payload) {
+  return (await api.patch(`/admin/users/${encodeURIComponent(userId)}/role`, payload)).data;
+}
+
+export async function adminUpdateUserPrivileges(userId, payload) {
+  return (await api.patch(`/admin/users/${encodeURIComponent(userId)}/privileges`, payload)).data;
+}
+
+export async function adminListAuditLogs(limit = 50) {
+  return (await api.get('/admin/audit-logs', { params: { limit } })).data;
+}
+
+// --- Health & Readiness ---
+
+export async function getHealth() {
+  const healthUrl = import.meta.env.VITE_HEALTH_URL
+    || (configuredApi ? `${configuredApi.replace(/\/api\/v1$/, '')}/health/ready` : '/health/ready');
+  return (await axios.get(healthUrl, { timeout: 4000, withCredentials: true })).data;
 }
 
 export function resultId(result) {

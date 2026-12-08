@@ -71,26 +71,40 @@ def create_pdf_report(result: AnalysisResult) -> bytes:
     ]))
     content.append(summary_table)
     content.append(Spacer(1, 20))
-    content.append(Paragraph("The trust indicator is a rule-based investigative summary, not a calibrated probability. A fingerprint identifies the submitted bytes; it does not establish origin or factual accuracy.", styles['Italic']))
+    content.append(Paragraph("The trust indicator is an uncalibrated, rule-based investigative summary, not a probability of authenticity. A fingerprint identifies the submitted bytes; it does not establish origin or factual accuracy.", styles['Italic']))
     content.append(Spacer(1, 12))
 
-    # 3. Technical Signatures
-    content.append(Paragraph("Cryptographic Signatures", header_style))
+    # 3. Technical Signatures & Evidence Ingestion Record
+    content.append(Paragraph("Cryptographic Fingerprints &amp; Evidence Ingestion", header_style))
     hashes = result.metadata.get("hashes", {})
+    ingestion = result.ingestion or {}
     hash_data = [
-        ["Algorithm", "Hash Value"],
-        ["SHA-256", hashes.get("sha256", "N/A")],
-        ["MD5", hashes.get("md5", "N/A")]
+        ["Field", "Recorded Value"],
+        ["Authoritative SHA-256 (Original)", ingestion.get("original_sha256") or hashes.get("sha256", "N/A")],
+        ["Legacy MD5 (Informational only — not a security control)", hashes.get("md5", "N/A")],
+        ["Original Retained by Service", "No — derived preview only" if not ingestion.get("original_retained") else "Yes"],
+        ["Derived 1200px Preview SHA-256", ingestion.get("preview_sha256") or "Not applicable"],
+        ["Derived ELA Artifact SHA-256", ingestion.get("ela_sha256") or "Not applicable"],
+        ["Processing Engine", f"{ingestion.get('processing_software', 'VeriShade AI')} {ingestion.get('engine_version', '')}".strip()],
     ]
-    hash_table = Table(hash_data, colWidths=[100, 400])
+    hash_table = Table([[Paragraph(escape(str(a)), styles['Normal']), Paragraph(escape(str(b)), styles['Normal'])] for a, b in hash_data], colWidths=[165, 335])
     hash_table.setStyle(TableStyle([
         ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
         ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor("#f1f5f9")),
         ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#e2e8f0")),
-        ('FONTSIZE', (0, 1), (-1, -1), 9),
+        ('FONTSIZE', (0, 1), (-1, -1), 8),
+        ('PADDING', (0, 0), (-1, -1), 5),
     ]))
     content.append(hash_table)
-    content.append(Spacer(1, 20))
+    content.append(Spacer(1, 6))
+    content.append(Paragraph(
+        escape(
+            ingestion.get("analysis_basis_note")
+            or "Initial SHA-256 fingerprinting, metadata extraction, C2PA verification, and ELA ran on the original uploaded file. Original uploads are not retained; any external web image discovery uses the derived 1200px JPEG preview."
+        ),
+        styles['Italic'],
+    ))
+    content.append(Spacer(1, 16))
 
     # 4. Forensic Evidence Chain
     content.append(Paragraph("Forensic Evidence Chain", header_style))

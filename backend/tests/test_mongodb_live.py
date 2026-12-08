@@ -1,0 +1,943 @@
+"""Live MongoDB and Redis integration tests (strictly enforced in CI, honest skip when absent locally)."""
+
+import asyncio
+import io
+import os
+import tempfile
+import unittest
+import uuid
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+import httpx
+from PIL import Image
+
+from app.db.redis import redis_client
+from main import create_app
+
+
+def _make_jpeg() -> bytes:
+    img = Image.new("RGB", (120, 90), "#4a7c59")
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
+class LiveInfrastructureIntegrationTests(unittest.TestCase):
+    """Distinguishes real service integration checks from in-memory fixture tests."""
+
+    def test_live_redis_ping_when_service_available(self):
+        require_live_redis = os.getenv("VERISHADE_REQUIRE_LIVE_REDIS", "").lower() in {"1", "true", "yes"}
+
+        async def _probe_redis() -> bool:
+            client = redis_client
+            prev = client.client
+            try:
+                return await client.connect()
+            finally:
+                await client.close()
+                client.client = prev
+
+        reachable = asyncio.run(_probe_redis())
+        if not reachable:
+            if require_live_redis:
+                self.fail("VERISHADE_REQUIRE_LIVE_REDIS=1 is set, but Redis is not reachable.")
+            self.skipTest("Live Redis instance is not running on configured REDIS_URL.")
+        self.assertTrue(reachable)
+
+    def test_live_mongodb_scan_persistence_readiness_and_report_roundtrip(self):
+        require_live_mongo = os.getenv("VERISHADE_REQUIRE_LIVE_MONGO", "").lower() in {"1", "true", "yes"}
+        test_db_name = f"verishade_live_test_{uuid.uuid4().hex[:10]}"
+
+        async def _probe_mongo() -> bool:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            probe_client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=800, connectTimeoutMS=800)
+            try:
+                res = await probe_client.admin.command("ping")
+                return bool(res.get("ok", 0))
+            except Exception:
+                return False
+            finally:
+                probe_client.close()
+
+        reachable = asyncio.run(_probe_mongo())
+        if not reachable:
+            if require_live_mongo:
+                self.fail("VERISHADE_REQUIRE_LIVE_MONGO=1 is set, but MongoDB is not reachable.")
+            self.skipTest(
+                "Live MongoDB service is not running locally; skipping live DB roundtrip (enforced in CI via VERISHADE_REQUIRE_LIVE_MONGO=1)."
+            )
+
+        with tempfile.TemporaryDirectory(prefix="verishade_live_vault_") as vault_tmp, patch.dict(
+            os.environ,
+            {
+                "DATABASE_NAME": test_db_name,
+                "MONGODB_CONNECT_TIMEOUT_MS": "2000",
+                "VERISHADE_VAULT_BACKEND": "local",
+                "VERISHADE_VAULT_LOCAL_DIR": vault_tmp,
+            },
+            clear=False,
+        ):
+            app = create_app()
+            try:
+                with TestClient(app) as client:
+                    ready = client.get("/health/ready")
+                    self.assertEqual(ready.status_code, 200, ready.text)
+                    self.assertEqual(ready.json()["dependencies"]["mongodb"]["status"], "connected")
+
+                    reg = client.post(
+                        "/api/v1/auth/register",
+                        json={
+                            "email": "live@verishade.test",
+                            "password": "LiveMongoPassword!2026",
+                            "full_name": "Live Mongo Tester",
+                        },
+                        headers={"Origin": "http://localhost:5173"},
+                    )
+                    self.assertEqual(reg.status_code, 201, reg.text)
+                    csrf = reg.json()["csrf_token"]
+                    headers = {"Origin": "http://localhost:5173", "X-CSRF-Token": csrf}
+
+                    created_case = client.post(
+                        "/api/v1/cases",
+                        json={"title": "Live MongoDB Case", "description": "CI integration verification"},
+                        headers=headers,
+                    )
+                    self.assertEqual(created_case.status_code, 201, created_case.text)
+                    case_id = created_case.json()["_id"]
+
+                    uploaded = client.post(
+                        "/api/v1/scan",
+                        data={"case_id": case_id},
+                        files={"file": ("live_evidence.jpg", _make_jpeg(), "image/jpeg")},
+                        headers=headers,
+                    )
+                    self.assertEqual(uploaded.status_code, 200, uploaded.text)
+                    self.assertTrue(uploaded.headers.get("X-Request-ID"))
+                    self.assertEqual(uploaded.headers.get("X-Content-Type-Options"), "nosniff")
+                    scan_id = uploaded.json()["_id"]
+
+                    fetched = client.get(f"/api/v1/scan/{scan_id}")
+                    self.assertEqual(fetched.status_code, 200)
+                    self.assertEqual(fetched.json()["filename"], "live_evidence.jpg")
+                    self.assertEqual(fetched.json()["case_id"], case_id)
+
+                    artifact_dl = client.get(f"/api/v1/scan/{scan_id}/artifacts/preview")
+                    self.assertEqual(artifact_dl.status_code, 200)
+                    self.assertEqual(artifact_dl.headers.get("X-Storage-Mode"), "vault")
+                    self.assertTrue(artifact_dl.headers.get("X-Artifact-SHA256"))
+
+                    pdf = client.get(f"/api/v1/scan/{scan_id}/report")
+                    self.assertEqual(pdf.status_code, 200)
+                    self.assertTrue(pdf.content.startswith(b"%PDF"))
+
+                    # Second user cannot access first user's live MongoDB investigation.
+                    # Share the active TestClient transport/portal so requests execute on the same
+                    # ASGI lifespan event loop as Motor & Redis while keeping an isolated cookie jar.
+                    with httpx.Client(
+                        transport=client._transport,
+                        base_url=str(client.base_url),
+                        headers={"user-agent": "testclient"},
+                    ) as other_client:
+                        other_reg = other_client.post(
+                            "/api/v1/auth/register",
+                            json={
+                                "email": "second-live@verishade.test",
+                                "password": "LiveMongoPassword!2026",
+                                "full_name": "Second Tester",
+                            },
+                            headers={"Origin": "http://localhost:5173"},
+                        )
+                        self.assertEqual(other_reg.status_code, 201, other_reg.text)
+                        self.assertEqual(other_client.get(f"/api/v1/scan/{scan_id}").status_code, 404)
+
+                    # Logout revokes first user's session in real MongoDB
+                    logout_res = client.post("/api/v1/auth/logout", headers=headers)
+                    self.assertEqual(logout_res.status_code, 200, logout_res.text)
+                    self.assertEqual(client.get(f"/api/v1/scan/{scan_id}").status_code, 401)
+            finally:
+                async def _drop_test_db():
+                    from motor.motor_asyncio import AsyncIOMotorClient
+
+                    mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+                    cleanup = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=2000)
+                    try:
+                        await cleanup.drop_database(test_db_name)
+                    finally:
+                        cleanup.close()
+
+                asyncio.run(_drop_test_db())
+
+    def test_live_mongodb_stage6_3b_indexes_explain_and_cursor_pagination(self):
+        """Authoritative live MongoDB 7 verification of Stage 6.3B indexes, explain plans, partial index exclusion, and keyset pagination."""
+        require_live_mongo = os.getenv("VERISHADE_REQUIRE_LIVE_MONGO", "").lower() in {"1", "true", "yes"}
+        test_db_name = f"verishade_live_63b_{uuid.uuid4().hex[:10]}"
+
+        async def _probe_mongo() -> bool:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            probe_client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=800, connectTimeoutMS=800)
+            try:
+                res = await probe_client.admin.command("ping")
+                return bool(res.get("ok", 0))
+            except Exception:
+                return False
+            finally:
+                probe_client.close()
+
+        if not asyncio.run(_probe_mongo()):
+            if require_live_mongo:
+                self.fail("VERISHADE_REQUIRE_LIVE_MONGO=1 is set, but MongoDB is not reachable.")
+            self.skipTest("Live MongoDB service is not running locally; skipping live explain verification.")
+
+        from datetime import datetime, timedelta, timezone
+        from app.db.indexes import ensure_security_indexes
+
+        def _extract_winning_stages(explain_doc: dict) -> list[str]:
+            """Extract stages strictly from executionStages / winningPlan (never rejectedPlans)."""
+            stages: list[str] = []
+
+            def _walk(node: object) -> None:
+                if isinstance(node, dict):
+                    if "stage" in node:
+                        stages.append(str(node["stage"]))
+                    for child_key in ("inputStage", "queryPlan", "executionStages", "winningPlan"):
+                        if child_key in node:
+                            _walk(node[child_key])
+                    for list_key in ("inputStages", "shards", "stages"):
+                        if list_key in node and isinstance(node[list_key], list):
+                            for item in node[list_key]:
+                                _walk(item)
+                    if "$cursor" in node and isinstance(node["$cursor"], dict):
+                        _walk(node["$cursor"].get("executionStats", {}).get("executionStages"))
+                        _walk(node["$cursor"].get("queryPlanner", {}).get("winningPlan"))
+
+            exec_stages = explain_doc.get("executionStats", {}).get("executionStages")
+            if exec_stages is not None:
+                _walk(exec_stages)
+            elif "stages" in explain_doc:
+                _walk(explain_doc)
+            else:
+                _walk(explain_doc.get("queryPlanner", {}).get("winningPlan"))
+            return stages
+
+        def _extract_winning_index_names(explain_doc: dict) -> set[str]:
+            """Extract index names strictly from winning execution stages (never rejectedPlans)."""
+            names: set[str] = set()
+
+            def _walk(node: object) -> None:
+                if isinstance(node, dict):
+                    if "indexName" in node:
+                        names.add(str(node["indexName"]))
+                    for child_key in ("inputStage", "queryPlan", "executionStages", "winningPlan"):
+                        if child_key in node:
+                            _walk(node[child_key])
+                    for list_key in ("inputStages", "shards", "stages"):
+                        if list_key in node and isinstance(node[list_key], list):
+                            for item in node[list_key]:
+                                _walk(item)
+                    if "$cursor" in node and isinstance(node["$cursor"], dict):
+                        _walk(node["$cursor"].get("executionStats", {}).get("executionStages"))
+                        _walk(node["$cursor"].get("queryPlanner", {}).get("winningPlan"))
+
+            exec_stages = explain_doc.get("executionStats", {}).get("executionStages")
+            if exec_stages is not None:
+                _walk(exec_stages)
+            elif "stages" in explain_doc:
+                _walk(explain_doc)
+            else:
+                _walk(explain_doc.get("queryPlanner", {}).get("winningPlan"))
+            return names
+
+        async def _verify_live_explain() -> None:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=2000, tz_aware=True)
+            db = client[test_db_name]
+            try:
+                ok = await ensure_security_indexes(db)
+                self.assertTrue(ok)
+
+                # 1. Verify both Phase 5 and Stage 6.3B indexes coexist
+                analyses_idx = await db.analyses.index_information()
+                for expected_name in (
+                    "ix_analyses_owner_uploaded",
+                    "ix_analyses_owner_case",
+                    "ix_analyses_owner_uploaded_id",
+                    "ix_analyses_owner_case_uploaded_id",
+                    "ix_analyses_owner_images_uploaded",
+                ):
+                    self.assertIn(expected_name, analyses_idx)
+                self.assertIn("partialFilterExpression", analyses_idx["ix_analyses_owner_images_uploaded"])
+
+                cases_idx = await db.cases.index_information()
+                self.assertIn("ix_cases_owner_updated", cases_idx)
+                self.assertIn("ix_cases_owner_updated_id", cases_idx)
+
+                audit_idx = await db.audit_logs.index_information()
+                self.assertIn("ix_audit_logs_timestamp", audit_idx)
+                self.assertIn("ix_audit_logs_timestamp_id", audit_idx)
+                self.assertIn("ix_audit_logs_action_timestamp_id", audit_idx)
+
+                # Seed realistic mixed-MIME analyses + audit logs
+                owner_id = str(uuid.uuid4())
+                case_id = str(uuid.uuid4())
+                base_ts = datetime(2026, 12, 5, 10, 0, 0, tzinfo=timezone.utc)
+                docs = []
+                for i in range(20):
+                    is_img = i < 8
+                    docs.append(
+                        {
+                            "_id": str(uuid.uuid4()),
+                            "owner_id": owner_id,
+                            "case_id": case_id if i < 6 else None,
+                            "filename": f"item_{i}.{'jpg' if is_img else 'pdf'}",
+                            "file_type": "image/jpeg" if is_img else "application/pdf",
+                            "upload_timestamp": base_ts + timedelta(seconds=i // 2),
+                        }
+                    )
+                await db.analyses.insert_many(docs)
+
+                audit_docs = [
+                    {
+                        "_id": str(uuid.uuid4()),
+                        "timestamp": base_ts + timedelta(seconds=i),
+                        "action": "user.login_failed" if i < 5 else "user.login",
+                    }
+                    for i in range(15)
+                ]
+                await db.audit_logs.insert_many(audit_docs)
+
+                # 2. Explain get_case() query: winning plan uses IXSCAN on ix_analyses_owner_case_uploaded_id, no SORT/COLLSCAN
+                case_explain = await db.command(
+                    {
+                        "explain": {
+                            "find": "analyses",
+                            "filter": {"owner_id": owner_id, "case_id": case_id},
+                            "sort": {"upload_timestamp": -1, "_id": -1},
+                            "limit": 200,
+                        },
+                        "verbosity": "executionStats",
+                    }
+                )
+                case_stages = _extract_winning_stages(case_explain)
+                self.assertIn("ix_analyses_owner_case_uploaded_id", _extract_winning_index_names(case_explain))
+                self.assertIn("IXSCAN", case_stages)
+                self.assertNotIn("SORT", case_stages)
+                self.assertNotIn("COLLSCAN", case_stages)
+
+                # 3. Explain similarity lookup: winning plan selects partial index ix_analyses_owner_images_uploaded,
+                # excludes 12 PDF docs, zero blocking SORT stage, zero COLLSCAN
+                sim_explain = await db.command(
+                    {
+                        "explain": {
+                            "find": "analyses",
+                            "filter": {
+                                "owner_id": owner_id,
+                                "file_type": {"$in": ["image/jpeg", "image/png", "image/webp", "image/gif"]},
+                            },
+                            "sort": {"upload_timestamp": -1, "_id": -1},
+                            "limit": 300,
+                        },
+                        "verbosity": "executionStats",
+                    }
+                )
+                sim_stages = _extract_winning_stages(sim_explain)
+                self.assertIn("ix_analyses_owner_images_uploaded", _extract_winning_index_names(sim_explain))
+                self.assertIn("IXSCAN", sim_stages)
+                self.assertNotIn("SORT", sim_stages)
+                self.assertNotIn("COLLSCAN", sim_stages)
+                self.assertEqual(sim_explain["executionStats"]["nReturned"], 8)
+                self.assertEqual(sim_explain["executionStats"]["totalDocsExamined"], 8)
+
+                # 4. Explain admin_list_audit_logs(action=...): winning plan uses IXSCAN on ix_audit_logs_action_timestamp_id
+                audit_explain = await db.command(
+                    {
+                        "explain": {
+                            "find": "audit_logs",
+                            "filter": {"action": "user.login_failed"},
+                            "sort": {"timestamp": -1, "_id": -1},
+                            "limit": 100,
+                        },
+                        "verbosity": "executionStats",
+                    }
+                )
+                audit_stages = _extract_winning_stages(audit_explain)
+                self.assertIn("ix_audit_logs_action_timestamp_id", _extract_winning_index_names(audit_explain))
+                self.assertIn("IXSCAN", audit_stages)
+                self.assertNotIn("SORT", audit_stages)
+                self.assertNotIn("COLLSCAN", audit_stages)
+                self.assertEqual(audit_explain["executionStats"]["nReturned"], 5)
+
+                # 5. Verify list_cases() $match + $group aggregation explain plan and exact count
+                agg_pipeline = [
+                    {"$match": {"owner_id": owner_id, "case_id": {"$in": [case_id]}}},
+                    {"$group": {"_id": "$case_id", "count": {"$sum": 1}}},
+                ]
+                agg_explain = await db.command(
+                    {
+                        "explain": {
+                            "aggregate": "analyses",
+                            "pipeline": agg_pipeline,
+                            "cursor": {},
+                        },
+                        "verbosity": "executionStats",
+                    }
+                )
+                agg_stages = _extract_winning_stages(agg_explain)
+                self.assertIn("IXSCAN", agg_stages)
+                self.assertNotIn("COLLSCAN", agg_stages)
+                agg_rows = await db.analyses.aggregate(agg_pipeline).to_list(length=10)
+                self.assertEqual(agg_rows, [{"_id": case_id, "count": 6}])
+            finally:
+                await client.drop_database(test_db_name)
+                client.close()
+
+        asyncio.run(_verify_live_explain())
+
+    def test_multi_client_lifespan_preserves_motor_event_loop_affinity(self):
+        """Regression test reproducing Motor's single-event-loop affinity across two isolated cookie jars."""
+        from app.db.mongodb import mongodb
+        from app.services.rate_limiter import dev_memory_quota_store
+        from tests._memory_db import MemoryDatabase
+
+        class _LoopBoundDatabase(MemoryDatabase):
+            def __init__(self, bound_loop: asyncio.AbstractEventLoop):
+                super().__init__(online=True)
+                self._bound_loop = bound_loop
+
+            async def command(self, name: str) -> dict[str, float]:
+                if asyncio.get_running_loop() is not self._bound_loop:
+                    raise RuntimeError("Task got Future attached to a different loop")
+                return await super().command(name)
+
+        prev_db = mongodb.db
+        prev_redis = redis_client.client
+        dev_memory_quota_store.clear()
+
+        app = create_app()
+
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def _loop_bound_lifespan(_app):
+            mongodb.db = _LoopBoundDatabase(asyncio.get_running_loop())
+            redis_client.client = None
+            yield
+            mongodb.db = None
+
+        app.router.lifespan_context = _loop_bound_lifespan
+        try:
+            with TestClient(app) as first_client:
+                first_reg = first_client.post(
+                    "/api/v1/auth/register",
+                    json={
+                        "email": "loop1@verishade.test",
+                        "password": "LoopAffinityPassword!2026",
+                        "full_name": "First Client",
+                    },
+                    headers={"Origin": "http://localhost:5173"},
+                )
+                self.assertEqual(first_reg.status_code, 201, first_reg.text)
+
+                with httpx.Client(
+                    transport=first_client._transport,
+                    base_url=str(first_client.base_url),
+                    headers={"user-agent": "testclient"},
+                ) as second_client:
+                    second_reg = second_client.post(
+                        "/api/v1/auth/register",
+                        json={
+                            "email": "loop2@verishade.test",
+                            "password": "LoopAffinityPassword!2026",
+                            "full_name": "Second Client",
+                        },
+                        headers={"Origin": "http://localhost:5173"},
+                    )
+                    self.assertEqual(second_reg.status_code, 201, second_reg.text)
+                    self.assertEqual(
+                        second_client.get("/api/v1/auth/me").json()["user"]["email"],
+                        "loop2@verishade.test",
+                    )
+
+                # First client's session cookie remains intact after second_client exits
+                self.assertEqual(
+                    first_client.get("/api/v1/auth/me").json()["user"]["email"],
+                    "loop1@verishade.test",
+                )
+        finally:
+            dev_memory_quota_store.clear()
+            mongodb.db = prev_db
+            redis_client.client = prev_redis
+
+    def test_live_mongodb_stage6_3c_job_indexes_idempotency_and_quotas(self):
+        """Live MongoDB 7 verification of Stage 6.3C indexes, partial unique idempotency, and atomic quotas."""
+        require_live_mongo = os.getenv("VERISHADE_REQUIRE_LIVE_MONGO", "").lower() in {"1", "true", "yes"}
+        test_db_name = f"verishade_live_63c_{uuid.uuid4().hex[:10]}"
+
+        async def _probe_mongo() -> bool:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            probe_client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=800, connectTimeoutMS=800)
+            try:
+                res = await probe_client.admin.command("ping")
+                return bool(res.get("ok", 0))
+            except Exception:
+                return False
+            finally:
+                probe_client.close()
+
+        if not asyncio.run(_probe_mongo()):
+            if require_live_mongo:
+                self.fail("VERISHADE_REQUIRE_LIVE_MONGO=1 is set, but MongoDB is not reachable.")
+            self.skipTest("Live MongoDB service is not running locally; skipping live Stage 6.3C index verification.")
+
+        from datetime import datetime, timedelta, timezone
+        from fastapi import HTTPException
+        from pymongo.errors import DuplicateKeyError
+        from app.db.indexes import ensure_security_indexes
+        from app.models.security import UserPublic
+        from app.services.artifact_vault import store_staging_artifact
+        from app.services.job_service import (
+            ALL_JOB_STATUSES,
+            RESERVATION_TOMBSTONE_STATUS,
+            _reconcile_expired_reservations,
+            activate_job_slot,
+            cancel_owned_job,
+            fence_and_begin_commit_slot,
+            release_active_job_slot,
+            reserve_active_job_slot,
+        )
+
+        async def _verify_63c(vault_dir: str) -> None:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=2000)
+            db = client[test_db_name]
+            now = datetime.now(timezone.utc)
+            try:
+                # 1. Idempotent index creation (including L1 ix_jobs_owner_status_created_id)
+                ok = await ensure_security_indexes(db)
+                self.assertTrue(ok)
+                self.assertTrue(await ensure_security_indexes(db))
+
+                job_idx = await db.forensic_jobs.index_information()
+                for expected in (
+                    "uq_jobs_owner_idempotency",
+                    "ix_jobs_owner_created_id",
+                    "ix_jobs_owner_status",
+                    "ix_jobs_owner_status_created_id",
+                    "ix_jobs_dispatch_fifo",
+                    "ix_jobs_processing_lease",
+                    "ttl_jobs_terminal_expires_at",
+                ):
+                    self.assertIn(expected, job_idx)
+
+                hb_idx = await db.worker_heartbeats.index_information()
+                self.assertIn("ttl_worker_heartbeats_expires_at", hb_idx)
+
+                audit_idx = await db.audit_logs.index_information()
+                self.assertIn("uq_audit_logs_dedupe_key", audit_idx)
+
+                # 2. Partial unique index uq_jobs_owner_idempotency:
+                # Multiple docs WITHOUT idempotency_key coexist for the same owner.
+                await db.forensic_jobs.insert_one({"_id": "j-no-key-1", "owner_id": "u1", "status": "queued", "created_at": now})
+                await db.forensic_jobs.insert_one({"_id": "j-no-key-2", "owner_id": "u1", "status": "queued", "created_at": now})
+
+                # Duplicate (owner_id, idempotency_key) is rejected by MongoDB 7.
+                await db.forensic_jobs.insert_one({"_id": "j-key-1", "owner_id": "u1", "idempotency_key": "idem-live-0001", "status": "queued", "created_at": now})
+                with self.assertRaises(DuplicateKeyError):
+                    await db.forensic_jobs.insert_one({"_id": "j-key-2", "owner_id": "u1", "idempotency_key": "idem-live-0001", "status": "queued", "created_at": now})
+
+                # Same idempotency_key under a different owner succeeds.
+                await db.forensic_jobs.insert_one({"_id": "j-key-u2", "owner_id": "u2", "idempotency_key": "idem-live-0001", "status": "queued", "created_at": now})
+
+                # 3. Partial unique index uq_audit_logs_dedupe_key:
+                await db.audit_logs.insert_one({"_id": "a-no-dedupe-1", "action": "test", "timestamp": now})
+                await db.audit_logs.insert_one({"_id": "a-no-dedupe-2", "action": "test", "timestamp": now})
+                await db.audit_logs.insert_one({"_id": "a-dedupe-1", "action": "test", "dedupe_key": "job:live:1", "timestamp": now})
+                with self.assertRaises(DuplicateKeyError):
+                    await db.audit_logs.insert_one({"_id": "a-dedupe-2", "action": "test", "dedupe_key": "job:live:1", "timestamp": now})
+
+                # 4. Real quota reservation, activation, idempotent release, and concurrent burst cap:
+                burst_owner = "u-quota-live"
+
+                async def _attempt_reserve(idx: int) -> str | int:
+                    try:
+                        return await reserve_active_job_slot(db, burst_owner, max_active=3, slot_id=f"slot-{idx}")
+                    except HTTPException as exc:
+                        return exc.status_code
+
+                burst_results = await asyncio.gather(*[_attempt_reserve(i) for i in range(12)])
+                reserved_ids = [r for r in burst_results if isinstance(r, str)]
+                rejected_codes = [r for r in burst_results if isinstance(r, int)]
+                self.assertEqual(len(reserved_ids), 3, f"Expected exactly 3 reservations, got {burst_results}")
+                self.assertEqual(rejected_codes, [429] * 9)
+
+                quota_doc = await db.user_job_quotas.find_one({"_id": burst_owner})
+                self.assertEqual(len(quota_doc["slots"]), 3)
+
+                # Promote and idempotently release one slot twice -> still 2 slots left
+                await activate_job_slot(db, burst_owner, reserved_ids[0])
+                await release_active_job_slot(db, burst_owner, reserved_ids[0])
+                await release_active_job_slot(db, burst_owner, reserved_ids[0])
+                quota_after = await db.user_job_quotas.find_one({"_id": burst_owner})
+                self.assertEqual(len(quota_after["slots"]), 2)
+
+                # 5. cancel_owned_job ReturnDocument.BEFORE preserves pre-update staging_ref & cleans vault
+                cancel_owner = UserPublic(
+                    id="u-cancel-live",
+                    email="cancel-live@verishade.test",
+                    full_name="Cancel Live",
+                    role="user",
+                    is_active=True,
+                    email_verified=True,
+                    discovery_approved=False,
+                    elevated_evidence_access=False,
+                    created_at=now,
+                    updated_at=now,
+                )
+                cancel_job_id = str(uuid.uuid4())
+                await reserve_active_job_slot(db, cancel_owner.id, max_active=3, slot_id=cancel_job_id)
+                staging_ref = await store_staging_artifact(b"live-cancel-payload", content_type="image/jpeg")
+                await db.forensic_jobs.insert_one(
+                    {
+                        "_id": cancel_job_id,
+                        "owner_id": cancel_owner.id,
+                        "status": "queued",
+                        "stage": "queued",
+                        "filename": "cancel.jpg",
+                        "original_sha256": staging_ref["sha256"],
+                        "staging_ref": staging_ref,
+                        "attempt": 0,
+                        "max_attempts": 3,
+                        "completion_checkpoints": {"staging_cleaned": False},
+                        "created_at": now,
+                        "updated_at": now,
+                        "expires_at": None,
+                    }
+                )
+                await activate_job_slot(db, cancel_owner.id, cancel_job_id)
+                cancelled = await cancel_owned_job(db, cancel_job_id, user=cancel_owner, request=None)  # type: ignore[arg-type]
+                self.assertEqual(cancelled.status, "cancelled")
+
+                stored_after = await db.forensic_jobs.find_one({"_id": cancel_job_id})
+                self.assertIsNone(stored_after["staging_ref"])
+                self.assertTrue(stored_after["completion_checkpoints"]["staging_cleaned"])
+                self.assertIsNotNone(stored_after["expires_at"])
+
+                cancel_quota = await db.user_job_quotas.find_one({"_id": cancel_owner.id})
+                self.assertEqual(len(cancel_quota["slots"]), 0)
+
+                # 6. R-H1a & R-H1b on real MongoDB 7:
+                # Crash-interruption recovery (expired reserved/committing slot with existing queued job)
+                rh_owner = "u-rh1-live"
+                for idx in range(2):
+                    jid = f"rh-live-active-{idx}"
+                    await reserve_active_job_slot(db, rh_owner, max_active=3, slot_id=jid)
+                    await db.forensic_jobs.insert_one(
+                        {"_id": jid, "owner_id": rh_owner, "status": "queued", "created_at": now}
+                    )
+                    await activate_job_slot(db, rh_owner, jid)
+
+                crashed_id = "rh-live-crashed"
+                await reserve_active_job_slot(db, rh_owner, max_active=3, slot_id=crashed_id)
+                self.assertTrue(await fence_and_begin_commit_slot(db, rh_owner, crashed_id))
+                await db.forensic_jobs.insert_one(
+                    {"_id": crashed_id, "owner_id": rh_owner, "status": "queued", "created_at": now}
+                )
+                # Expire the committing slot to simulate crash before activate_job_slot
+                await db.user_job_quotas.update_one(
+                    {"_id": rh_owner, "slots.slot_id": crashed_id},
+                    {"$set": {"slots.$.reservation_expires_at": now - timedelta(seconds=120)}},
+                )
+                # Concurrent recovery on live MongoDB 7 promotes crashed_id to active (never prunes!)
+                await asyncio.gather(
+                    _reconcile_expired_reservations(db, rh_owner, datetime.now(timezone.utc)),
+                    _reconcile_expired_reservations(db, rh_owner, datetime.now(timezone.utc)),
+                )
+                rh_q = await db.user_job_quotas.find_one({"_id": rh_owner})
+                self.assertEqual(len(rh_q["slots"]), 3)
+                promoted = next(s for s in rh_q["slots"] if s["slot_id"] == crashed_id)
+                self.assertEqual(promoted["state"], "active")
+                self.assertIsNone(promoted["reservation_expires_at"])
+
+                # Quota cap remains enforced (429) after recovery
+                with self.assertRaises(HTTPException) as cap_exc:
+                    await reserve_active_job_slot(db, rh_owner, max_active=3, slot_id="rh-live-overflow")
+                self.assertEqual(cap_exc.exception.status_code, 429)
+
+                # R-H1b & F-H1: Expired reservation fencing + tombstone blocking stale insert on live MongoDB 7
+                fence_owner = "u-rh1b-live"
+                await reserve_active_job_slot(db, fence_owner, max_active=3, slot_id="rh-expired-fence")
+                await db.user_job_quotas.update_one(
+                    {"_id": fence_owner, "slots.slot_id": "rh-expired-fence"},
+                    {"$set": {"slots.$.reservation_expires_at": now - timedelta(seconds=30)}},
+                )
+                self.assertFalse(await fence_and_begin_commit_slot(db, fence_owner, "rh-expired-fence"))
+
+                # Expired committing slot with absent job -> concurrent reconcilers plant tombstone & free slot
+                tomb_owner = "u-fh1-tomb-live"
+                tomb_slot = "fh1-live-tomb-slot"
+                await reserve_active_job_slot(db, tomb_owner, max_active=3, slot_id=tomb_slot)
+                self.assertTrue(await fence_and_begin_commit_slot(db, tomb_owner, tomb_slot))
+                await db.user_job_quotas.update_one(
+                    {"_id": tomb_owner, "slots.slot_id": tomb_slot},
+                    {"$set": {"slots.$.reservation_expires_at": now - timedelta(seconds=30)}},
+                )
+                await asyncio.gather(
+                    _reconcile_expired_reservations(db, tomb_owner, datetime.now(timezone.utc)),
+                    _reconcile_expired_reservations(db, tomb_owner, datetime.now(timezone.utc)),
+                )
+                tomb_doc = await db.forensic_jobs.find_one({"_id": tomb_slot})
+                self.assertIsNotNone(tomb_doc)
+                self.assertEqual(tomb_doc["status"], RESERVATION_TOMBSTONE_STATUS)
+                # Permanent tombstone: expires_at MUST be None so ttl_jobs_terminal_expires_at never deletes it
+                self.assertIsNone(tomb_doc["expires_at"])
+                tomb_q = await db.user_job_quotas.find_one({"_id": tomb_owner})
+                self.assertEqual(len(tomb_q["slots"]), 0)
+
+                # Stale late insert_one with tomb_slot MUST fail with DuplicateKeyError on live MongoDB 7
+                with self.assertRaises(DuplicateKeyError):
+                    await db.forensic_jobs.insert_one(
+                        {"_id": tomb_slot, "owner_id": tomb_owner, "status": "queued", "created_at": now}
+                    )
+                # Normal user listing query excludes tombstones
+                visible = await db.forensic_jobs.find(
+                    {"owner_id": tomb_owner, "status": {"$in": list(ALL_JOB_STATUSES)}}
+                ).to_list(length=10)
+                self.assertEqual(visible, [])
+            finally:
+                await client.drop_database(test_db_name)
+                client.close()
+
+        with tempfile.TemporaryDirectory(prefix="verishade_live_63c_vault_") as vault_tmp, patch.dict(
+            os.environ,
+            {
+                "VERISHADE_VAULT_BACKEND": "local",
+                "VERISHADE_VAULT_LOCAL_DIR": vault_tmp,
+            },
+            clear=False,
+        ):
+            asyncio.run(_verify_63c(vault_tmp))
+
+    def test_live_redis_stage6_3c3_wakeup_queue_roundtrip(self):
+        """Live Redis 7 verification of best-effort LPUSH -> BLPOP wake-up queue."""
+        require_live_redis = os.getenv("VERISHADE_REQUIRE_LIVE_REDIS", "").lower() in {"1", "true", "yes"}
+        from app.services.job_service import REDIS_JOB_WAKEUP_QUEUE
+        from app.services.worker_service import pop_redis_wakeup_job_id
+
+        async def _probe_and_roundtrip() -> str | None:
+            client = redis_client
+            prev = client.client
+            try:
+                if not await client.connect():
+                    return None
+                token_id = f"live-wakeup-{uuid.uuid4().hex[:10]}"
+                await client.client.lpush(REDIS_JOB_WAKEUP_QUEUE, token_id)
+                popped = await pop_redis_wakeup_job_id(client.client, timeout_seconds=2.0)
+                return popped if popped == token_id else f"mismatch:{popped}"
+            finally:
+                await client.close()
+                client.client = prev
+
+        res = asyncio.run(_probe_and_roundtrip())
+        if res is None:
+            if require_live_redis:
+                self.fail("VERISHADE_REQUIRE_LIVE_REDIS=1 is set, but Redis is not reachable.")
+            self.skipTest("Live Redis instance is not running on configured REDIS_URL.")
+        self.assertTrue(res.startswith("live-wakeup-"), f"Unexpected Redis wakeup result: {res}")
+
+    def test_live_mongodb_stage6_3c3_worker_claim_fencing_and_recovery(self):
+        """Live MongoDB 7 verification of concurrent worker claiming, C1 lease fencing, C6 shutdown release, and crash recovery."""
+        require_live_mongo = os.getenv("VERISHADE_REQUIRE_LIVE_MONGO", "").lower() in {"1", "true", "yes"}
+        test_db_name = f"verishade_live_63c3_{uuid.uuid4().hex[:10]}"
+
+        async def _probe_mongo() -> bool:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            probe_client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=800, connectTimeoutMS=800)
+            try:
+                res = await probe_client.admin.command("ping")
+                return bool(res.get("ok", 0))
+            except Exception:
+                return False
+            finally:
+                probe_client.close()
+
+        if not asyncio.run(_probe_mongo()):
+            if require_live_mongo:
+                self.fail("VERISHADE_REQUIRE_LIVE_MONGO=1 is set, but MongoDB is not reachable.")
+            self.skipTest("Live MongoDB service is not running locally; skipping live Stage 6.3C.3 worker verification.")
+
+        from datetime import datetime, timedelta, timezone
+        from app.db.indexes import ensure_security_indexes
+        from app.services.artifact_vault import store_staging_artifact
+        from app.services.job_service import activate_job_slot, reserve_active_job_slot
+        from app.services.worker_service import (
+            LeaseLostError,
+            assert_active_lease,
+            claim_next_job,
+            execute_claimed_job,
+            reclaim_expired_leases,
+            record_worker_heartbeat,
+            release_job_on_shutdown,
+            remove_worker_heartbeat,
+            renew_job_lease,
+        )
+
+        async def _verify_63c3() -> None:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=2000)
+            db = client[test_db_name]
+            now = datetime.now(timezone.utc)
+            try:
+                self.assertTrue(await ensure_security_indexes(db))
+
+                # Seed owner user + durable queued job
+                owner_id = str(uuid.uuid4())
+                await db.users.insert_one(
+                    {
+                        "_id": owner_id,
+                        "email": "worker-live@verishade.test",
+                        "email_normalized": "worker-live@verishade.test",
+                        "full_name": "Live Worker Owner",
+                        "role": "user",
+                        "is_active": True,
+                        "email_verified": True,
+                        "discovery_approved": False,
+                        "elevated_evidence_access": False,
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                )
+                job_id = str(uuid.uuid4())
+                planned_inv_id = str(uuid.uuid4())
+                img_bytes = _make_jpeg()
+                staging_ref = await store_staging_artifact(img_bytes, content_type="image/jpeg")
+                await reserve_active_job_slot(db, owner_id, max_active=5, slot_id=job_id)
+                await db.forensic_jobs.insert_one(
+                    {
+                        "_id": job_id,
+                        "job_type": "forensic_scan",
+                        "owner_id": owner_id,
+                        "case_id": None,
+                        "status": "queued",
+                        "stage": "queued",
+                        "filename": "live_worker.jpg",
+                        "suffix": ".jpg",
+                        "declared_content_type": "image/jpeg",
+                        "original_sha256": staging_ref["sha256"],
+                        "original_md5": "0" * 32,
+                        "original_size_bytes": len(img_bytes),
+                        "staging_ref": staging_ref,
+                        "attempt": 0,
+                        "max_attempts": 3,
+                        "next_retry_at": now,
+                        "worker_id": None,
+                        "lease_token": None,
+                        "lease_generation": 0,
+                        "lease_expires_at": None,
+                        "planned_investigation_id": planned_inv_id,
+                        "result_investigation_id": None,
+                        "completion_checkpoints": {
+                            "analysis_persisted": False,
+                            "case_history_recorded": False,
+                            "audit_recorded": False,
+                            "staging_cleaned": False,
+                        },
+                        "error": None,
+                        "request_id": "req-live-worker",
+                        "created_at": now,
+                        "started_at": None,
+                        "updated_at": now,
+                        "completed_at": None,
+                        "expires_at": None,
+                    }
+                )
+                await activate_job_slot(db, owner_id, job_id)
+
+                # 1. 6 workers compete concurrently on live MongoDB 7 -> exactly 1 winner
+                claims = await asyncio.gather(*[claim_next_job(db, f"live-w-{i}") for i in range(6)])
+                winners = [c for c in claims if c is not None]
+                self.assertEqual(len(winners), 1)
+                claimed = winners[0]
+                w_id = claimed["worker_id"]
+                w_tok = claimed["lease_token"]
+                w_gen = claimed["lease_generation"]
+
+                # 2. C1 lease renewal succeeds for owner, fails for other worker
+                self.assertTrue(
+                    await renew_job_lease(db, job_id=job_id, worker_id=w_id, lease_token=w_tok, lease_generation=w_gen)
+                )
+                self.assertFalse(
+                    await renew_job_lease(db, job_id=job_id, worker_id="other-w", lease_token=w_tok, lease_generation=w_gen)
+                )
+
+                # 3. C6 graceful shutdown bumps lease_generation & fences out old worker
+                self.assertTrue(
+                    await release_job_on_shutdown(db, job_id=job_id, worker_id=w_id, lease_token=w_tok, lease_generation=w_gen)
+                )
+                with self.assertRaises(LeaseLostError):
+                    await assert_active_lease(db, job_id=job_id, worker_id=w_id, lease_token=w_tok, lease_generation=w_gen)
+
+                # 4. Reclaim & execute to completion on live MongoDB 7
+                claimed_2 = await claim_next_job(db, "live-w-final", now=datetime.now(timezone.utc) + timedelta(seconds=2))
+                self.assertIsNotNone(claimed_2)
+                self.assertGreater(claimed_2["lease_generation"], w_gen)
+
+                # Simulate lease expiry + concurrent dual-sweeper recovery on live MongoDB 7
+                await db.forensic_jobs.update_one(
+                    {"_id": job_id},
+                    {"$set": {"lease_expires_at": now - timedelta(seconds=10)}},
+                )
+                sweep_a, sweep_b = await asyncio.gather(
+                    reclaim_expired_leases(db, jitter_fn=lambda lo, hi: 0.1),
+                    reclaim_expired_leases(db, jitter_fn=lambda lo, hi: 0.1),
+                )
+                self.assertEqual(sweep_a["requeued"] + sweep_b["requeued"], 1)
+
+                claimed_3 = await claim_next_job(db, "live-w-exec", now=datetime.now(timezone.utc) + timedelta(seconds=5))
+                self.assertIsNotNone(claimed_3)
+                outcome = await execute_claimed_job(db, claimed_3, worker_id="live-w-exec")
+                self.assertEqual(outcome, "completed")
+
+                final_job = await db.forensic_jobs.find_one({"_id": job_id})
+                self.assertEqual(final_job["status"], "completed")
+                self.assertEqual(final_job["result_investigation_id"], planned_inv_id)
+                self.assertIsNone(final_job["staging_ref"])
+                self.assertIsNotNone(await db.analyses.find_one({"_id": planned_inv_id}))
+                self.assertEqual(len((await db.user_job_quotas.find_one({"_id": owner_id}))["slots"]), 0)
+
+                # 5. Heartbeat upsert & cleanup
+                await record_worker_heartbeat(db, "live-w-exec", active_jobs=0, concurrency=2)
+                self.assertIsNotNone(await db.worker_heartbeats.find_one({"_id": "live-w-exec"}))
+                await remove_worker_heartbeat(db, "live-w-exec")
+                self.assertIsNone(await db.worker_heartbeats.find_one({"_id": "live-w-exec"}))
+            finally:
+                await client.drop_database(test_db_name)
+                client.close()
+
+        with tempfile.TemporaryDirectory(prefix="verishade_live_63c3_vault_") as vault_tmp, patch.dict(
+            os.environ,
+            {
+                "VERISHADE_VAULT_BACKEND": "local",
+                "VERISHADE_VAULT_LOCAL_DIR": vault_tmp,
+                "VERISHADE_RETAIN_ORIGINALS": "false",
+            },
+            clear=False,
+        ):
+            asyncio.run(_verify_63c3())
+
+
+if __name__ == "__main__":
+    unittest.main()

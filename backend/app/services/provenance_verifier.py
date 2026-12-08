@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from io import BytesIO
 from typing import Any
+
+from app.core.config import get_settings
 
 MAX_VALIDATION_SECONDS = 12
 MAX_REPORT_CHARS = 240_000
@@ -185,12 +186,12 @@ def _verify_sync(content: bytes, mime_type: str) -> dict[str, Any]:
                 "message": "The official c2pa-python SDK is not installed."}
 
     try:
-        settings: dict[str, Any] = {"verify": {"remote_manifest_fetch": False, "ocsp_fetch": False}}
-        anchors_file = os.environ.get("VERISHADE_C2PA_TRUST_ANCHORS_FILE")
+        verify_cfg: dict[str, Any] = {"verify": {"remote_manifest_fetch": False, "ocsp_fetch": False}}
+        anchors_file = get_settings().VERISHADE_C2PA_TRUST_ANCHORS_FILE.strip()
         if anchors_file:
             with open(anchors_file, "r", encoding="utf-8") as trust_file:
-                settings["trust"] = {"trust_anchors": trust_file.read()}
-        context = Context.from_dict(settings)
+                verify_cfg["trust"] = {"trust_anchors": trust_file.read()}
+        context = Context.from_dict(verify_cfg)
     except Exception as exc:
         return {"state": "verification_unavailable", "manifest_found": None,
                 "message": "The C2PA verifier could not initialize with the configured trust policy.",
@@ -222,11 +223,16 @@ async def verify_provenance(content: bytes, mime_type: str) -> dict[str, Any]:
     if mime_type not in SUPPORTED_MIME_TYPES:
         return {"state": "unsupported_format", "manifest_found": None,
                 "message": f"C2PA verification is not enabled for {mime_type or 'this format'}."}
+    timeout_seconds = (
+        MAX_VALIDATION_SECONDS
+        if MAX_VALIDATION_SECONDS != 12
+        else get_settings().VERISHADE_C2PA_TIMEOUT_SECONDS
+    )
     try:
         await _SLOTS.acquire()
         work = asyncio.create_task(asyncio.to_thread(_verify_sync, content, mime_type))
         try:
-            result = await asyncio.wait_for(asyncio.shield(work), timeout=MAX_VALIDATION_SECONDS)
+            result = await asyncio.wait_for(asyncio.shield(work), timeout=timeout_seconds)
         except asyncio.TimeoutError:
             # Python cannot stop a native call already running in a worker thread.
             # Keep its concurrency slot reserved until that call really finishes.
@@ -237,5 +243,5 @@ async def verify_provenance(content: bytes, mime_type: str) -> dict[str, Any]:
             return result
     except asyncio.TimeoutError:
         return {"state": "verification_timeout", "manifest_found": None,
-                "message": f"C2PA verification exceeded {MAX_VALIDATION_SECONDS} seconds."}
+                "message": f"C2PA verification exceeded {timeout_seconds} seconds."}
 

@@ -164,6 +164,11 @@ class Settings(BaseSettings):
     VERISHADE_WORKER_SHUTDOWN_GRACE_SECONDS: float = Field(default=30.0, ge=1.0, le=300.0)
     VERISHADE_STAGING_ORPHAN_MAX_AGE_HOURS: int = Field(default=24, ge=1, le=720)
 
+    # Phase 7 — Experimental multi-signal image forensic analyzer feature flags (0.0 score impact)
+    VERISHADE_ANALYZER_NOISE_RESIDUAL_ENABLED: bool = True
+    VERISHADE_ANALYZER_JPEG_GHOST_ENABLED: bool = True
+    VERISHADE_ANALYZER_COPY_MOVE_ENABLED: bool = False
+
     @field_validator("VERISHADE_ENV", "VERISHADE_LOG_FORMAT", "VERISHADE_VAULT_BACKEND", mode="before")
     @classmethod
     def _normalize_env(cls, value: object) -> object:

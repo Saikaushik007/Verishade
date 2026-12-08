@@ -183,13 +183,15 @@ def main() -> int:
     encoded_inv_id = urllib.parse.quote(str(investigation_id), safe="")
     print(f"[E2E 5/8] Worker completed job {job_id} -> investigation {investigation_id}")
 
-    # 6. Retrieve completed analysis record
+    # 6. Retrieve completed analysis record & verify Phase 7 experimental analyzers + vault artifact
     status, _hdrs, scan_bytes = _request(opener, "GET", f"/api/v1/scan/{encoded_inv_id}")
     assert status == 200, f"Expected 200 on GET /api/v1/scan/{investigation_id}, got {status}"
     scan = json.loads(scan_bytes.decode("utf-8"))
     assert scan["filename"] == "e2e_async.png"
     assert scan.get("metadata", {}).get("hashes", {}).get("sha256"), "Missing authoritative SHA-256"
-    print(f"[E2E 6/8] Retrieved completed analysis (verdict={scan.get('verdict')}, score={scan.get('trust_score')})")
+    analyzers = scan.get("metadata", {}).get("forensics", {}).get("analyzers", {})
+    assert "noise_residual" in analyzers, f"Missing Phase 7 noise_residual analyzer metadata: {analyzers}"
+    print(f"[E2E 6/8] Retrieved completed analysis (verdict={scan.get('verdict')}, score={scan.get('trust_score')}, analyzers={sorted(analyzers.keys())})")
 
     # 7. Download authenticated PDF report
     status, hdrs, pdf_bytes = _request(opener, "GET", f"/api/v1/scan/{encoded_inv_id}/report")

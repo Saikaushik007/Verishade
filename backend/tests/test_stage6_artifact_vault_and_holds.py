@@ -152,9 +152,11 @@ class Stage62ArtifactVaultAndHoldsTests(unittest.TestCase):
             self.assertIn("ela", stored_doc["artifacts"])
             self.assertTrue(stored_doc["ingestion"]["original_retained"])
 
-            # All three artifacts exist as opaque files inside vault_dir with distinct SHA-256 digests.
+            # All persisted artifacts (original, preview, ela, plus any Phase 7 analyzer heatmaps)
+            # exist 1-to-1 as opaque files inside vault_dir with distinct SHA-256 digests.
             disk_files = self._vault_files()
-            self.assertEqual(len(disk_files), 3)
+            self.assertGreaterEqual(len(disk_files), 3)
+            self.assertEqual(len(disk_files), len(stored_doc["artifacts"]))
             for disk_file in disk_files:
                 self.assertTrue(disk_file.resolve().is_relative_to(self.vault_dir.resolve()))
                 self.assertNotIn("passwd", disk_file.name)
@@ -183,7 +185,8 @@ class Stage62ArtifactVaultAndHoldsTests(unittest.TestCase):
             self.assertNotIn("storage_key", art_list.text)
             self.assertNotIn(str(self.vault_dir), art_list.text)
             kinds = {item["kind"] for item in art_list.json()["artifacts"]}
-            self.assertEqual(kinds, {"original", "preview", "ela"})
+            self.assertTrue({"original", "preview", "ela"}.issubset(kinds))
+            self.assertEqual(kinds, set(stored_doc["artifacts"].keys()))
 
             dl_orig = client.get(f"/api/v1/scan/{scan_id}/artifacts/original")
             self.assertEqual(dl_orig.status_code, 200)

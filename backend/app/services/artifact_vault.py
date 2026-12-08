@@ -34,8 +34,10 @@ from app.services.storage import (
 
 logger = logging.getLogger(__name__)
 
-ArtifactKind = Literal["original", "preview", "ela"]
-ALLOWED_ARTIFACT_KINDS: frozenset[str] = frozenset({"original", "preview", "ela"})
+ArtifactKind = Literal["original", "preview", "ela", "noise_residual", "copy_move_overlay"]
+ALLOWED_ARTIFACT_KINDS: frozenset[str] = frozenset(
+    {"original", "preview", "ela", "noise_residual", "copy_move_overlay"}
+)
 
 _LEGACY_VIZ_KEYS: dict[str, tuple[str, str, str]] = {
     "preview": ("image_preview", "image/jpeg", "preview_sha256"),
@@ -645,6 +647,18 @@ async def resolve_visualizations_for_doc(
         )
         hydrated["ela_heatmap"] = encode_data_uri(ela_bytes, ela_meta["content_type"])
 
+    if isinstance(artifacts.get("noise_residual"), dict):
+        nr_bytes, nr_meta = await retrieve_verified_artifact(
+            doc, "noise_residual", request=request, actor=actor
+        )
+        hydrated["noise_residual_heatmap"] = encode_data_uri(nr_bytes, nr_meta["content_type"])
+
+    if isinstance(artifacts.get("copy_move_overlay"), dict):
+        cm_bytes, cm_meta = await retrieve_verified_artifact(
+            doc, "copy_move_overlay", request=request, actor=actor
+        )
+        hydrated["copy_move_overlay"] = encode_data_uri(cm_bytes, cm_meta["content_type"])
+
     return hydrated
 
 
@@ -652,7 +666,7 @@ def public_artifacts_map(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Build a safe public artifact metadata map that NEVER exposes filesystem paths or storage keys."""
     result: dict[str, dict[str, Any]] = {}
     artifacts = doc.get("artifacts") if isinstance(doc.get("artifacts"), dict) else {}
-    for kind in ("original", "preview", "ela"):
+    for kind in ("original", "preview", "ela", "noise_residual", "copy_move_overlay"):
         raw = artifacts.get(kind)
         if isinstance(raw, dict):
             result[kind] = {

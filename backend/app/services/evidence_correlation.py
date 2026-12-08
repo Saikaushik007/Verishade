@@ -4,6 +4,8 @@
 def correlate_evidence(items: list[dict], provenance: dict | None = None, discovery: dict | None = None) -> dict:
     supporting = [item for item in items if item.get("evidence_type") == "supporting"]
     concerns = [item for item in items if item.get("evidence_type") == "algorithmic_indicator"]
+    experimental = [item for item in items if item.get("evidence_type") == "experimental_indicator"]
+    contradictory = [item for item in items if item.get("evidence_type") == "contradictory"]
     facts = [item for item in items if item.get("evidence_type") == "verified_fact"]
     unknowns = [item for item in items if item.get("evidence_type") in {"unknown", "unavailable"}]
     conflicts = []
@@ -32,6 +34,8 @@ def correlate_evidence(items: list[dict], provenance: dict | None = None, discov
     result = {
         "supporting": supporting,
         "concerns": concerns,
+        "experimental": experimental,
+        "contradictory": contradictory,
         "observed_facts": facts,
         "unknowns": unknowns,
         "conflicts": conflicts,

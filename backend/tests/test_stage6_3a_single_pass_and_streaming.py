@@ -63,11 +63,27 @@ class Stage63ASinglePassAndStreamingTests(unittest.TestCase):
             jpeg_opens += 1
             return real_open(*args, **kwargs)
 
-        with patch.object(Image, "open", side_effect=count_jpeg_open):
-            res = image_forensics.analyze_image(jpeg_bytes, jpeg_sha, [])
+        with patch.dict(os.environ, {"VERISHADE_ANALYZER_JPEG_GHOST_ENABLED": "false"}, clear=False):
+            with patch.object(Image, "open", side_effect=count_jpeg_open):
+                res = image_forensics.analyze_image(jpeg_bytes, jpeg_sha, [])
         # 1 open for the original JPEG + 1 open for ELA's Q=90 recompressed buffer (down from 6).
         self.assertEqual(jpeg_opens, 2)
         self.assertTrue(res["ela"]["available"])
+
+        # With Phase 7 6-quality JPEG ghost enabled, DQT reuses single-pass header (zero extra original opens):
+        # 1 original + 1 ELA + 6 ghost recompression buffers = 8 total.
+        jpeg_opens_with_ghost = 0
+
+        def count_jpeg_open_ghost(*args, **kwargs):
+            nonlocal jpeg_opens_with_ghost
+            jpeg_opens_with_ghost += 1
+            return real_open(*args, **kwargs)
+
+        with patch.dict(os.environ, {"VERISHADE_ANALYZER_JPEG_GHOST_ENABLED": "true"}, clear=False):
+            with patch.object(Image, "open", side_effect=count_jpeg_open_ghost):
+                res_ghost = image_forensics.analyze_image(jpeg_bytes, jpeg_sha, [])
+        self.assertEqual(jpeg_opens_with_ghost, 8)
+        self.assertEqual(res_ghost["analyzers"]["jpeg_dqt_ghost"]["status"], "ok")
 
         png_bytes = _make_png()
         png_sha = hashlib.sha256(png_bytes).hexdigest()

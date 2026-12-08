@@ -236,6 +236,26 @@ async def run_forensic_pipeline(
                 )
                 stored_artifacts["ela"] = ela_ref
                 attempt_written_refs.append(ela_ref)
+            noise_raw = raw_artifact_bytes.get("noise_residual")
+            if noise_raw:
+                noise_ref = await store_artifact(
+                    noise_raw,
+                    content_type="image/png",
+                    artifact_kind="noise_residual",
+                )
+                stored_artifacts["noise_residual"] = noise_ref
+                attempt_written_refs.append(noise_ref)
+                response_visualizations["noise_residual_heatmap"] = encode_data_uri(noise_raw, "image/png")
+            cm_raw = raw_artifact_bytes.get("copy_move_overlay")
+            if cm_raw:
+                cm_ref = await store_artifact(
+                    cm_raw,
+                    content_type="image/png",
+                    artifact_kind="copy_move_overlay",
+                )
+                stored_artifacts["copy_move_overlay"] = cm_ref
+                attempt_written_refs.append(cm_ref)
+                response_visualizations["copy_move_overlay"] = encode_data_uri(cm_raw, "image/png")
         elif isinstance(forensics_block, dict) and isinstance(forensics_block.get("visualizations"), dict):
             viz_block = forensics_block.pop("visualizations")
             response_visualizations = dict(viz_block)
@@ -272,6 +292,8 @@ async def run_forensic_pipeline(
             "original_retained": retain_original,
             "preview_sha256": artifact_hashes.get("preview_sha256"),
             "ela_sha256": artifact_hashes.get("ela_sha256"),
+            "noise_residual_sha256": artifact_hashes.get("noise_residual_sha256"),
+            "copy_move_overlay_sha256": artifact_hashes.get("copy_move_overlay_sha256"),
             "processing_software": "VeriShade AI",
             "engine_version": cfg.VERSION,
             "c2pa_sdk_version": "0.39.0",

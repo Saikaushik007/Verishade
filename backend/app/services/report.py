@@ -117,6 +117,34 @@ def create_pdf_report(result: AnalysisResult) -> bytes:
             Paragraph(escape(item.description), styles['Normal']),
             f"{item.score_impact:+.1f}"
         ])
+
+    analyzers = (result.metadata.get("forensics") or {}).get("analyzers") or {}
+    if isinstance(analyzers, dict) and analyzers:
+        content.append(Spacer(1, 10))
+        content.append(Paragraph("Experimental Multi-Signal Analyzers (0.0 Score Impact)", header_style))
+        analyzer_rows = [["Analyzer", "Version", "Status", "Runtime", "Summary & Limitations"]]
+        for name, info in analyzers.items():
+            if not isinstance(info, dict):
+                continue
+            summary_txt = f"{info.get('summary', '')} [{info.get('limitations', '')}]".strip()
+            analyzer_rows.append([
+                Paragraph(escape(str(name)), styles['Normal']),
+                Paragraph(escape(str(info.get("version", "1.0.0"))), styles['Normal']),
+                Paragraph(escape(str(info.get("status", "unknown")).upper()), styles['Normal']),
+                Paragraph(f"{float(info.get('runtime_ms', 0.0)):.1f} ms", styles['Normal']),
+                Paragraph(escape(summary_txt[:360]), styles['Normal']),
+            ])
+        an_table = Table(analyzer_rows, colWidths=[90, 48, 62, 55, 245])
+        an_table.setStyle(TableStyle([
+            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor("#f1f5f9")),
+            ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#e2e8f0")),
+            ('FONTSIZE', (0, 1), (-1, -1), 7.5),
+            ('PADDING', (0, 0), (-1, -1), 4),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ]))
+        content.append(an_table)
+        content.append(Spacer(1, 10))
     
     evidence_table = Table(evidence_data, colWidths=[70, 80, 280, 70])
     evidence_table.setStyle(TableStyle([

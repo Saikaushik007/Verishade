@@ -1,10 +1,14 @@
 import { useMemo, useState } from 'react';
-import { ArrowLeft, BadgeCheck, Check, CircleHelp, Clock3, Copy, Download, FileKey2, FileText, Fingerprint, GitBranch, Info, LoaderCircle, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
+import { ArrowLeft, BadgeCheck, Check, CircleHelp, Clock3, Copy, Download, FileKey2, FileText, Fingerprint, FlaskConical, GitBranch, Info, LoaderCircle, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
 import { deleteScan, downloadReport, resultEvidence, resultId, resultMime, resultSize } from '../services/api';
+import AnalyzerInspector from './AnalyzerInspector';
 import CrossSourceIntelligence from './CrossSourceIntelligence';
+import ForensicVisualizer from './ForensicVisualizer';
 
 const bytes = (n) => (n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(2)} MB` : `${(n / 1024).toFixed(1)} KB`);
 const displayValue = (value) => (typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value ?? '—'));
+const safeText = (value, fallback = '') => (typeof value === 'string' && value.trim() ? value.trim() : fallback);
+const asEvidenceList = (value) => (Array.isArray(value) ? value.filter((item) => item && typeof item === 'object') : []);
 const EMPTY_METADATA = {};
 
 export default function ResultsView({ data, user, assetPreview = '', onReset, onDeleted }) {
@@ -135,40 +139,16 @@ export default function ResultsView({ data, user, assetPreview = '', onReset, on
       </section>
 
       {forensics.width && (
-        <section className="panel visual-evidence">
-          <div className="section-heading">
-            <div><div className="eyebrow">IMAGE FORENSICS · {forensics.format}</div><h2>Visual evidence</h2></div>
-            <span className="count-chip">{forensics.width} × {forensics.height}</span>
-          </div>
-          <div className="visual-grid">
-            <figure>
-              <div className="visual-frame">
-                {assetPreview || visualizations.image_preview
-                  ? <img src={assetPreview || visualizations.image_preview} alt="Submitted image preview"/>
-                  : <div className="visual-empty">Image preview unavailable</div>}
-              </div>
-              <figcaption>
-                <b>Derived 1200px preview (original not retained)</b>
-                <span>{forensics.format} · {forensics.width} × {forensics.height}px{ingestion.preview_sha256 ? ` · preview SHA-256 ${ingestion.preview_sha256.slice(0, 12)}…` : ''}</span>
-              </figcaption>
-            </figure>
-            <figure>
-              <div className="visual-frame heatmap-frame">
-                {visualizations.ela_heatmap
-                  ? <img src={visualizations.ela_heatmap} alt="ELA difference visualization"/>
-                  : <div className="visual-empty">ELA unavailable for this format</div>}
-              </div>
-              <figcaption>
-                <b>Error Level Analysis</b>
-                <span>{forensics.ela?.available ? `Computed on original JPEG bytes · ${forensics.ela.outlier_tiles} relative outlier tiles` : forensics.ela?.reason || 'No ELA map was generated'}</span>
-              </figcaption>
-            </figure>
-          </div>
-          <div className="visual-caveat">
-            <Info size={14}/>
-            <span>ELA highlights relative recompression differences computed on the submitted original bytes. Texture, edges, prior saves and export settings can also create differences; the map does not prove editing.</span>
-          </div>
-        </section>
+        <>
+          <ForensicVisualizer
+            key={id}
+            assetPreview={assetPreview}
+            visualizations={visualizations}
+            forensics={forensics}
+            ingestion={ingestion}
+          />
+          <AnalyzerInspector analyzers={forensics.analyzers || {}} />
+        </>
       )}
 
       <div className="result-metrics">
@@ -311,12 +291,144 @@ export default function ResultsView({ data, user, assetPreview = '', onReset, on
             <GitBranch size={18} className="correlation-icon"/>
           </div>
           <div className="correlation-grid">
-            {[['Observed facts', correlation.observed_facts], ['Supporting evidence', correlation.supporting], ['Indicators to review', correlation.concerns], ['Unknown or unavailable', correlation.unknowns]].map(([label, group]) => (
-              <div className="correlation-group" key={label}>
-                <b>{label}</b>
-                {group?.length ? group.map((item, i) => <p key={`${item.category}-${i}`}><span>{item.category}</span>{item.description}</p>) : <p className="group-empty">No findings in this group.</p>}
+            {[
+              {
+                key: 'observed_facts',
+                label: 'Observed facts',
+                tone: 'fact',
+                items: asEvidenceList(correlation.observed_facts),
+                empty: 'No observed structural facts were recorded.',
+              },
+              {
+                key: 'supporting',
+                label: 'Supporting evidence',
+                tone: 'supporting',
+                items: asEvidenceList(correlation.supporting),
+                empty: 'No supporting authenticity observations in this group.',
+              },
+              {
+                key: 'concerns',
+                label: 'Indicators to review',
+                tone: 'concern',
+                items: asEvidenceList(correlation.concerns),
+                empty: 'No standard review indicators were raised.',
+              },
+              {
+                key: 'unknowns',
+                label: 'Unknown or unavailable',
+                tone: 'unknown',
+                items: asEvidenceList(correlation.unknowns),
+                empty: 'All standard checks produced observations.',
+              },
+            ].map(({ key, label, tone, items, empty }) => (
+              <div className={`correlation-group tone-${tone}`} key={key}>
+                <div className="correlation-group-head">
+                  <b>{label}</b>
+                  <span className="correlation-count">{items.length}</span>
+                </div>
+                {items.length ? (
+                  <div className="correlation-items">
+                    {items.map((item, i) => (
+                      <div className="correlation-item" key={`${key}-${safeText(item.category, 'item')}-${i}`}>
+                        <div className="correlation-item-head">
+                          <span>{safeText(item.category, 'Observation')}</span>
+                          {safeText(item.status) && <em className={`status-label ${item.status}`}>{item.status}</em>}
+                        </div>
+                        <p>{safeText(item.description, 'No description provided.')}</p>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="group-empty">{empty}</p>
+                )}
               </div>
             ))}
+          </div>
+
+          <div className="correlation-grid correlation-special-grid">
+            {(() => {
+              const experimentalItems = asEvidenceList(correlation.experimental);
+              const contradictoryItems = asEvidenceList(correlation.contradictory);
+              return (
+                <>
+                  <div className="correlation-group tone-experimental">
+                    <div className="correlation-group-head">
+                      <b><FlaskConical size={13}/> Experimental indicators</b>
+                      <div className="correlation-badges">
+                        <span className="correlation-pill amber">0.0 score impact</span>
+                        <span className="correlation-count">{experimentalItems.length}</span>
+                      </div>
+                    </div>
+                    <p className="correlation-subnote">
+                      Experimental observations are isolated from trust scoring and are not verified manipulation findings.
+                    </p>
+                    {experimentalItems.length ? (
+                      <div className="correlation-items">
+                        {experimentalItems.map((item, i) => {
+                          const label = safeText(item.category) || safeText(item.method, 'Experimental analyzer');
+                          const status = safeText(item.status, 'inconclusive');
+                          const method = safeText(item.method);
+                          const limitations = safeText(item.limitations);
+                          return (
+                            <div className="correlation-item" key={`exp-${label}-${i}`}>
+                              <div className="correlation-item-head">
+                                <span>{label}</span>
+                                <em className="correlation-pill amber">{status} · 0.0 impact</em>
+                              </div>
+                              <p>{safeText(item.description, 'Experimental indicator reported without additional detail.')}</p>
+                              {method && <small className="correlation-meta">Method: {method}</small>}
+                              {limitations && <small className="correlation-meta limit">Limit: {limitations}</small>}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="group-empty">
+                        No experimental indicators were flagged for this file. Experimental analyzers carry zero trust-score impact.
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="correlation-group tone-contradictory">
+                    <div className="correlation-group-head">
+                      <b><ShieldAlert size={13}/> Contradictory evidence</b>
+                      <div className="correlation-badges">
+                        <span className="correlation-pill vermilion">Requires review</span>
+                        <span className="correlation-count">{contradictoryItems.length}</span>
+                      </div>
+                    </div>
+                    <p className="correlation-subnote">
+                      Conflicting signals are separated from standard concerns and do not automatically establish manipulation.
+                    </p>
+                    {contradictoryItems.length ? (
+                      <div className="correlation-items">
+                        {contradictoryItems.map((item, i) => {
+                          const label = safeText(item.category, 'Conflicting signal');
+                          const status = safeText(item.status, 'review');
+                          const method = safeText(item.method);
+                          const limitations = safeText(item.limitations);
+                          return (
+                            <div className="correlation-item" key={`contra-${label}-${i}`}>
+                              <div className="correlation-item-head">
+                                <span>{label}</span>
+                                <em className="correlation-pill vermilion">{status}</em>
+                              </div>
+                              <p>{safeText(item.description, 'Conflicting evidence reported across available checks.')}</p>
+                              {method && <small className="correlation-meta">Source / method: {method}</small>}
+                              {limitations && <small className="correlation-meta limit">Limit: {limitations}</small>}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="group-empty">
+                        No direct contradictions were recorded among the available evidence signals.
+                      </p>
+                    )}
+                  </div>
+                </>
+              );
+            })()}
           </div>
           {correlation.conflicts?.length > 0 && <div className="conflict-note"><ShieldAlert size={15}/>{correlation.conflicts.join(' ')}</div>}
           {correlation.provenance_context?.map((context, i) => <div className="provenance-caveat" key={i}><Info size={14}/><span>{context}</span></div>)}

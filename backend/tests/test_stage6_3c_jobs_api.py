@@ -726,9 +726,9 @@ class Stage63CJobsApiTests(unittest.TestCase):
         canonical_doc = asyncio.run(self.db.analyses.find_one({"_id": det_inv_id}))
         self.assertIsNotNone(canonical_doc)
         canonical_keys = {
-            canonical_doc["artifacts"][k]["storage_key"]
-            for k in ("preview", "ela")
-            if k in canonical_doc["artifacts"]
+            ref["storage_key"]
+            for ref in canonical_doc["artifacts"].values()
+            if isinstance(ref, dict) and ref.get("storage_key")
         }
         self.assertGreaterEqual(len(canonical_keys), 1)
         self.assertEqual(len(asyncio.run(self.db.cases.find_one({"_id": case_id}))["history"]), 0)

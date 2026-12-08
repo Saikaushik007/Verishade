@@ -452,9 +452,10 @@ async def download_scan_artifact(
 ):
     normalized_kind = (artifact_kind or "").strip().lower()
     if normalized_kind not in ALLOWED_ARTIFACT_KINDS:
+        allowed_list = ", ".join(sorted(ALLOWED_ARTIFACT_KINDS))
         raise HTTPException(
             status_code=400,
-            detail="Invalid artifact kind. Expected one of: original, preview, ela.",
+            detail=f"Invalid artifact kind. Expected one of: {allowed_list}.",
         )
 
     doc = await fetch_authorized_investigation(

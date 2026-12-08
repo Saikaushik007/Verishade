@@ -9,6 +9,7 @@ from PIL import Image, ImageOps
 from app.core.config import get_settings
 from app.services.ai_image_detector import detect_ai_image_from_image
 from app.services.ela_analyzer import analyze_ela_from_image
+from app.services.forensics import ImageAnalysisContext, build_default_experimental_registry
 from app.services.image_similarity import compare_with_records, perceptual_hash_from_image
 from app.services.metadata_analyzer import inspect_image_metadata_from_image
 
@@ -79,6 +80,17 @@ def analyze_image(
 
             ela = analyze_ela_from_image(rgb_image, image_format)
             ai_result = detect_ai_image_from_image(rgb_image)
+            analysis_ctx = ImageAnalysisContext(
+                raw_bytes=content,
+                sha256=sha256,
+                image_format=image_format.upper(),
+                width=width,
+                height=height,
+                rgb_image=rgb_image,
+                exif_dict=metadata.get("exif") or {},
+                quantization_tables=getattr(image, "quantization", None),
+            )
+            experimental_results = build_default_experimental_registry().run_all(analysis_ctx)
     except ValueError:
         raise
     except (Image.DecompressionBombError, OSError, SyntaxError) as exc:
@@ -142,14 +154,23 @@ def analyze_image(
     })
 
     heatmap = ela.get("heatmap")
-    artifact_bytes = {
+    artifact_bytes: dict[str, bytes | None] = {
         "preview": preview_bytes,
         "ela": heatmap,
     }
-    artifact_hashes = {
+    artifact_hashes: dict[str, str | None] = {
         "preview_sha256": hashlib.sha256(preview_bytes).hexdigest(),
         "ela_sha256": hashlib.sha256(heatmap).hexdigest() if heatmap else None,
     }
+    analyzers_public: dict[str, dict] = {}
+    for exp_res in experimental_results:
+        analyzers_public[exp_res.analyzer_name] = exp_res.to_public_dict()
+        findings.extend(exp_res.observations)
+        for art_kind, (art_bytes, _art_mime) in exp_res.artifacts.items():
+            if art_bytes:
+                artifact_bytes[art_kind] = art_bytes
+                artifact_hashes[f"{art_kind}_sha256"] = hashlib.sha256(art_bytes).hexdigest()
+
     output = {
         "format": image_format,
         "width": width,
@@ -159,13 +180,23 @@ def analyze_image(
         "similarity_matches": matches,
         "ela": {key: value for key, value in ela.items() if key not in {"heatmap", "observations"}},
         "ai_detection": ai_result,
+        "analyzers": analyzers_public,
         "artifact_hashes": artifact_hashes,
         "artifact_bytes": artifact_bytes,
         "findings": findings,
     }
     if include_data_uris:
-        output["visualizations"] = {
+        viz_map: dict[str, str | None] = {
             "image_preview": "data:image/jpeg;base64," + base64.b64encode(preview_bytes).decode("ascii"),
             "ela_heatmap": "data:image/png;base64," + base64.b64encode(heatmap).decode("ascii") if heatmap else None,
         }
+        if artifact_bytes.get("noise_residual"):
+            viz_map["noise_residual_heatmap"] = (
+                "data:image/png;base64," + base64.b64encode(artifact_bytes["noise_residual"]).decode("ascii")
+            )
+        if artifact_bytes.get("copy_move_overlay"):
+            viz_map["copy_move_overlay"] = (
+                "data:image/png;base64," + base64.b64encode(artifact_bytes["copy_move_overlay"]).decode("ascii")
+            )
+        output["visualizations"] = viz_map
     return output

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Archive, ArrowLeft, ArrowUpRight, Clock3, Download, FolderKanban, FolderPlus, Link2, LoaderCircle, ShieldAlert, Trash2, Unlink } from 'lucide-react';
+import { Archive, ArrowLeft, ArrowUpRight, Clock3, Download, FolderKanban, FolderPlus, Link2, LoaderCircle, LockKeyhole, ShieldAlert, ShieldCheck, Trash2, Unlink } from 'lucide-react';
 import {
+  applyCaseRetentionHold,
   attachScanToCase,
   createCase,
   deleteCase,
@@ -9,6 +10,7 @@ import {
   getCase,
   listCases,
   listScans,
+  releaseCaseRetentionHold,
   updateCase,
 } from '../services/api';
 
@@ -19,7 +21,7 @@ const STATUS_LABELS = {
   archived: 'Archived',
 };
 
-export default function CasesView({ onOpenInvestigation }) {
+export default function CasesView({ onOpenInvestigation, user }) {
   const [cases, setCases] = useState([]);
   const [showArchived, setShowArchived] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -30,6 +32,8 @@ export default function CasesView({ onOpenInvestigation }) {
   const [description, setDescription] = useState('');
   const [editTitle, setEditTitle] = useState('');
   const [editDesc, setEditDesc] = useState('');
+  const [holdReason, setHoldReason] = useState('');
+  const [holdSuccess, setHoldSuccess] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -60,6 +64,8 @@ export default function CasesView({ onOpenInvestigation }) {
       setEditDesc(detail.description || '');
       setAllScans(scans || []);
       setAttachId('');
+      setHoldReason('');
+      setHoldSuccess('');
     } catch (cause) {
       setError(cause?.response?.data?.detail || 'Could not open selected case.');
     } finally {
@@ -182,6 +188,56 @@ export default function CasesView({ onOpenInvestigation }) {
     }
   };
 
+  const handleApplyHold = async (event) => {
+    event.preventDefault();
+    if (!activeCase || busy) return;
+    const cleaned = holdReason.trim();
+    if (cleaned.length < 12) {
+      setError('Retention hold reason must be at least 12 characters.');
+      return;
+    }
+    const caseId = activeCase.id || activeCase._id;
+    setBusy(true);
+    setError('');
+    setHoldSuccess('');
+    try {
+      const updated = await applyCaseRetentionHold(caseId, cleaned);
+      setActiveCase(updated);
+      setHoldReason('');
+      setHoldSuccess('Retention hold applied and recorded in audit trail.');
+      await loadCases();
+    } catch (cause) {
+      setError(cause?.response?.data?.detail || 'Could not apply retention hold.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReleaseHold = async (event) => {
+    event.preventDefault();
+    if (!activeCase || busy) return;
+    const cleaned = holdReason.trim();
+    if (cleaned.length < 12) {
+      setError('Release reason must be at least 12 characters.');
+      return;
+    }
+    const caseId = activeCase.id || activeCase._id;
+    setBusy(true);
+    setError('');
+    setHoldSuccess('');
+    try {
+      const updated = await releaseCaseRetentionHold(caseId, cleaned);
+      setActiveCase(updated);
+      setHoldReason('');
+      setHoldSuccess('Retention hold released and recorded in audit trail.');
+      await loadCases();
+    } catch (cause) {
+      setError(cause?.response?.data?.detail || 'Could not release retention hold.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   if (activeCase) {
     const caseId = activeCase.id || activeCase._id;
     return (
@@ -295,6 +351,67 @@ export default function CasesView({ onOpenInvestigation }) {
             </form>
 
             <section className="panel case-box">
+              <div className="section-heading">
+                <div><div className="eyebrow">EVIDENCE PRESERVATION</div><h2>Retention hold</h2></div>
+                <span className={`verdict-chip ${activeCase.retention_hold?.active ? 'flag' : 'good'}`}>
+                  {activeCase.retention_hold?.active ? <><LockKeyhole size={12}/> Hold active</> : <><ShieldCheck size={12}/> Not held</>}
+                </span>
+              </div>
+              {activeCase.retention_hold?.active ? (
+                <div className="hold-status-box">
+                  <b>Evidence deletion and unlinking are blocked.</b>
+                  <small>Reason: {activeCase.retention_hold.reason}</small>
+                  <small>
+                    Placed by {activeCase.retention_hold.placed_by_email} ({activeCase.retention_hold.placed_by_role})
+                    {activeCase.retention_hold.placed_at ? ` · ${new Date(activeCase.retention_hold.placed_at).toLocaleString()}` : ''}
+                  </small>
+                </div>
+              ) : (
+                <div className="hold-status-box neutral">
+                  <b>No active retention hold.</b>
+                  {activeCase.retention_hold?.released_at && (
+                    <small>
+                      Last released by {activeCase.retention_hold.released_by_email} on {new Date(activeCase.retention_hold.released_at).toLocaleString()}: {activeCase.retention_hold.release_reason}
+                    </small>
+                  )}
+                </div>
+              )}
+              {holdSuccess && <div className="auth-banner success"><ShieldCheck size={14}/><span>{holdSuccess}</span></div>}
+              {user?.role === 'analyst' || user?.role === 'admin' ? (
+                activeCase.retention_hold?.active && activeCase.retention_hold?.placed_by_role === 'admin' && user?.role !== 'admin' ? (
+                  <div className="status-note">
+                    <LockKeyhole size={14}/>
+                    <span>This retention hold was placed by an administrator and can only be released by an administrator.</span>
+                  </div>
+                ) : (
+                  <form className="hold-form" onSubmit={activeCase.retention_hold?.active ? handleReleaseHold : handleApplyHold}>
+                    <label className="form-field">
+                      <span>{activeCase.retention_hold?.active ? 'Audit reason to release hold (min 12 chars)' : 'Audit reason to apply hold (min 12 chars)'}</span>
+                      <textarea
+                        rows={2}
+                        minLength={12}
+                        maxLength={500}
+                        required
+                        value={holdReason}
+                        onChange={(e) => setHoldReason(e.target.value)}
+                        placeholder={activeCase.retention_hold?.active ? 'Document authorization for releasing preservation hold…' : 'Document legal or investigative reason to lock evidence…'}
+                        disabled={busy}
+                      />
+                    </label>
+                    <button type="submit" className="button-primary" disabled={busy || holdReason.trim().length < 12}>
+                      <LockKeyhole size={14}/> {activeCase.retention_hold?.active ? 'Release retention hold' : 'Apply retention hold'}
+                    </button>
+                  </form>
+                )
+              ) : (
+                <div className="status-note">
+                  <LockKeyhole size={14}/>
+                  <span>Only authorized analysts or administrators can apply or release case retention holds.</span>
+                </div>
+              )}
+            </section>
+
+            <section className="panel case-box">
               <div className="eyebrow">AUDIT TRAIL</div>
               <h2>Case activity</h2>
               <div className="case-history-list">
@@ -351,6 +468,9 @@ export default function CasesView({ onOpenInvestigation }) {
                       <small>{item.description || 'No description'} · Updated {new Date(item.updated_at).toLocaleDateString()}</small>
                     </div>
                     <span className="count-chip">{item.investigation_count} file{item.investigation_count === 1 ? '' : 's'}</span>
+                    {item.retention_hold?.active && (
+                      <span className="verdict-chip flag"><LockKeyhole size={11}/> Hold</span>
+                    )}
                     <span className={`verdict-chip ${item.status === 'open' ? 'good' : item.status === 'in_review' ? 'mid' : 'flag'}`}>
                       {STATUS_LABELS[item.status] || item.status}
                     </span>

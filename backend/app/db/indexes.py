@@ -86,9 +86,6 @@ async def ensure_security_indexes(db: Any) -> bool:
                 ("_id", DESCENDING),
             ],
             name="ix_analyses_owner_sha256",
-            partialFilterExpression={
-                "metadata.hashes.sha256": {"$type": "string"},
-            },
         )
         await db.analyses.create_index(
             [

@@ -938,6 +938,149 @@ class LiveInfrastructureIntegrationTests(unittest.TestCase):
         ):
             asyncio.run(_verify_63c3())
 
+    def test_live_mongodb_stage8_0_phash_bands_explain_and_backfill(self):
+        """Live MongoDB 7 verification of Stage 8.0 IXSCAN query plans and idempotent backfill."""
+        require_live_mongo = os.getenv("VERISHADE_REQUIRE_LIVE_MONGO", "").lower() in {"1", "true", "yes"}
+        test_db_name = f"verishade_live_80_{uuid.uuid4().hex[:10]}"
+
+        async def _probe_mongo() -> bool:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            probe_client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=800, connectTimeoutMS=800)
+            try:
+                res = await probe_client.admin.command("ping")
+                return bool(res.get("ok", 0))
+            except Exception:
+                return False
+            finally:
+                probe_client.close()
+
+        if not asyncio.run(_probe_mongo()):
+            if require_live_mongo:
+                self.fail("VERISHADE_REQUIRE_LIVE_MONGO=1 is set, but MongoDB is not reachable.")
+            self.skipTest("Live MongoDB service is not running locally; skipping live Stage 8.0 explain verification.")
+
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        import sys
+        from motor.motor_asyncio import AsyncIOMotorClient
+        from app.db.indexes import ensure_security_indexes
+        from app.services.image_similarity import compute_phash_bands, fetch_similarity_candidates
+
+        repo_root = Path(__file__).resolve().parents[2]
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
+        from scripts.backfill_phash_bands import backfill_phash_bands
+
+        def _collect_plan_info(node: object, stages: list[str], indexes: set[str]) -> None:
+            if isinstance(node, dict):
+                if "stage" in node:
+                    stages.append(str(node["stage"]))
+                if "indexName" in node:
+                    indexes.add(str(node["indexName"]))
+                for key in ("executionStages", "winningPlan", "queryPlan", "inputStage"):
+                    if key in node:
+                        _collect_plan_info(node[key], stages, indexes)
+                for key in ("inputStages", "shards", "stages"):
+                    if isinstance(node.get(key), list):
+                        for child in node[key]:
+                            _collect_plan_info(child, stages, indexes)
+
+        async def _verify_80() -> None:
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=3000, tz_aware=True)
+            db = client[test_db_name]
+            try:
+                self.assertTrue(await ensure_security_indexes(db))
+                idx_info = await db.analyses.index_information()
+                self.assertIn("ix_analyses_owner_phash_bands", idx_info)
+                self.assertIn("ix_analyses_owner_sha256", idx_info)
+
+                base_ts = datetime(2026, 12, 1, tzinfo=timezone.utc)
+                target_hash = "0f1e2d3c4b5a6978"
+                target_bands = compute_phash_bands(target_hash)
+                docs = []
+                for i in range(40):
+                    h = target_hash if i == 5 else f"{(0x1000000000000000 + i * 0x1000100010001):016x}"
+                    doc = {
+                        "_id": f"inv-{i:04d}",
+                        "owner_id": "owner-80" if i < 30 else "owner-other",
+                        "filename": f"img_{i}.jpg",
+                        "file_type": "image/jpeg",
+                        "upload_timestamp": base_ts + timedelta(seconds=i),
+                        "metadata": {
+                            "hashes": {"sha256": f"{i:064x}"},
+                            "forensics": {"perceptual_hash": h},
+                        },
+                    }
+                    if i >= 10:
+                        doc["metadata"]["forensics"]["phash_bands"] = compute_phash_bands(h)
+                    docs.append(doc)
+                await db.analyses.insert_many(docs)
+
+                # 1. Verify dry-run + live backfill + idempotence on real MongoDB 7
+                dry = await backfill_phash_bands(db, batch_size=5, dry_run=True)
+                self.assertEqual(dry["updated"], 10)
+                live = await backfill_phash_bands(db, batch_size=5, dry_run=False)
+                self.assertEqual(live["updated"], 10)
+                self.assertEqual(live["failed"], 0)
+                noop = await backfill_phash_bands(db, batch_size=5, dry_run=False)
+                self.assertEqual(noop["updated"], 0)
+
+                # 2. Verify IXSCAN on ix_analyses_owner_phash_bands via explain("executionStats")
+                band_explain = await db.command({
+                    "explain": {
+                        "find": "analyses",
+                        "filter": {
+                            "owner_id": "owner-80",
+                            "metadata.forensics.phash_bands": {"$in": target_bands},
+                        },
+                        "sort": {"upload_timestamp": -1, "_id": -1},
+                        "limit": 1001,
+                    },
+                    "verbosity": "executionStats",
+                })
+                band_stages: list[str] = []
+                band_indexes: set[str] = set()
+                _collect_plan_info(band_explain.get("executionStats", {}), band_stages, band_indexes)
+                self.assertIn("IXSCAN", band_stages)
+                self.assertNotIn("COLLSCAN", band_stages)
+                self.assertIn("ix_analyses_owner_phash_bands", band_indexes)
+
+                # 3. Verify IXSCAN on ix_analyses_owner_sha256 via explain("executionStats")
+                sha_explain = await db.command({
+                    "explain": {
+                        "find": "analyses",
+                        "filter": {
+                            "owner_id": "owner-80",
+                            "metadata.hashes.sha256": f"{5:064x}",
+                        },
+                        "sort": {"upload_timestamp": -1, "_id": -1},
+                        "limit": 20,
+                    },
+                    "verbosity": "executionStats",
+                })
+                sha_stages: list[str] = []
+                sha_indexes: set[str] = set()
+                _collect_plan_info(sha_explain.get("executionStats", {}), sha_stages, sha_indexes)
+                self.assertIn("IXSCAN", sha_stages)
+                self.assertNotIn("COLLSCAN", sha_stages)
+                self.assertIn("ix_analyses_owner_sha256", sha_indexes)
+
+                # 4. Verify live fetch_similarity_candidates finds inv-0005 and isolates owner-other
+                cands, trunc = await fetch_similarity_candidates(
+                    db, "owner-80", sha256=f"{5:064x}", image_hash=target_hash, image_mime_types=("image/jpeg",)
+                )
+                self.assertFalse(trunc)
+                self.assertIn("inv-0005", [c["_id"] for c in cands])
+                self.assertTrue(all(c["_id"] < "inv-0030" for c in cands))
+            finally:
+                await client.drop_database(test_db_name)
+                client.close()
+
+        asyncio.run(_verify_80())
+
 
 if __name__ == "__main__":
     unittest.main()

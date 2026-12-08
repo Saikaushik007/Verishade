@@ -10,12 +10,90 @@ from app.core.config import get_settings
 from app.services.ai_image_detector import detect_ai_image_from_image
 from app.services.ela_analyzer import analyze_ela_from_image
 from app.services.forensics import ImageAnalysisContext, build_default_experimental_registry
-from app.services.image_similarity import compare_with_records, perceptual_hash_from_image
+from app.services.image_similarity import (
+    compare_with_records,
+    compute_phash_bands,
+    perceptual_hash_from_image,
+)
 from app.services.metadata_analyzer import inspect_image_metadata_from_image
 
 MAX_IMAGE_PIXELS = 20_000_000
 PREVIEW_SIZE = (1200, 1200)
 SUPPORTED_IMAGE_FORMATS = frozenset({"JPEG", "PNG", "WEBP", "GIF"})
+
+
+def build_similarity_findings(
+    matches: list[dict],
+    *,
+    similarity_search_truncated: bool = False,
+) -> list[dict]:
+    """Build explainable similarity evidence items with explicit truncation disclosure."""
+    truncation_note = (
+        " Candidate search hit the 1,000-record indexed cap; older matching records may not be included."
+        if similarity_search_truncated
+        else ""
+    )
+    if matches:
+        items: list[dict] = []
+        for match in matches:
+            exact = match["match_type"] == "exact"
+            items.append({
+                "category": "Image similarity",
+                "status": "verified" if exact else "inconclusive",
+                "evidence_type": "verified_fact" if exact else "unknown",
+                "description": (
+                    f"Exact byte duplicate of {match['filename']} (investigation {match['investigation_id']})."
+                    if exact else
+                    f"Perceptual hash is within {match['hamming_distance']} bits of {match['filename']} (investigation {match['investigation_id']}); this indicates visual similarity, not shared origin or context."
+                ),
+                "method": "SHA-256 exact comparison" if exact else "64-bit perceptual hash Hamming distance",
+                "limitations": (
+                    "Exact SHA-256 lookup is owner-scoped and independent of perceptual hash bands; it does not establish origin or authenticity."
+                    if exact
+                    else f"Owner-scoped 4x16-bit band indexing guarantees recall only for Hamming distance <= 3 (empirical for 4-8) and is not an internet-wide search.{truncation_note}"
+                ),
+                "score_impact": 0.0,
+            })
+        return items
+    return [{
+        "category": "Image similarity",
+        "status": "inconclusive",
+        "evidence_type": "unknown",
+        "description": "No exact or visually similar image was found in the owner-scoped stored investigation index.",
+        "method": "SHA-256 and perceptual hash comparison",
+        "limitations": (
+            f"Owner-scoped indexed search covers exact SHA-256, 4x16-bit pHash bands (guaranteed recall only for Hamming distance <= 3; empirical for 4-8), and up to 300 legacy unbanded records. No external index is queried.{truncation_note}"
+        ),
+        "score_impact": 0.0,
+    }]
+
+
+def apply_similarity_results(
+    image_result: dict,
+    observations: list[dict],
+    *,
+    sha256: str,
+    candidates: list[dict],
+    similarity_search_truncated: bool = False,
+) -> None:
+    """Recompute similarity matches on `image_result` and refresh similarity observations in place."""
+    matches = compare_with_records(image_result.get("perceptual_hash"), sha256, candidates)
+    image_result["similarity_matches"] = matches
+    image_result["similarity_search_truncated"] = bool(similarity_search_truncated)
+    new_sim_findings = build_similarity_findings(
+        matches,
+        similarity_search_truncated=bool(similarity_search_truncated),
+    )
+    first_idx = next(
+        (idx for idx, item in enumerate(observations) if item.get("category") == "Image similarity"),
+        None,
+    )
+    filtered = [item for item in observations if item.get("category") != "Image similarity"]
+    if first_idx is None:
+        filtered.extend(new_sim_findings)
+    else:
+        filtered[first_idx:first_idx] = new_sim_findings
+    observations[:] = filtered
 
 
 def analyze_image(
@@ -24,6 +102,7 @@ def analyze_image(
     prior_records: list[dict],
     *,
     include_data_uris: bool = True,
+    similarity_search_truncated: bool = False,
 ) -> dict:
     """Single-pass validated image forensic analysis reusing one decoded Pillow image.
 
@@ -113,32 +192,12 @@ def analyze_image(
     })
     findings.extend(ela["observations"])
 
-    if matches:
-        for match in matches:
-            exact = match["match_type"] == "exact"
-            findings.append({
-                "category": "Image similarity",
-                "status": "verified" if exact else "inconclusive",
-                "evidence_type": "verified_fact" if exact else "unknown",
-                "description": (
-                    f"Exact byte duplicate of {match['filename']} (investigation {match['investigation_id']})."
-                    if exact else
-                    f"Perceptual hash is within {match['hamming_distance']} bits of {match['filename']} (investigation {match['investigation_id']}); this indicates visual similarity, not shared origin or context."
-                ),
-                "method": "SHA-256 exact comparison" if exact else "64-bit perceptual hash Hamming distance",
-                "limitations": "Comparisons cover only the most recent 300 stored image investigations and are not an internet-wide reverse image search.",
-                "score_impact": 0.0,
-            })
-    else:
-        findings.append({
-            "category": "Image similarity",
-            "status": "inconclusive",
-            "evidence_type": "unknown",
-            "description": "No exact or visually similar image was found in the recent stored investigation sample.",
-            "method": "SHA-256 and perceptual hash comparison",
-            "limitations": "Only up to 300 stored image investigations are searched. No public web or external image index is queried.",
-            "score_impact": 0.0,
-        })
+    findings.extend(
+        build_similarity_findings(
+            matches,
+            similarity_search_truncated=similarity_search_truncated,
+        )
+    )
 
     ai_description = ai_result["reason"]
     if ai_result.get("available"):
@@ -177,7 +236,9 @@ def analyze_image(
         "height": height,
         "exif": metadata["exif"],
         "perceptual_hash": p_hash,
+        "phash_bands": compute_phash_bands(p_hash),
         "similarity_matches": matches,
+        "similarity_search_truncated": bool(similarity_search_truncated),
         "ela": {key: value for key, value in ela.items() if key not in {"heatmap", "observations"}},
         "ai_detection": ai_result,
         "analyzers": analyzers_public,

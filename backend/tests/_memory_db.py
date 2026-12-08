@@ -84,7 +84,13 @@ def _matches_query(doc: dict[str, Any], query: dict[str, Any]) -> bool:
                     return False
             if "$in" in expected:
                 targets = [_normalize_comparable(item) for item in expected["$in"]]
-                if not any(_normalize_comparable(v) in targets for v in eval_values):
+                expanded: list[Any] = []
+                for v in eval_values:
+                    if isinstance(v, list):
+                        expanded.extend(v)
+                    else:
+                        expanded.append(v)
+                if not any(_normalize_comparable(v) in targets for v in expanded):
                     return False
             if "$lt" in expected:
                 bound = _normalize_comparable(expected["$lt"])

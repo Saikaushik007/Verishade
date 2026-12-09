@@ -1385,6 +1385,186 @@ asyncio.run(run())
 
         asyncio.run(_verify_crash_recovery())
 
+    def test_live_mongodb_stage8_2_evidence_graph_query_plan_and_isolation(self):
+        """Live standalone MongoDB 7 verification of Stage 8.2 Evidence Graph IXSCAN, isolation, caps, and on-demand updates."""
+        require_live_mongo = os.getenv("VERISHADE_REQUIRE_LIVE_MONGO", "").lower() in {"1", "true", "yes"}
+        test_db_name = f"verishade_live_82_{uuid.uuid4().hex[:10]}"
+
+        async def _probe_mongo() -> bool:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            probe_client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=800, connectTimeoutMS=800)
+            try:
+                res = await probe_client.admin.command("ping")
+                return bool(res.get("ok", 0))
+            except Exception:
+                return False
+            finally:
+                probe_client.close()
+
+        if not asyncio.run(_probe_mongo()):
+            if require_live_mongo:
+                self.fail("VERISHADE_REQUIRE_LIVE_MONGO=1 is set, but MongoDB is not reachable.")
+            self.skipTest("Live MongoDB service is not running locally; skipping Stage 8.2 live graph verification.")
+
+        from datetime import datetime, timedelta, timezone
+        from fastapi import HTTPException
+        from starlette.requests import Request as StarletteRequest
+        from app.db.indexes import ensure_security_indexes
+        from app.models.security import UserPublic
+        from app.services.evidence_graph import (
+            GRAPH_ANALYSIS_PROJECTION,
+            MAX_GRAPH_EDGES,
+            MAX_GRAPH_NODES,
+            build_case_evidence_graph,
+        )
+
+        async def _verify_stage82() -> None:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=2000)
+            db = client[test_db_name]
+            now = datetime.now(timezone.utc)
+            dummy_req = StarletteRequest({"type": "http", "method": "GET", "path": "/api/v1/cases/test/graph", "headers": []})
+            owner_a = UserPublic(
+                id="owner-82-a",
+                email="owner82a@verishade.test",
+                full_name="Owner 82A",
+                role="analyst",
+                is_active=True,
+                email_verified=True,
+                created_at=now,
+                updated_at=now,
+            )
+            owner_b = UserPublic(
+                id="owner-82-b",
+                email="owner82b@verishade.test",
+                full_name="Owner 82B",
+                role="analyst",
+                is_active=True,
+                email_verified=True,
+                created_at=now,
+                updated_at=now,
+            )
+            try:
+                self.assertTrue(await ensure_security_indexes(db))
+
+                case_a1 = "case-82-alpha"
+                case_a2 = "case-82-beta"
+                case_archived = "case-82-archived"
+                await db.cases.insert_many([
+                    {"_id": case_a1, "owner_id": owner_a.id, "title": "Alpha", "status": "open", "created_at": now, "updated_at": now},
+                    {"_id": case_a2, "owner_id": owner_a.id, "title": "Beta", "status": "open", "created_at": now, "updated_at": now},
+                    {"_id": case_archived, "owner_id": owner_a.id, "title": "Archived", "status": "archived", "created_at": now, "updated_at": now},
+                ])
+
+                # Insert 105 owned docs in case_a1 (exceeds MAX_GRAPH_NODES=100), plus cross-case and cross-owner docs
+                sha_common = "a" * 64
+                bulk_docs = [
+                    {
+                        "_id": f"a1-inv-{idx:03d}",
+                        "owner_id": owner_a.id,
+                        "case_id": case_a1,
+                        "filename": f"img-{idx:03d}.jpg",
+                        "file_type": "image/jpeg",
+                        "upload_timestamp": now + timedelta(seconds=idx),
+                        "trust_score": 55.0,
+                        "verdict": "Inconclusive",
+                        "metadata": {"hashes": {"sha256": sha_common}},
+                        "provenance": {"manifest_found": False},
+                        "discovery": {},
+                    }
+                    for idx in range(MAX_GRAPH_NODES + 5)
+                ]
+                bulk_docs.append({
+                    "_id": "a2-cross-case",
+                    "owner_id": owner_a.id,
+                    "case_id": case_a2,
+                    "filename": "other-case.jpg",
+                    "file_type": "image/jpeg",
+                    "upload_timestamp": now + timedelta(seconds=500),
+                    "trust_score": 55.0,
+                    "verdict": "Inconclusive",
+                    "metadata": {"hashes": {"sha256": sha_common}},
+                })
+                bulk_docs.append({
+                    "_id": "b-cross-owner",
+                    "owner_id": owner_b.id,
+                    "case_id": case_a1,
+                    "filename": "other-owner.jpg",
+                    "file_type": "image/jpeg",
+                    "upload_timestamp": now + timedelta(seconds=501),
+                    "trust_score": 55.0,
+                    "verdict": "Inconclusive",
+                    "metadata": {"hashes": {"sha256": sha_common}},
+                })
+                await db.analyses.insert_many(bulk_docs)
+
+                # 1. Verify IXSCAN on ix_analyses_owner_case_uploaded_id via explain("executionStats")
+                explain = await (
+                    db.analyses.find({"owner_id": owner_a.id, "case_id": case_a1}, GRAPH_ANALYSIS_PROJECTION)
+                    .sort([("upload_timestamp", -1), ("_id", -1)])
+                    .limit(MAX_GRAPH_NODES + 1)
+                    .explain()
+                )
+                plan_str = str(explain)
+                self.assertIn("IXSCAN", plan_str)
+                self.assertIn("ix_analyses_owner_case_uploaded_id", plan_str)
+
+                # 2. Verify hard caps, truncation disclosure, and zero cross-case / cross-owner leakage
+                graph = await build_case_evidence_graph(db, case_a1, user=owner_a, request=dummy_req)
+                self.assertEqual(len(graph.nodes), MAX_GRAPH_NODES)
+                self.assertEqual(len(graph.edges), MAX_GRAPH_EDGES)
+                self.assertTrue(graph.truncation.nodes_truncated)
+                self.assertTrue(graph.truncation.edges_truncated)
+                node_ids = {n.id for n in graph.nodes}
+                self.assertNotIn("a2-cross-case", node_ids)
+                self.assertNotIn("b-cross-owner", node_ids)
+                for edge in graph.edges:
+                    self.assertIn(edge.source, node_ids)
+                    self.assertIn(edge.target, node_ids)
+
+                # 3. Verify owner isolation (404) and archived case rejection (400)
+                with self.assertRaises(HTTPException) as ctx_b:
+                    await build_case_evidence_graph(db, case_a1, user=owner_b, request=dummy_req)
+                self.assertEqual(ctx_b.exception.status_code, 404)
+
+                with self.assertRaises(HTTPException) as ctx_arch:
+                    await build_case_evidence_graph(db, case_archived, user=owner_a, request=dummy_req)
+                self.assertEqual(ctx_arch.exception.status_code, 400)
+
+                # 4. Verify immediate reflection of detach/delete in case_a2 (on-demand, no persisted edges)
+                await db.analyses.insert_one({
+                    "_id": "a2-pair",
+                    "owner_id": owner_a.id,
+                    "case_id": case_a2,
+                    "filename": "pair.jpg",
+                    "file_type": "image/jpeg",
+                    "upload_timestamp": now + timedelta(seconds=502),
+                    "trust_score": 55.0,
+                    "verdict": "Inconclusive",
+                    "metadata": {"hashes": {"sha256": sha_common}},
+                })
+                g_before = await build_case_evidence_graph(db, case_a2, user=owner_a, request=dummy_req)
+                self.assertEqual(len(g_before.edges), 1)
+
+                await db.analyses.update_one({"_id": "a2-pair"}, {"$set": {"case_id": None}})
+                g_after_detach = await build_case_evidence_graph(db, case_a2, user=owner_a, request=dummy_req)
+                self.assertEqual(len(g_after_detach.nodes), 1)
+                self.assertEqual(g_after_detach.edges, [])
+
+                await db.analyses.delete_one({"_id": "a2-cross-case"})
+                g_after_delete = await build_case_evidence_graph(db, case_a2, user=owner_a, request=dummy_req)
+                self.assertEqual(g_after_delete.nodes, [])
+                self.assertEqual(g_after_delete.edges, [])
+            finally:
+                await client.drop_database(test_db_name)
+                client.close()
+
+        asyncio.run(_verify_stage82())
+
 
 if __name__ == "__main__":
     unittest.main()

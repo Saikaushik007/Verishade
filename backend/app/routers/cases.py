@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from app.core.security import utc_now
 from app.db.mongodb import DB_EXCEPTIONS, mongodb, raise_db_unavailable
 from app.models.batch import BatchStatusResponse
+from app.models.graph import CaseEvidenceGraphResponse
 from app.models.case import (
     CaseCreateRequest,
     CaseDetail,
@@ -21,6 +22,7 @@ from app.models.security import UserPublic
 from app.routers.auth import get_current_user
 from app.services.audit_logger import record_audit_event
 from app.services.batch_service import list_case_batches
+from app.services.evidence_graph import build_case_evidence_graph
 from app.services.pagination import (
     apply_keyset_filter,
     build_descending_keyset_clause,
@@ -709,3 +711,14 @@ async def get_case_batches(
     """List bounded, deterministically ordered investigation batches attached to an owned case."""
     db = await mongodb.require_db()
     return await list_case_batches(db, case_id, user=user, request=request, limit=limit)
+
+
+@router.get("/{case_id}/graph", response_model=CaseEvidenceGraphResponse)
+async def get_case_evidence_graph(
+    case_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Derive an explainable, bounded, owner-scoped Evidence Graph for an active case on demand."""
+    db = await mongodb.require_db()
+    return await build_case_evidence_graph(db, case_id, user=user, request=request)

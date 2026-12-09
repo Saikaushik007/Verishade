@@ -242,6 +242,113 @@ export async function releaseCaseRetentionHold(caseId, reason) {
   return (await api.post(`/cases/${encodeURIComponent(caseId)}/retention-hold/release`, { reason })).data;
 }
 
+// --- Stage 8.1: Batch Investigation Orchestration ---
+
+export async function submitBatchJobs(files, { caseId, idempotencyKey = null } = {}) {
+  const body = new FormData();
+  for (const file of files) {
+    body.append('files', file);
+  }
+  if (caseId) body.append('case_id', caseId);
+  const headers = {};
+  if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+  return (await api.post('/jobs/batch', body, { headers, timeout: 60000 })).data;
+}
+
+export async function getBatchStatus(batchId) {
+  return (await api.get(`/jobs/batch/${encodeURIComponent(batchId)}`)).data;
+}
+
+export async function cancelBatchJobs(batchId) {
+  return (await api.post(`/jobs/batch/${encodeURIComponent(batchId)}/cancel`, {})).data;
+}
+
+export async function listCaseBatches(caseId, limit = 20) {
+  return (await api.get(`/cases/${encodeURIComponent(caseId)}/batches`, { params: { limit } })).data;
+}
+
+// --- Stage 8.2: Case-Scoped Evidence Graph Intelligence ---
+
+export async function getCaseEvidenceGraph(caseId) {
+  return (await api.get(`/cases/${encodeURIComponent(caseId)}/graph`)).data;
+}
+
+// --- Stage 8.3: Portable Forensic Evidence Package Export ---
+
+export async function exportCasePackage(caseId) {
+  const response = await api.post(`/cases/${encodeURIComponent(caseId)}/export-package`, {}, {
+    responseType: 'blob',
+    timeout: 120000,
+  });
+  const blob = new Blob([response.data], { type: 'application/zip' });
+  const disposition = response.headers?.['content-disposition'] || '';
+  const match = /filename="?([^";]+)"?/i.exec(disposition);
+  const safeBase = String(caseId || 'case').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const filename = match?.[1] || `verishade-case-${safeBase}-evidence-package.zip`;
+
+  const blobUrl = window.URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = blobUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => window.URL.revokeObjectURL(blobUrl), 1500);
+
+  return {
+    filename,
+    packageId: response.headers?.['x-verishade-package-id'] || null,
+    manifestSha256: response.headers?.['x-verishade-manifest-sha256'] || null,
+    sizeBytes: blob.size,
+  };
+}
+
+// --- Stage 8.4: Case-Level Forensic Timeline ---
+
+export async function getCaseTimeline(caseId, { authority = null } = {}) {
+  const params = {};
+  if (authority) params.authority = authority;
+  return (await api.get(`/cases/${encodeURIComponent(caseId)}/timeline`, { params })).data;
+}
+
+// --- Stage 8.5: Pairwise Forensic Evidence Comparison ---
+
+export async function compareCaseEvidence(
+  caseId,
+  { leftInvestigationId, rightInvestigationId, verifyVaultArtifacts = false },
+) {
+  return (
+    await api.post(
+      `/cases/${encodeURIComponent(caseId)}/compare`,
+      {
+        left_investigation_id: leftInvestigationId,
+        right_investigation_id: rightInvestigationId,
+        verify_vault_artifacts: Boolean(verifyVaultArtifacts),
+      },
+      { timeout: 60000 },
+    )
+  ).data;
+}
+
+export function formatApiError(error, fallback = 'Request could not be completed.') {
+  const status = error?.response?.status;
+  const detail = error?.response?.data?.detail;
+  if (typeof detail === 'string' && detail.trim()) return detail;
+  if (Array.isArray(detail) && detail.length > 0) {
+    const first = detail[0];
+    if (typeof first?.msg === 'string') return first.msg;
+  }
+  if (status === 401) return 'Authentication required. Please sign in again.';
+  if (status === 403) return 'Permission denied or CSRF/Origin verification failed.';
+  if (status === 404) return 'Requested case or evidence item was not found.';
+  if (status === 409) return 'Operation blocked by an active retention hold or state conflict.';
+  if (status === 413) return 'Request or export exceeded configured size or item limits.';
+  if (status === 422) return 'Invalid request parameters. Check your selection and try again.';
+  if (status === 429) return 'Active job quota or rate limit reached. Wait for running jobs to finish.';
+  if (status === 503) return 'Service or database is temporarily unavailable. Please retry shortly.';
+  return fallback;
+}
+
 // --- Administrator Console ---
 
 export async function adminListUsers() {

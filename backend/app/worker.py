@@ -21,10 +21,13 @@ import sys
 import tempfile
 from typing import Any
 
+from datetime import datetime
 from app.core.config import get_settings
 from app.core.logging_config import configure_logging
 from app.db.mongodb import mongodb
 from app.db.redis import redis_client
+from app.services.batch_service import reconcile_stale_committing_batches
+from app.services.job_service import reconcile_expired_quota_reservations_sweep
 from app.services.worker_service import (
     check_worker_instance_health,
     claim_next_job,
@@ -120,6 +123,8 @@ class ForensicWorkerRunner:
         self._pending_hint_ids: asyncio.Queue[str] = asyncio.Queue(maxsize=256)
         self._semaphore = asyncio.Semaphore(self.concurrency)
         self._in_flight: set[asyncio.Task[Any]] = set()
+        self._last_batch_reconcile_monotonic: float = 0.0
+        self.batch_reconcile_interval: float = 15.0
 
     def request_shutdown(self) -> None:
         """Signal the worker to stop claiming new jobs and enter graceful drain."""
@@ -138,8 +143,62 @@ class ForensicWorkerRunner:
         self._in_flight.add(task)
         task.add_done_callback(self._in_flight.discard)
 
+    async def run_periodic_batch_reconciliation(
+        self,
+        *,
+        now: datetime | None = None,
+        force: bool = False,
+    ) -> dict[str, int]:
+        """Periodic, error-isolated maintenance sweep for stale batches & expired quota slots."""
+        loop = asyncio.get_running_loop()
+        mono_now = loop.time()
+        if not force and self._last_batch_reconcile_monotonic > 0.0:
+            if (mono_now - self._last_batch_reconcile_monotonic) < self.batch_reconcile_interval:
+                return {"reconciled_batches": 0, "promoted_active": 0, "tombstoned": 0, "slots_released": 0, "owners_checked": 0}
+        self._last_batch_reconcile_monotonic = mono_now
+
+        result = {"reconciled_batches": 0, "promoted_active": 0, "tombstoned": 0, "slots_released": 0, "owners_checked": 0}
+        if getattr(self.db, "case_batches", None) is not None:
+            try:
+                batch_res = await reconcile_stale_committing_batches(self.db, now=now)
+                result.update(batch_res)
+                if batch_res.get("reconciled_batches", 0) > 0:
+                    logger.info(
+                        "Periodic worker reconciled stale committing batches",
+                        extra={
+                            "event": "worker.batch_reconcile",
+                            "worker_id": self.worker_id,
+                            **batch_res,
+                        },
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Periodic stale-batch reconciler encountered error (%s)",
+                    type(exc).__name__,
+                    extra={
+                        "event": "worker.batch_reconcile_error",
+                        "worker_id": self.worker_id,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+
+        try:
+            quota_res = await reconcile_expired_quota_reservations_sweep(self.db, now=now)
+            result["owners_checked"] = quota_res.get("owners_checked", 0)
+        except Exception as exc:
+            logger.warning(
+                "Periodic quota-reservation sweeper encountered error (%s)",
+                type(exc).__name__,
+                extra={
+                    "event": "worker.quota_reconcile_error",
+                    "worker_id": self.worker_id,
+                    "error_type": type(exc).__name__,
+                },
+            )
+        return result
+
     async def poll_and_dispatch_once(self) -> int:
-        """Reclaim expired leases and claim available jobs up to remaining concurrency."""
+        """Reclaim expired leases, reconcile stale batches/quotas, and claim available jobs."""
         if self.stop_event.is_set():
             return 0
         try:
@@ -150,6 +209,7 @@ class ForensicWorkerRunner:
                 type(exc).__name__,
                 extra={"event": "worker.sweeper_error", "error_type": type(exc).__name__},
             )
+        await self.run_periodic_batch_reconciliation()
 
         dispatched = 0
         while not self.stop_event.is_set():

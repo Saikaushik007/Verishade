@@ -60,6 +60,32 @@ def _extract_field_values(doc: Any, key: str) -> tuple[bool, list[Any]]:
     return _walk(doc, 0)
 
 
+def _eval_expr_value(doc: dict[str, Any], expr: Any) -> Any:
+    if isinstance(expr, str) and expr.startswith("$"):
+        return _get_field(doc, expr[1:])
+    if isinstance(expr, dict):
+        if "$ifNull" in expr:
+            a, b = expr["$ifNull"]
+            val = _eval_expr_value(doc, a)
+            return val if val is not None else _eval_expr_value(doc, b)
+        if "$size" in expr:
+            arr = _eval_expr_value(doc, expr["$size"])
+            return len(arr) if isinstance(arr, list) else 0
+        if "$add" in expr:
+            return sum(_eval_expr_value(doc, arg) for arg in expr["$add"])
+        if "$lte" in expr:
+            a, b = expr["$lte"]
+            return _eval_expr_value(doc, a) <= _eval_expr_value(doc, b)
+        if "$lt" in expr:
+            a, b = expr["$lt"]
+            return _eval_expr_value(doc, a) < _eval_expr_value(doc, b)
+    return expr
+
+
+def _eval_expr(doc: dict[str, Any], expr: Any) -> bool:
+    return bool(_eval_expr_value(doc, expr))
+
+
 def _matches_query(doc: dict[str, Any], query: dict[str, Any]) -> bool:
     for key, expected in (query or {}).items():
         if key == "$and":
@@ -68,6 +94,10 @@ def _matches_query(doc: dict[str, Any], query: dict[str, Any]) -> bool:
             continue
         if key == "$or":
             if not any(_matches_query(doc, clause) for clause in expected):
+                return False
+            continue
+        if key == "$expr":
+            if not _eval_expr(doc, expected):
                 return False
             continue
 
@@ -91,6 +121,16 @@ def _matches_query(doc: dict[str, Any], query: dict[str, Any]) -> bool:
                     else:
                         expanded.append(v)
                 if not any(_normalize_comparable(v) in targets for v in expanded):
+                    return False
+            if "$nin" in expected:
+                targets = [_normalize_comparable(item) for item in expected["$nin"]]
+                expanded_nin: list[Any] = []
+                for v in eval_values:
+                    if isinstance(v, list):
+                        expanded_nin.extend(v)
+                    else:
+                        expanded_nin.append(v)
+                if any(_normalize_comparable(v) in targets for v in expanded_nin):
                     return False
             if "$lt" in expected:
                 bound = _normalize_comparable(expected["$lt"])
@@ -540,6 +580,7 @@ class MemoryDatabase:
         self.cases = MemoryCollection()
         self.audit_logs = MemoryCollection()
         self.forensic_jobs = MemoryCollection()
+        self.case_batches = MemoryCollection()
         self.worker_heartbeats = MemoryCollection()
         self.user_job_quotas = MemoryCollection()
         self.staging_cleanup_pending = MemoryCollection()

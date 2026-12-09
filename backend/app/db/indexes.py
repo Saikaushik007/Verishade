@@ -167,6 +167,30 @@ async def ensure_security_indexes(db: Any) -> bool:
                 expireAfterSeconds=0,
                 name="ttl_jobs_terminal_expires_at",
             )
+            # Stage 8.1 additive batch-to-job lookup index
+            await forensic_jobs.create_index(
+                [("owner_id", ASCENDING), ("batch_id", ASCENDING), ("created_at", DESCENDING)],
+                name="ix_jobs_owner_batch_created",
+                partialFilterExpression={"batch_id": {"$type": "string"}},
+            )
+
+        case_batches = getattr(db, "case_batches", None)
+        if case_batches is not None and callable(getattr(case_batches, "create_index", None)):
+            await case_batches.create_index(
+                [("owner_id", ASCENDING), ("idempotency_key", ASCENDING)],
+                unique=True,
+                name="uq_case_batches_owner_idempotency",
+                partialFilterExpression={"idempotency_key": {"$type": "string"}},
+            )
+            await case_batches.create_index(
+                [("owner_id", ASCENDING), ("case_id", ASCENDING), ("created_at", DESCENDING), ("_id", DESCENDING)],
+                name="ix_case_batches_owner_case_created",
+            )
+            await case_batches.create_index(
+                [("status", ASCENDING), ("created_at", ASCENDING)],
+                name="ix_case_batches_committing_created",
+                partialFilterExpression={"status": "committing"},
+            )
 
         worker_heartbeats = getattr(db, "worker_heartbeats", None)
         if worker_heartbeats is not None and callable(getattr(worker_heartbeats, "create_index", None)):

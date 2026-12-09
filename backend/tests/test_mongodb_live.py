@@ -1736,6 +1736,176 @@ asyncio.run(run())
         with tempfile.TemporaryDirectory() as vault_tmp:
             asyncio.run(_verify_stage83(vault_tmp))
 
+    def test_live_mongodb_stage8_4_case_timeline_ixscan_isolation_and_authority(self):
+        """Live standalone MongoDB 7 verification of Stage 8.4 Case Timeline IXSCAN, isolation, authority filter, and on-demand updates."""
+        require_live_mongo = os.getenv("VERISHADE_REQUIRE_LIVE_MONGO", "").lower() in {"1", "true", "yes"}
+        test_db_name = f"verishade_live_84_{uuid.uuid4().hex[:10]}"
+
+        async def _probe_mongo() -> bool:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            probe_client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=800, connectTimeoutMS=800)
+            try:
+                res = await probe_client.admin.command("ping")
+                return bool(res.get("ok", 0))
+            except Exception:
+                return False
+            finally:
+                probe_client.close()
+
+        if not asyncio.run(_probe_mongo()):
+            if require_live_mongo:
+                self.fail("VERISHADE_REQUIRE_LIVE_MONGO=1 is set, but MongoDB is not reachable.")
+            self.skipTest("Live MongoDB service is not running locally; skipping Stage 8.4 live timeline verification.")
+
+        from datetime import datetime, timezone
+        from fastapi import HTTPException
+        from starlette.requests import Request as StarletteRequest
+        from app.db.indexes import ensure_security_indexes
+        from app.models.security import UserPublic
+        from app.services.case_timeline import (
+            MAX_TIMELINE_ANALYSES,
+            MAX_TIMELINE_BATCHES,
+            TIMELINE_ANALYSIS_PROJECTION,
+            TIMELINE_BATCH_PROJECTION,
+            build_case_timeline,
+        )
+
+        async def _verify_stage84() -> None:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=2000)
+            db = client[test_db_name]
+            now = datetime.now(timezone.utc)
+            dummy_req = StarletteRequest({"type": "http", "method": "GET", "path": "/api/v1/cases/test/timeline", "headers": []})
+            owner_a = UserPublic(
+                id="owner-84-a",
+                email="owner84a@verishade.test",
+                full_name="Owner 84A",
+                role="analyst",
+                is_active=True,
+                email_verified=True,
+                created_at=now,
+                updated_at=now,
+            )
+            owner_b = UserPublic(
+                id="owner-84-b",
+                email="owner84b@verishade.test",
+                full_name="Owner 84B",
+                role="analyst",
+                is_active=True,
+                email_verified=True,
+                created_at=now,
+                updated_at=now,
+            )
+            try:
+                self.assertTrue(await ensure_security_indexes(db))
+
+                case_a = "case-84-live"
+                case_other = "case-84-other"
+                case_arch = "case-84-archived"
+                await db.cases.insert_many([
+                    {
+                        "_id": case_a,
+                        "owner_id": owner_a.id,
+                        "title": "Timeline Live Case",
+                        "status": "open",
+                        "created_at": now,
+                        "updated_at": now,
+                        "history": [{"timestamp": now, "action": "case_created", "detail": "Created live case."}],
+                    },
+                    {"_id": case_other, "owner_id": owner_a.id, "title": "Other", "status": "open", "created_at": now, "updated_at": now},
+                    {"_id": case_arch, "owner_id": owner_a.id, "title": "Archived", "status": "archived", "created_at": now, "updated_at": now},
+                ])
+                await db.analyses.insert_many([
+                    {
+                        "_id": "live-84-owned",
+                        "owner_id": owner_a.id,
+                        "case_id": case_a,
+                        "filename": "scene.jpg",
+                        "file_type": "image/jpeg",
+                        "upload_timestamp": now,
+                        "metadata": {"forensics": {"exif": {"DateTimeOriginal": "2026:11:10 08:00:00"}}},
+                        "provenance": {"manifest_found": False},
+                        "discovery": {},
+                    },
+                    {
+                        "_id": "live-84-cross-case",
+                        "owner_id": owner_a.id,
+                        "case_id": case_other,
+                        "filename": "other.jpg",
+                        "file_type": "image/jpeg",
+                        "upload_timestamp": now,
+                        "metadata": {},
+                    },
+                    {
+                        "_id": "live-84-cross-owner",
+                        "owner_id": owner_b.id,
+                        "case_id": case_a,
+                        "filename": "sneaky.jpg",
+                        "file_type": "image/jpeg",
+                        "upload_timestamp": now,
+                        "metadata": {},
+                    },
+                ])
+                await db.case_batches.insert_one({
+                    "_id": "batch-84-live",
+                    "owner_id": owner_a.id,
+                    "case_id": case_a,
+                    "status": "committed",
+                    "created_at": now,
+                    "expected_job_ids": ["j1"],
+                    "rejected_files": [],
+                })
+
+                # 1. Verify IXSCAN on both analyses and case_batches queries
+                exp_a = await (
+                    db.analyses.find({"owner_id": owner_a.id, "case_id": case_a}, TIMELINE_ANALYSIS_PROJECTION)
+                    .sort([("upload_timestamp", -1), ("_id", -1)])
+                    .limit(MAX_TIMELINE_ANALYSES + 1)
+                    .explain()
+                )
+                self.assertIn("IXSCAN", str(exp_a))
+                self.assertIn("ix_analyses_owner_case_uploaded_id", str(exp_a))
+
+                exp_b = await (
+                    db.case_batches.find({"owner_id": owner_a.id, "case_id": case_a}, TIMELINE_BATCH_PROJECTION)
+                    .sort([("created_at", -1), ("_id", -1)])
+                    .limit(MAX_TIMELINE_BATCHES + 1)
+                    .explain()
+                )
+                self.assertIn("IXSCAN", str(exp_b))
+                self.assertIn("ix_case_batches_owner_case_created", str(exp_b))
+
+                # 2. Verify owner/case isolation & authority separation
+                tl = await build_case_timeline(db, case_a, user=owner_a, request=dummy_req)
+                inv_ids = {e.investigation_id for e in tl.events if e.investigation_id}
+                self.assertEqual(inv_ids, {"live-84-owned"})
+                self.assertIn("system_recorded", tl.summary.by_authority)
+                self.assertIn("unauthenticated_metadata", tl.summary.by_authority)
+                self.assertEqual(tl.trust_score_impact, 0.0)
+
+                # Non-owner -> 404; archived -> 400
+                with self.assertRaises(HTTPException) as ctx_b:
+                    await build_case_timeline(db, case_a, user=owner_b, request=dummy_req)
+                self.assertEqual(ctx_b.exception.status_code, 404)
+
+                with self.assertRaises(HTTPException) as ctx_arch:
+                    await build_case_timeline(db, case_arch, user=owner_a, request=dummy_req)
+                self.assertEqual(ctx_arch.exception.status_code, 400)
+
+                # Detach immediately removes investigation events
+                await db.analyses.update_one({"_id": "live-84-owned"}, {"$set": {"case_id": None}})
+                tl_after = await build_case_timeline(db, case_a, user=owner_a, request=dummy_req)
+                self.assertEqual({e.investigation_id for e in tl_after.events if e.investigation_id}, set())
+            finally:
+                await client.drop_database(test_db_name)
+                client.close()
+
+        asyncio.run(_verify_stage84())
+
 
 if __name__ == "__main__":
     unittest.main()

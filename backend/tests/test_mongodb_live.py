@@ -1906,6 +1906,187 @@ asyncio.run(run())
 
         asyncio.run(_verify_stage84())
 
+    def test_live_mongodb_stage8_5_pairwise_comparison_isolation_and_vault(self):
+        """Live standalone MongoDB 7 verification of Stage 8.5 Pairwise Comparison isolation, symmetry, and vault integrity."""
+        require_live_mongo = os.getenv("VERISHADE_REQUIRE_LIVE_MONGO", "").lower() in {"1", "true", "yes"}
+        test_db_name = f"verishade_live_85_{uuid.uuid4().hex[:10]}"
+
+        async def _probe_mongo() -> bool:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            probe_client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=800, connectTimeoutMS=800)
+            try:
+                res = await probe_client.admin.command("ping")
+                return bool(res.get("ok", 0))
+            except Exception:
+                return False
+            finally:
+                probe_client.close()
+
+        if not asyncio.run(_probe_mongo()):
+            if require_live_mongo:
+                self.fail("VERISHADE_REQUIRE_LIVE_MONGO=1 is set, but MongoDB is not reachable.")
+            self.skipTest("Live MongoDB service is not running locally; skipping Stage 8.5 live comparison verification.")
+
+        from datetime import datetime, timedelta, timezone
+        from fastapi import HTTPException
+        from starlette.requests import Request as StarletteRequest
+        from app.db.indexes import ensure_security_indexes
+        from app.models.comparison import PairwiseComparisonRequest
+        from app.models.security import UserPublic
+        from app.services.artifact_vault import store_artifact
+        from app.services.evidence_comparison import compare_case_evidence_pair
+
+        async def _verify_stage85(vault_dir: str) -> None:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=2000)
+            db = client[test_db_name]
+            now = datetime.now(timezone.utc)
+            dummy_req = StarletteRequest({"type": "http", "method": "POST", "path": "/api/v1/cases/test/compare", "headers": []})
+            owner_a = UserPublic(
+                id="owner-85-a",
+                email="owner85a@verishade.test",
+                full_name="Owner 85A",
+                role="analyst",
+                is_active=True,
+                email_verified=True,
+                created_at=now,
+                updated_at=now,
+            )
+            owner_b = UserPublic(
+                id="owner-85-b",
+                email="owner85b@verishade.test",
+                full_name="Owner 85B",
+                role="analyst",
+                is_active=True,
+                email_verified=True,
+                created_at=now,
+                updated_at=now,
+            )
+            prev_vault = os.environ.get("VERISHADE_VAULT_LOCAL_DIR")
+            os.environ["VERISHADE_VAULT_LOCAL_DIR"] = vault_dir
+            try:
+                self.assertTrue(await ensure_security_indexes(db))
+
+                case_a = "case-85-live"
+                case_other = "case-85-other"
+                case_arch = "case-85-archived"
+                await db.cases.insert_many([
+                    {"_id": case_a, "owner_id": owner_a.id, "title": "Compare Live", "status": "open", "created_at": now, "updated_at": now},
+                    {"_id": case_other, "owner_id": owner_a.id, "title": "Other", "status": "open", "created_at": now, "updated_at": now},
+                    {"_id": case_arch, "owner_id": owner_a.id, "title": "Archived", "status": "archived", "created_at": now, "updated_at": now},
+                ])
+
+                ref1 = await store_artifact(b"\xff\xd8\xff\xe0live-85-1\xff\xd9", content_type="image/jpeg", artifact_kind="preview")
+                ref2 = await store_artifact(b"\xff\xd8\xff\xe0live-85-2\xff\xd9", content_type="image/jpeg", artifact_kind="preview")
+
+                await db.analyses.insert_many([
+                    {
+                        "_id": "live-85-a",
+                        "owner_id": owner_a.id,
+                        "case_id": case_a,
+                        "filename": "a.jpg",
+                        "file_type": "image/jpeg",
+                        "upload_timestamp": now,
+                        "trust_score": 50.0,
+                        "verdict": "Inconclusive",
+                        "metadata": {"size": 1024, "hashes": {"sha256": "a" * 64}, "forensics": {"format": "JPEG", "width": 640, "height": 480, "perceptual_hash": "0000000000000000"}},
+                        "artifacts": {"preview": ref1},
+                    },
+                    {
+                        "_id": "live-85-b",
+                        "owner_id": owner_a.id,
+                        "case_id": case_a,
+                        "filename": "b.jpg",
+                        "file_type": "image/jpeg",
+                        "upload_timestamp": now + timedelta(seconds=60),
+                        "trust_score": 50.0,
+                        "verdict": "Inconclusive",
+                        "metadata": {"size": 1024, "hashes": {"sha256": "b" * 64}, "forensics": {"format": "JPEG", "width": 640, "height": 480, "perceptual_hash": "000000000000000f"}},
+                        "artifacts": {"preview": ref2},
+                    },
+                    {
+                        "_id": "live-85-other-case",
+                        "owner_id": owner_a.id,
+                        "case_id": case_other,
+                        "filename": "c.jpg",
+                        "file_type": "image/jpeg",
+                        "upload_timestamp": now,
+                        "metadata": {},
+                    },
+                    {
+                        "_id": "live-85-other-owner",
+                        "owner_id": owner_b.id,
+                        "case_id": case_a,
+                        "filename": "d.jpg",
+                        "file_type": "image/jpeg",
+                        "upload_timestamp": now,
+                        "metadata": {},
+                    },
+                ])
+
+                # Symmetry + vault verification pass
+                r1 = await compare_case_evidence_pair(
+                    db, case_a,
+                    PairwiseComparisonRequest(left_investigation_id="live-85-a", right_investigation_id="live-85-b", verify_vault_artifacts=True),
+                    user=owner_a, request=dummy_req,
+                )
+                r2 = await compare_case_evidence_pair(
+                    db, case_a,
+                    PairwiseComparisonRequest(left_investigation_id="live-85-b", right_investigation_id="live-85-a", verify_vault_artifacts=True),
+                    user=owner_a, request=dummy_req,
+                )
+                self.assertEqual(r1.comparison_id, r2.comparison_id)
+                self.assertEqual(r1.summary.by_status, r2.summary.by_status)
+                self.assertTrue(r1.summary.vault_artifacts_verified)
+                self.assertEqual(r1.trust_score_impact, 0.0)
+
+                # Isolation: non-owner (404), cross-case (404), cross-owner item (404), archived (400)
+                with self.assertRaises(HTTPException) as ctx_b:
+                    await compare_case_evidence_pair(
+                        db, case_a,
+                        PairwiseComparisonRequest(left_investigation_id="live-85-a", right_investigation_id="live-85-b"),
+                        user=owner_b, request=dummy_req,
+                    )
+                self.assertEqual(ctx_b.exception.status_code, 404)
+
+                with self.assertRaises(HTTPException) as ctx_cc:
+                    await compare_case_evidence_pair(
+                        db, case_a,
+                        PairwiseComparisonRequest(left_investigation_id="live-85-a", right_investigation_id="live-85-other-case"),
+                        user=owner_a, request=dummy_req,
+                    )
+                self.assertEqual(ctx_cc.exception.status_code, 404)
+
+                with self.assertRaises(HTTPException) as ctx_co:
+                    await compare_case_evidence_pair(
+                        db, case_a,
+                        PairwiseComparisonRequest(left_investigation_id="live-85-a", right_investigation_id="live-85-other-owner"),
+                        user=owner_a, request=dummy_req,
+                    )
+                self.assertEqual(ctx_co.exception.status_code, 404)
+
+                with self.assertRaises(HTTPException) as ctx_arch:
+                    await compare_case_evidence_pair(
+                        db, case_arch,
+                        PairwiseComparisonRequest(left_investigation_id="live-85-a", right_investigation_id="live-85-b"),
+                        user=owner_a, request=dummy_req,
+                    )
+                self.assertEqual(ctx_arch.exception.status_code, 400)
+            finally:
+                if prev_vault is None:
+                    os.environ.pop("VERISHADE_VAULT_LOCAL_DIR", None)
+                else:
+                    os.environ["VERISHADE_VAULT_LOCAL_DIR"] = prev_vault
+                await client.drop_database(test_db_name)
+                client.close()
+
+        with tempfile.TemporaryDirectory() as vault_tmp:
+            asyncio.run(_verify_stage85(vault_tmp))
+
 
 if __name__ == "__main__":
     unittest.main()

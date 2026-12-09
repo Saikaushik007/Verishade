@@ -117,6 +117,10 @@ jobs:
         working-directory: frontend
         run: npm run lint
 
+      - name: Run frontend tests
+        working-directory: frontend
+        run: npm test
+
       - name: Production build
         working-directory: frontend
         env:

@@ -1,5 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Archive, ArrowLeft, ArrowUpRight, Clock3, Download, FolderKanban, FolderPlus, Link2, LoaderCircle, LockKeyhole, ShieldAlert, ShieldCheck, Trash2, Unlink } from 'lucide-react';
+import { createElement, useCallback, useEffect, useMemo, useState } from 'react';
+import { Archive, ArrowLeft, ArrowUpRight, Clock3, Download, Files, FolderKanban, FolderPlus, GitBranch, GitCompareArrows, Link2, LoaderCircle, LockKeyhole, PackageCheck, ShieldAlert, ShieldCheck, Trash2, Unlink } from 'lucide-react';
+import CaseBatchWorkspace from '../components/CaseBatchWorkspace';
+import CaseComparisonPanel from '../components/CaseComparisonPanel';
+import CaseEvidenceGraphPanel from '../components/CaseEvidenceGraphPanel';
+import CasePackageExportPanel from '../components/CasePackageExportPanel';
+import CaseTimelinePanel from '../components/CaseTimelinePanel';
 import {
   applyCaseRetentionHold,
   attachScanToCase,
@@ -26,6 +31,7 @@ export default function CasesView({ onOpenInvestigation, user }) {
   const [showArchived, setShowArchived] = useState(false);
   const [loading, setLoading] = useState(true);
   const [activeCase, setActiveCase] = useState(null);
+  const [workspaceTab, setWorkspaceTab] = useState('overview');
   const [allScans, setAllScans] = useState([]);
   const [attachId, setAttachId] = useState('');
   const [title, setTitle] = useState('');
@@ -54,12 +60,23 @@ export default function CasesView({ onOpenInvestigation, user }) {
     loadCases();
   }, [loadCases]);
 
+  const refreshActiveCase = useCallback(async (caseId) => {
+    try {
+      const [detail, scans] = await Promise.all([getCase(caseId), listScans(100)]);
+      setActiveCase(detail);
+      setAllScans(scans || []);
+    } catch {
+      // Keep current view if background refresh fails
+    }
+  }, []);
+
   const openCaseDetail = async (caseId) => {
     setBusy(true);
     setError('');
     try {
       const [detail, scans] = await Promise.all([getCase(caseId), listScans(100)]);
       setActiveCase(detail);
+      setWorkspaceTab('overview');
       setEditTitle(detail.title || '');
       setEditDesc(detail.description || '');
       setAllScans(scans || []);
@@ -268,6 +285,71 @@ export default function CasesView({ onOpenInvestigation, user }) {
 
         {error && <div className="error-banner"><ShieldAlert size={16}/><span>{error}</span></div>}
 
+        <div className="case-workspace-tabs" role="tablist" aria-label="Case intelligence workspace tabs">
+          {[
+            { id: 'overview', label: 'Overview & evidence', icon: FolderKanban },
+            { id: 'batch', label: 'Batch intake', icon: Files },
+            { id: 'graph', label: 'Evidence graph', icon: GitBranch },
+            { id: 'timeline', label: 'Forensic timeline', icon: Clock3 },
+            { id: 'compare', label: 'Pairwise compare', icon: GitCompareArrows },
+            { id: 'export', label: 'Export package', icon: PackageCheck },
+          ].map(({ id, label, icon }) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={workspaceTab === id}
+              className={`case-workspace-tab ${workspaceTab === id ? 'active' : ''}`}
+              onClick={() => setWorkspaceTab(id)}
+            >
+              {createElement(icon, { size: 15 })} {label}
+            </button>
+          ))}
+        </div>
+
+        {workspaceTab === 'batch' && (
+          <CaseBatchWorkspace
+            caseId={caseId}
+            caseStatus={activeCase.status}
+            onOpenInvestigation={onOpenInvestigation}
+            onCaseUpdated={() => refreshActiveCase(caseId)}
+          />
+        )}
+
+        {workspaceTab === 'graph' && (
+          <CaseEvidenceGraphPanel
+            caseId={caseId}
+            caseStatus={activeCase.status}
+            onOpenInvestigation={onOpenInvestigation}
+          />
+        )}
+
+        {workspaceTab === 'timeline' && (
+          <CaseTimelinePanel
+            caseId={caseId}
+            caseStatus={activeCase.status}
+            onOpenInvestigation={onOpenInvestigation}
+          />
+        )}
+
+        {workspaceTab === 'compare' && (
+          <CaseComparisonPanel
+            caseId={caseId}
+            caseStatus={activeCase.status}
+            investigations={activeCase.investigations || []}
+          />
+        )}
+
+        {workspaceTab === 'export' && (
+          <CasePackageExportPanel
+            caseId={caseId}
+            caseTitle={activeCase.title}
+            caseStatus={activeCase.status}
+            investigationCount={activeCase.investigations?.length || 0}
+          />
+        )}
+
+        {workspaceTab === 'overview' && (
         <div className="case-detail-grid">
           <section className="panel case-box">
             <div className="section-heading">
@@ -428,6 +510,7 @@ export default function CasesView({ onOpenInvestigation, user }) {
             </section>
           </aside>
         </div>
+        )}
       </div>
     );
   }

@@ -13,6 +13,7 @@ from app.core.security import utc_now
 from app.db.mongodb import DB_EXCEPTIONS, mongodb, raise_db_unavailable
 from app.models.batch import BatchStatusResponse
 from app.models.graph import CaseEvidenceGraphResponse
+from app.models.timeline import CaseTimelineResponse, TimestampAuthority
 from app.models.case import (
     CaseCreateRequest,
     CaseDetail,
@@ -24,6 +25,7 @@ from app.models.security import UserPublic
 from app.routers.auth import get_current_user
 from app.services.audit_logger import record_audit_event
 from app.services.batch_service import list_case_batches
+from app.services.case_timeline import build_case_timeline
 from app.services.evidence_graph import build_case_evidence_graph
 from app.services.evidence_package import cleanup_temp_file, export_case_evidence_package
 from app.services.pagination import (
@@ -725,6 +727,18 @@ async def get_case_evidence_graph(
     """Derive an explainable, bounded, owner-scoped Evidence Graph for an active case on demand."""
     db = await mongodb.require_db()
     return await build_case_evidence_graph(db, case_id, user=user, request=request)
+
+
+@router.get("/{case_id}/timeline", response_model=CaseTimelineResponse)
+async def get_case_timeline(
+    case_id: str,
+    request: Request,
+    authority: TimestampAuthority | None = None,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Derive an explainable, bounded, owner-scoped Forensic Timeline for an active case on demand."""
+    db = await mongodb.require_db()
+    return await build_case_timeline(db, case_id, user=user, request=request, authority=authority)
 
 
 @router.post("/{case_id}/export-package")

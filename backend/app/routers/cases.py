@@ -6,6 +6,8 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 
 from app.core.security import utc_now
 from app.db.mongodb import DB_EXCEPTIONS, mongodb, raise_db_unavailable
@@ -23,6 +25,7 @@ from app.routers.auth import get_current_user
 from app.services.audit_logger import record_audit_event
 from app.services.batch_service import list_case_batches
 from app.services.evidence_graph import build_case_evidence_graph
+from app.services.evidence_package import cleanup_temp_file, export_case_evidence_package
 from app.services.pagination import (
     apply_keyset_filter,
     build_descending_keyset_clause,
@@ -722,3 +725,26 @@ async def get_case_evidence_graph(
     """Derive an explainable, bounded, owner-scoped Evidence Graph for an active case on demand."""
     db = await mongodb.require_db()
     return await build_case_evidence_graph(db, case_id, user=user, request=request)
+
+
+@router.post("/{case_id}/export-package")
+async def export_case_package(
+    case_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Export an active, owned case and its vault-verified evidence as a portable Level 1 ZIP package."""
+    db = await mongodb.require_db()
+    exported = await export_case_evidence_package(db, case_id, user=user, request=request)
+    return FileResponse(
+        path=exported.temp_path,
+        media_type="application/zip",
+        filename=exported.download_filename,
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-VeriShade-Package-Id": exported.package_id,
+            "X-VeriShade-Manifest-SHA256": exported.manifest_sha256,
+        },
+        background=BackgroundTask(cleanup_temp_file, exported.temp_path),
+    )

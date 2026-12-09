@@ -367,6 +367,218 @@ async def reserve_active_job_slot(
     )
 
 
+async def reserve_active_job_slots(
+    db: Any,
+    owner_id: str,
+    max_active: int,
+    slot_ids: list[str],
+    *,
+    reservation_lease_seconds: int = RESERVATION_LEASE_SECONDS,
+) -> list[str]:
+    """Atomically reserve `K` uniquely identified slots in `user_job_quotas` (Stage 8.1).
+
+    Standalone MongoDB 7 safe (zero multi-document transactions):
+    - Uses single-document atomic `find_one_and_update` with `$expr` capacity guard:
+      `len(slots) + K <= max_active`, plus `"slots.slot_id": {"$nin": slot_ids}`.
+    - All `K` slots are pushed together via `$push: {"slots": {"$each": [...]}}` in
+      `"reserved"` state with a 60s `reservation_expires_at` lease.
+    - Reuses `_reconcile_expired_reservations()` and stale-active reconciliation on full quota.
+    """
+    if not slot_ids:
+        return []
+    unique_ids = list(dict.fromkeys(slot_ids))
+    k = len(unique_ids)
+    if k != len(slot_ids):
+        raise ValueError("slot_ids must be unique")
+    if max_active < k:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"Batch requires {k} active job slots, exceeding maximum {max_active} concurrent jobs."
+            ),
+        )
+
+    now = datetime.now(timezone.utc)
+    lease_expires_at = now + timedelta(seconds=max(1, int(reservation_lease_seconds)))
+    quotas = db.user_job_quotas
+
+    slot_filter: dict[str, Any] = {
+        "_id": owner_id,
+        "$expr": {
+            "$lte": [
+                {"$add": [{"$size": {"$ifNull": ["$slots", []]}}, k]},
+                max_active,
+            ]
+        },
+        "slots.slot_id": {"$nin": unique_ids},
+    }
+    slot_entries = [
+        {
+            "slot_id": sid,
+            "state": "reserved",
+            "reserved_at": now,
+            "reservation_expires_at": lease_expires_at,
+        }
+        for sid in unique_ids
+    ]
+    slot_push = {
+        "$push": {"slots": {"$each": slot_entries}},
+        "$set": {"updated_at": now},
+    }
+
+    try:
+        try:
+            await quotas.update_one(
+                {"_id": owner_id},
+                {"$setOnInsert": {"slots": [], "updated_at": now}},
+                upsert=True,
+            )
+        except DuplicateKeyError:
+            pass
+
+        await _reconcile_expired_reservations(db, owner_id, now)
+
+        reserved = await quotas.find_one_and_update(
+            slot_filter,
+            slot_push,
+            return_document=ReturnDocument.AFTER,
+        )
+        if reserved is not None:
+            return unique_ids
+
+        # Quota appears full: safely reconcile ONLY stale `state="active"` slots.
+        quota_doc = await quotas.find_one({"_id": owner_id})
+        slots = quota_doc.get("slots") if isinstance(quota_doc, dict) else []
+        active_slot_ids = [
+            s["slot_id"]
+            for s in (slots or [])
+            if isinstance(s, dict)
+            and s.get("state") == "active"
+            and isinstance(s.get("slot_id"), str)
+        ]
+        if active_slot_ids:
+            live_docs = await db.forensic_jobs.find(
+                {
+                    "_id": {"$in": active_slot_ids},
+                    "owner_id": owner_id,
+                    "status": {"$in": list(ACTIVE_JOB_STATUSES)},
+                },
+                {"_id": 1},
+            ).to_list(length=len(active_slot_ids))
+            live_ids = {str(doc["_id"]) for doc in live_docs}
+            stale_active_ids = [sid for sid in active_slot_ids if sid not in live_ids]
+            if stale_active_ids:
+                await quotas.update_one(
+                    {"_id": owner_id},
+                    {
+                        "$pull": {
+                            "slots": {
+                                "slot_id": {"$in": stale_active_ids},
+                                "state": "active",
+                            }
+                        },
+                        "$set": {"updated_at": now},
+                    },
+                )
+                reserved = await quotas.find_one_and_update(
+                    slot_filter,
+                    slot_push,
+                    return_document=ReturnDocument.AFTER,
+                )
+                if reserved is not None:
+                    return unique_ids
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
+
+    raise HTTPException(
+        status_code=429,
+        detail=(
+            f"Active background job limit reached (maximum {max_active} concurrent jobs; "
+            f"batch requires {k} slots). Wait for existing jobs to finish or cancel queued jobs."
+        ),
+    )
+
+
+async def plant_reservation_tombstone(
+    db: Any,
+    owner_id: str,
+    slot_id: str,
+    now: datetime | None = None,
+) -> str:
+    """Safely plant a permanent `_id` tombstone for an uninserted `slot_id` before releasing quota.
+
+    Returns one of:
+    - `"tombstoned"`: permanent tombstone inserted (or already present); safe to release slot.
+    - `"active_job"`: nonterminal job already exists in `forensic_jobs`; slot must be promoted to active.
+    - `"terminal_job"`: terminal job already exists; safe to release slot.
+    - `"uncertain"`: unrecognized state or cross-owner collision; caller must fail closed and keep slot.
+    """
+    ts = now or datetime.now(timezone.utc)
+    tombstone_doc = {
+        "_id": slot_id,
+        "record_type": RESERVATION_TOMBSTONE_STATUS,
+        "owner_id": owner_id,
+        "status": RESERVATION_TOMBSTONE_STATUS,
+        "stage": "cancelled",
+        "staging_ref": None,
+        "created_at": ts,
+        "updated_at": ts,
+        "completed_at": ts,
+        "expires_at": None,
+    }
+    try:
+        await db.forensic_jobs.insert_one(tombstone_doc)
+        return "tombstoned"
+    except DuplicateKeyError:
+        existing = await db.forensic_jobs.find_one(
+            {"_id": slot_id, "owner_id": owner_id},
+            {"_id": 1, "owner_id": 1, "status": 1, "record_type": 1},
+        )
+        if existing is None:
+            return "uncertain"
+        if _is_tombstone_doc(existing):
+            return "tombstoned"
+        if existing.get("status") in ACTIVE_JOB_STATUSES:
+            return "active_job"
+        if existing.get("status") in TERMINAL_JOB_STATUSES:
+            return "terminal_job"
+        return "uncertain"
+
+
+async def release_inflight_job_slots(
+    db: Any,
+    owner_id: str,
+    slot_ids: list[str],
+) -> None:
+    """Idempotently release ONLY in-flight (`reserved`/`committing`) slots; never touches `active` slots."""
+    quotas = getattr(db, "user_job_quotas", None)
+    if quotas is None or not slot_ids:
+        return
+    try:
+        await quotas.update_one(
+            {"_id": owner_id},
+            {
+                "$pull": {
+                    "slots": {
+                        "slot_id": {"$in": list(slot_ids)},
+                        "state": {"$in": list(_INFLIGHT_SLOT_STATES)},
+                    }
+                },
+                "$set": {"updated_at": datetime.now(timezone.utc)},
+            },
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to release in-flight batch quota slots (%s)",
+            type(exc).__name__,
+            extra={
+                "event": "jobs.batch_quota_release_warning",
+                "actor_id": owner_id,
+                "error_type": type(exc).__name__,
+            },
+        )
+
+
 async def fence_and_begin_commit_slot(
     db: Any,
     owner_id: str,

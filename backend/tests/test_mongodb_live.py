@@ -1081,6 +1081,133 @@ class LiveInfrastructureIntegrationTests(unittest.TestCase):
 
         asyncio.run(_verify_80())
 
+    def test_live_mongodb_stage8_1_batch_orchestration_and_indexes(self):
+        """Live standalone MongoDB 7 verification of Stage 8.1 indexes, atomic K-slot quota, idempotency, and reconciliation."""
+        require_live_mongo = os.getenv("VERISHADE_REQUIRE_LIVE_MONGO", "").lower() in {"1", "true", "yes"}
+        test_db_name = f"verishade_live_81_{uuid.uuid4().hex[:10]}"
+
+        async def _probe_mongo() -> bool:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            probe_client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=800, connectTimeoutMS=800)
+            try:
+                res = await probe_client.admin.command("ping")
+                return bool(res.get("ok", 0))
+            except Exception:
+                return False
+            finally:
+                probe_client.close()
+
+        if not asyncio.run(_probe_mongo()):
+            if require_live_mongo:
+                self.fail("VERISHADE_REQUIRE_LIVE_MONGO=1 is set, but MongoDB is not reachable.")
+            self.skipTest("Live MongoDB service is not running locally; skipping live Stage 8.1 batch verification.")
+
+        from datetime import datetime, timedelta, timezone
+        from fastapi import HTTPException
+        from motor.motor_asyncio import AsyncIOMotorClient
+        from pymongo.errors import DuplicateKeyError
+        from app.db.indexes import ensure_security_indexes
+        from app.services.batch_service import (
+            BATCH_RECONCILE_THRESHOLD_SECONDS,
+            reconcile_stale_committing_batches,
+        )
+        from app.services.job_service import (
+            RESERVATION_TOMBSTONE_STATUS,
+            reserve_active_job_slots,
+        )
+
+        async def _verify_81() -> None:
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=3000, tz_aware=True)
+            db = client[test_db_name]
+            try:
+                self.assertTrue(await ensure_security_indexes(db))
+                batch_idx = await db.case_batches.index_information()
+                job_idx = await db.forensic_jobs.index_information()
+                self.assertIn("uq_case_batches_owner_idempotency", batch_idx)
+                self.assertIn("ix_case_batches_owner_case_created", batch_idx)
+                self.assertIn("ix_case_batches_committing_created", batch_idx)
+                self.assertIn("ix_jobs_owner_batch_created", job_idx)
+
+                # 1. Verify standalone atomic K-slot reservation under concurrency (zero transactions)
+                r1, r2 = await asyncio.gather(
+                    reserve_active_job_slots(db, "owner-81", 4, ["s1", "s2", "s3"]),
+                    reserve_active_job_slots(db, "owner-81", 4, ["s4", "s5", "s6"]),
+                    return_exceptions=True,
+                )
+                ok_res = [r for r in (r1, r2) if isinstance(r, list)]
+                err_res = [r for r in (r1, r2) if isinstance(r, HTTPException)]
+                self.assertEqual(len(ok_res), 1)
+                self.assertEqual(len(err_res), 1)
+                self.assertEqual(err_res[0].status_code, 429)
+
+                # 2. Verify unique owner-scoped idempotency index on case_batches
+                now = datetime.now(timezone.utc)
+                await db.case_batches.insert_one({
+                    "_id": "batch-1",
+                    "owner_id": "owner-81",
+                    "case_id": "case-1",
+                    "idempotency_key": "live-idem-key-1",
+                    "status": "active",
+                    "created_at": now,
+                    "updated_at": now,
+                })
+                with self.assertRaises(DuplicateKeyError):
+                    await db.case_batches.insert_one({
+                        "_id": "batch-2",
+                        "owner_id": "owner-81",
+                        "case_id": "case-1",
+                        "idempotency_key": "live-idem-key-1",
+                        "status": "active",
+                        "created_at": now,
+                        "updated_at": now,
+                    })
+
+                # 3. Verify live stale committing batch reconciliation (promotes live, tombstones missing)
+                stale_ts = now - timedelta(seconds=BATCH_RECONCILE_THRESHOLD_SECONDS + 10)
+                await db.user_job_quotas.update_one(
+                    {"_id": "owner-rec"},
+                    {"$set": {
+                        "slots": [
+                            {"slot_id": "live-j1", "state": "committing", "reserved_at": stale_ts, "reservation_expires_at": now - timedelta(seconds=1)},
+                            {"slot_id": "live-j2", "state": "reserved", "reserved_at": stale_ts, "reservation_expires_at": now - timedelta(seconds=1)},
+                        ],
+                        "updated_at": stale_ts,
+                    }},
+                    upsert=True,
+                )
+                await db.forensic_jobs.insert_one({
+                    "_id": "live-j1", "owner_id": "owner-rec", "batch_id": "batch-stale", "status": "queued", "stage": "queued", "created_at": stale_ts,
+                })
+                await db.case_batches.insert_one({
+                    "_id": "batch-stale",
+                    "owner_id": "owner-rec",
+                    "case_id": None,
+                    "status": "committing",
+                    "expected_job_ids": ["live-j1", "live-j2"],
+                    "expected_items": [{"job_id": "live-j1", "filename": "a.png"}, {"job_id": "live-j2", "filename": "b.png"}],
+                    "rejected_files": [],
+                    "created_at": stale_ts,
+                    "updated_at": stale_ts,
+                })
+                rec = await reconcile_stale_committing_batches(db, owner_id="owner-rec", now=now)
+                self.assertEqual(rec["reconciled_batches"], 1)
+                self.assertEqual(rec["promoted_active"], 1)
+                self.assertEqual(rec["tombstoned"], 1)
+                tomb = await db.forensic_jobs.find_one({"_id": "live-j2"})
+                self.assertEqual(tomb["status"], RESERVATION_TOMBSTONE_STATUS)
+                qdoc = await db.user_job_quotas.find_one({"_id": "owner-rec"})
+                self.assertEqual(len(qdoc["slots"]), 1)
+                self.assertEqual(qdoc["slots"][0]["slot_id"], "live-j1")
+                self.assertEqual(qdoc["slots"][0]["state"], "active")
+            finally:
+                await client.drop_database(test_db_name)
+                client.close()
+
+        asyncio.run(_verify_81())
+
 
 if __name__ == "__main__":
     unittest.main()

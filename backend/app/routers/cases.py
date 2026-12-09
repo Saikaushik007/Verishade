@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from app.core.security import utc_now
 from app.db.mongodb import DB_EXCEPTIONS, mongodb, raise_db_unavailable
+from app.models.batch import BatchStatusResponse
 from app.models.case import (
     CaseCreateRequest,
     CaseDetail,
@@ -19,6 +20,7 @@ from app.models.case import (
 from app.models.security import UserPublic
 from app.routers.auth import get_current_user
 from app.services.audit_logger import record_audit_event
+from app.services.batch_service import list_case_batches
 from app.services.pagination import (
     apply_keyset_filter,
     build_descending_keyset_clause,
@@ -669,11 +671,16 @@ async def delete_case(
     )
     db = await mongodb.require_db()
     try:
-        # Unlink associated investigations rather than silently deleting evidence records.
+        # Unlink associated investigations and batches rather than silently deleting evidence records.
         await db.analyses.update_many(
             {"owner_id": user.id, "case_id": case_id},
             {"$set": {"case_id": None}},
         )
+        if getattr(db, "case_batches", None) is not None:
+            await db.case_batches.update_many(
+                {"owner_id": user.id, "case_id": case_id},
+                {"$set": {"case_id": None}},
+            )
         del_res = await db.cases.delete_one({"_id": case_id, "owner_id": user.id})
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
@@ -690,3 +697,15 @@ async def delete_case(
         require_acknowledged=True,
     )
     return {"id": case_id, "state": "deleted"}
+
+
+@router.get("/{case_id}/batches", response_model=list[BatchStatusResponse])
+async def get_case_batches(
+    case_id: str,
+    request: Request,
+    limit: int = 20,
+    user: UserPublic = Depends(get_current_user),
+):
+    """List bounded, deterministically ordered investigation batches attached to an owned case."""
+    db = await mongodb.require_db()
+    return await list_case_batches(db, case_id, user=user, request=request, limit=limit)

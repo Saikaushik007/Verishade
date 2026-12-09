@@ -68,3 +68,30 @@ Measured across the `5` adversarial authentic controls (`mixed_texture`, `period
 | `copy_move` | 3 | 5 | `0.6000` | **Disabled (`false`)** | `0.0` |
 
 **Scientific Finding:** `copy_move` triggered false positives on `3/5` authentic hard negatives (`mixed_texture`, `periodic_grid`, `high_contrast_edges`), quantitatively confirming why `VERISHADE_ANALYZER_COPY_MOVE_ENABLED` must remain `false` by default and why all three experimental analyzers must remain strictly isolated at `score_impact = 0.0`.
+
+
+---
+
+## 4. Stage 9.1 — Reproducible Statistical Benchmarking & Dataset Governance
+
+Reproduce:
+
+```bash
+PYTHONPATH=backend python backend/benchmarks/statistical_benchmark.py --markdown
+PYTHONPATH=backend python backend/benchmarks/statistical_benchmark.py --compare baseline.json candidate.json
+```
+
+### Measured Evaluation Split (`exp_d02af7a67fd02b59`, `seed = 2026091`, `evaluation_status = exploratory_synthetic`)
+- **Dataset Manifest SHA-256:** `6c2335673b8f950f0c7747c28455662de822b3c16906ef7b571b4ea37e640793`
+- **Splits:** Disjoint `calibration` (`n = 21`) and `evaluation` (`n = 21`), `leakage_free = True`, `independent_external_samples = 0` (no copyrighted external corpus bundled).
+
+| Analyzer | TPR (95% Wilson CI) | FPR (95% Wilson CI) | Hard-Neg FPR | Specificity | F1 | Score Impact |
+|---|---|---|---|---|---:|---:|
+| `ela_core_jpeg` | `1.0 [0.6756, 1.0]` | `0.0 [0.0, 0.2281]` | `0.0000` | `1.0000` | `1.0000` | `-0.08` |
+| `noise_residual` | `1.0 [0.6756, 1.0]` | `0.0 [0.0, 0.2281]` | `0.0000` | `1.0000` | `1.0000` | `0.0` |
+| `jpeg_dqt_ghost` | `0.0 [0.0, 0.3244]` | `0.0 [0.0, 0.2281]` | `0.0000` | `1.0000` | `0.0000` | `0.0` |
+| `copy_move` | `0.0 [0.0, 0.3244]` | `0.2308 [0.0818, 0.5026]` | `0.6000` | `0.7692` | `0.0000` | `0.0` |
+
+### pHash Candidate Generation vs Final Classification (`d <= 8`, 24-image synthetic gallery)
+- **Candidate generation:** `1.04 / 24` mean candidates (`95.67%` reduction); `d <= 3` band recall `1.0000` (`5/5`).
+- **Final indexed classification:** `TPR = 0.8333`, `FPR = 0.3333`, `Precision = 0.7143`, `F1 = 0.7692` — demonstrating that structurally similar synthetic scenes can collide in 64-bit DCT pHash even at `d <= 8`, reinforcing that perceptual similarity is never proof of common origin.

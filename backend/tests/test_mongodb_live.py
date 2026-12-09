@@ -1565,6 +1565,176 @@ asyncio.run(run())
 
         asyncio.run(_verify_stage82())
 
+    def test_live_mongodb_stage8_3_portable_package_export_and_offline_verify(self):
+        """Live standalone MongoDB 7 verification of Stage 8.3 Portable Package export, isolation, vault integrity, and offline CLI verification."""
+        require_live_mongo = os.getenv("VERISHADE_REQUIRE_LIVE_MONGO", "").lower() in {"1", "true", "yes"}
+        test_db_name = f"verishade_live_83_{uuid.uuid4().hex[:10]}"
+
+        async def _probe_mongo() -> bool:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            probe_client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=800, connectTimeoutMS=800)
+            try:
+                res = await probe_client.admin.command("ping")
+                return bool(res.get("ok", 0))
+            except Exception:
+                return False
+            finally:
+                probe_client.close()
+
+        if not asyncio.run(_probe_mongo()):
+            if require_live_mongo:
+                self.fail("VERISHADE_REQUIRE_LIVE_MONGO=1 is set, but MongoDB is not reachable.")
+            self.skipTest("Live MongoDB service is not running locally; skipping Stage 8.3 live package verification.")
+
+        from datetime import datetime, timezone
+        import hashlib
+        import json
+        import subprocess
+        import zipfile
+        from fastapi import HTTPException
+        from starlette.requests import Request as StarletteRequest
+        from app.db.indexes import ensure_security_indexes
+        from app.models.security import UserPublic
+        from app.services.artifact_vault import store_artifact
+        from app.services.evidence_package import cleanup_temp_file, export_case_evidence_package
+
+        verifier_script = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "scripts", "verify_evidence_package.py")
+        )
+
+        async def _verify_stage83(vault_dir: str) -> None:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=2000)
+            db = client[test_db_name]
+            now = datetime.now(timezone.utc)
+            dummy_req = StarletteRequest({"type": "http", "method": "POST", "path": "/api/v1/cases/test/export-package", "headers": []})
+            owner_a = UserPublic(
+                id="owner-83-a",
+                email="owner83a@verishade.test",
+                full_name="Owner 83A",
+                role="analyst",
+                is_active=True,
+                email_verified=True,
+                created_at=now,
+                updated_at=now,
+            )
+            owner_b = UserPublic(
+                id="owner-83-b",
+                email="owner83b@verishade.test",
+                full_name="Owner 83B",
+                role="analyst",
+                is_active=True,
+                email_verified=True,
+                created_at=now,
+                updated_at=now,
+            )
+            prev_vault = os.environ.get("VERISHADE_VAULT_LOCAL_DIR")
+            os.environ["VERISHADE_VAULT_LOCAL_DIR"] = vault_dir
+            exported_path = None
+            try:
+                self.assertTrue(await ensure_security_indexes(db))
+
+                case_a = "case-83-live"
+                case_other = "case-83-other"
+                case_arch = "case-83-archived"
+                await db.cases.insert_many([
+                    {"_id": case_a, "owner_id": owner_a.id, "title": "Live Export Case", "status": "open", "created_at": now, "updated_at": now},
+                    {"_id": case_other, "owner_id": owner_a.id, "title": "Other Case", "status": "open", "created_at": now, "updated_at": now},
+                    {"_id": case_arch, "owner_id": owner_a.id, "title": "Archived", "status": "archived", "created_at": now, "updated_at": now},
+                ])
+
+                preview_bytes = b"\xff\xd8\xff\xe0live-mongo-83-preview\xff\xd9"
+                preview_ref = await store_artifact(preview_bytes, content_type="image/jpeg", artifact_kind="preview")
+
+                await db.analyses.insert_many([
+                    {
+                        "_id": "live-83-owned",
+                        "owner_id": owner_a.id,
+                        "case_id": case_a,
+                        "filename": "photo.jpg",
+                        "file_type": "image/jpeg",
+                        "upload_timestamp": now,
+                        "trust_score": 50.0,
+                        "verdict": "Inconclusive",
+                        "metadata": {"hashes": {"sha256": hashlib.sha256(preview_bytes).hexdigest()}},
+                        "artifacts": {"preview": preview_ref},
+                        "provenance": {"manifest_found": False},
+                        "discovery": {},
+                    },
+                    {
+                        "_id": "live-83-cross-case",
+                        "owner_id": owner_a.id,
+                        "case_id": case_other,
+                        "filename": "other.jpg",
+                        "file_type": "image/jpeg",
+                        "upload_timestamp": now,
+                        "trust_score": 50.0,
+                        "verdict": "Inconclusive",
+                        "metadata": {},
+                        "artifacts": {},
+                    },
+                    {
+                        "_id": "live-83-cross-owner",
+                        "owner_id": owner_b.id,
+                        "case_id": case_a,
+                        "filename": "sneaky.jpg",
+                        "file_type": "image/jpeg",
+                        "upload_timestamp": now,
+                        "trust_score": 50.0,
+                        "verdict": "Inconclusive",
+                        "metadata": {},
+                        "artifacts": {},
+                    },
+                ])
+
+                # Non-owner -> 404; archived -> 400
+                with self.assertRaises(HTTPException) as ctx_b:
+                    await export_case_evidence_package(db, case_a, user=owner_b, request=dummy_req)
+                self.assertEqual(ctx_b.exception.status_code, 404)
+
+                with self.assertRaises(HTTPException) as ctx_arch:
+                    await export_case_evidence_package(db, case_arch, user=owner_a, request=dummy_req)
+                self.assertEqual(ctx_arch.exception.status_code, 400)
+
+                # Export succeeds and passes isolated offline verifier CLI
+                exported = await export_case_evidence_package(db, case_a, user=owner_a, request=dummy_req)
+                exported_path = exported.temp_path
+                self.assertEqual(exported.investigation_count, 1)
+
+                env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+                proc = subprocess.run(
+                    [sys.executable, verifier_script, exported.temp_path, "--json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                ver = json.loads(proc.stdout)
+                self.assertTrue(ver["valid"], ver)
+                self.assertEqual(ver["manifest_sha256"], exported.manifest_sha256)
+
+                with zipfile.ZipFile(exported.temp_path, "r") as zf:
+                    names = set(zf.namelist())
+                    self.assertIn("evidence/live-83-owned/artifacts/preview.jpg", names)
+                    self.assertFalse(any("live-83-cross-case" in n for n in names))
+                    self.assertFalse(any("live-83-cross-owner" in n for n in names))
+            finally:
+                cleanup_temp_file(exported_path)
+                if prev_vault is None:
+                    os.environ.pop("VERISHADE_VAULT_LOCAL_DIR", None)
+                else:
+                    os.environ["VERISHADE_VAULT_LOCAL_DIR"] = prev_vault
+                await client.drop_database(test_db_name)
+                client.close()
+
+        with tempfile.TemporaryDirectory() as vault_tmp:
+            asyncio.run(_verify_stage83(vault_tmp))
+
 
 if __name__ == "__main__":
     unittest.main()

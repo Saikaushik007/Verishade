@@ -465,8 +465,65 @@ def _record_outcome(bucket: dict[str, int], entry: DatasetEntry, flagged: bool) 
             bucket["hn_fp" if flagged else "hn_tn"] += 1
 
 
+COMPARISON_COMPATIBILITY_FIELDS: tuple[str, ...] = (
+    "schema_version",
+    "manifest_sha256",
+    "dataset_id",
+    "evaluation_status",
+)
+
+
+def _is_non_empty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _validate_comparison_compatibility(baseline: Any, candidate: Any) -> None:
+    """Fail closed if two benchmark reports are missing or disagree on compatibility metadata."""
+    structural_issues: list[str] = []
+    if not isinstance(baseline, dict):
+        structural_issues.append("baseline report must be a JSON object")
+    if not isinstance(candidate, dict):
+        structural_issues.append("candidate report must be a JSON object")
+    if structural_issues:
+        raise ValueError("Incompatible benchmark reports: " + "; ".join(structural_issues))
+
+    base_meta = baseline.get("experiment_metadata")
+    cand_meta = candidate.get("experiment_metadata")
+    meta_issues: list[str] = []
+    if not isinstance(base_meta, dict):
+        meta_issues.append("baseline experiment_metadata is missing or malformed")
+    if not isinstance(cand_meta, dict):
+        meta_issues.append("candidate experiment_metadata is missing or malformed")
+    if meta_issues:
+        raise ValueError("Incompatible benchmark reports: " + "; ".join(meta_issues))
+
+    issues: list[str] = []
+    for field in COMPARISON_COMPATIBILITY_FIELDS:
+        base_val = base_meta.get(field)
+        cand_val = cand_meta.get(field)
+        base_ok = _is_non_empty_str(base_val)
+        cand_ok = _is_non_empty_str(cand_val)
+        if not base_ok and not cand_ok:
+            issues.append(
+                f"experiment_metadata.{field} is missing or invalid in both baseline ({base_val!r}) and candidate ({cand_val!r})"
+            )
+        elif not base_ok:
+            issues.append(f"experiment_metadata.{field} is missing or invalid in baseline ({base_val!r})")
+        elif not cand_ok:
+            issues.append(f"experiment_metadata.{field} is missing or invalid in candidate ({cand_val!r})")
+        elif base_val != cand_val:
+            issues.append(
+                f"experiment_metadata.{field} mismatch (baseline={base_val!r}, candidate={cand_val!r})"
+            )
+
+    if issues:
+        raise ValueError("Incompatible benchmark reports: " + "; ".join(issues))
+
+
 def compare_benchmark_runs(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
     """Deterministically compare two Stage 9.1 benchmark reports and flag any FPR regression."""
+    _validate_comparison_compatibility(baseline, candidate)
+
     base_eval = (baseline.get("splits") or {}).get("evaluation") or {}
     cand_eval = (candidate.get("splits") or {}).get("evaluation") or {}
     analyzers = sorted(set(base_eval.keys()) | set(cand_eval.keys()))
@@ -589,8 +646,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.compare:
-        with open(args.compare[0], "r", encoding="utf-8") as f1, open(args.compare[1], "r", encoding="utf-8") as f2:
-            diff = compare_benchmark_runs(json.load(f1), json.load(f2))
+        try:
+            with open(args.compare[0], "r", encoding="utf-8") as f1, open(args.compare[1], "r", encoding="utf-8") as f2:
+                baseline_report = json.load(f1)
+                candidate_report = json.load(f2)
+            diff = compare_benchmark_runs(baseline_report, candidate_report)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            print(f"Error comparing benchmark reports: {exc}", file=sys.stderr)
+            return 1
         print(json.dumps(diff, indent=2))
         return 0
 

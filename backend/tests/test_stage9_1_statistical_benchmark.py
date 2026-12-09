@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
+import json
 import os
 import sys
+import tempfile
 import unittest
 
 BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -20,6 +24,7 @@ from benchmarks.statistical_benchmark import (
     compute_binary_metrics,
     detect_dataset_leakage,
     format_markdown,
+    main as benchmark_cli_main,
     run_statistical_benchmark,
     wilson_ci,
 )
@@ -132,6 +137,171 @@ class TestStage91StatisticalBenchmark(unittest.TestCase):
         md = format_markdown(report)
         self.assertIn("Stage 9.1 Reproducible Statistical Benchmark Report", md)
         self.assertIn("Wilson", md)
+
+
+def _sample_report(**meta_overrides) -> dict:
+    meta = {
+        "experiment_id": "exp_baseline_0001",
+        "schema_version": "9.1.0",
+        "evaluation_status": "exploratory_synthetic",
+        "dataset_id": "verishade-synthetic-v9.1-seed-20260409",
+        "manifest_sha256": "a" * 64,
+    }
+    meta.update(meta_overrides)
+    return {
+        "experiment_metadata": meta,
+        "splits": {
+            "evaluation": {
+                "noise_residual": {
+                    "overall": {
+                        "recall_tpr": 0.75,
+                        "fpr": 0.05,
+                        "specificity_tnr": 0.95,
+                        "precision": 0.9,
+                        "f1": 0.8182,
+                    }
+                }
+            }
+        },
+    }
+
+
+class TestStage91ComparisonCompatibilityGuard(unittest.TestCase):
+    def test_rejects_mismatched_manifest_sha256(self):
+        base = _sample_report()
+        cand = _sample_report(manifest_sha256="b" * 64)
+        with self.assertRaises(ValueError) as ctx:
+            compare_benchmark_runs(base, cand)
+        self.assertIn("manifest_sha256", str(ctx.exception))
+
+    def test_rejects_mismatched_schema_version(self):
+        base = _sample_report()
+        cand = _sample_report(schema_version="9.2.0")
+        with self.assertRaises(ValueError) as ctx:
+            compare_benchmark_runs(base, cand)
+        self.assertIn("schema_version", str(ctx.exception))
+
+    def test_rejects_mismatched_dataset_id(self):
+        base = _sample_report()
+        cand = _sample_report(dataset_id="verishade-external-v1")
+        with self.assertRaises(ValueError) as ctx:
+            compare_benchmark_runs(base, cand)
+        self.assertIn("dataset_id", str(ctx.exception))
+
+    def test_rejects_mismatched_evaluation_status(self):
+        base = _sample_report()
+        cand = _sample_report(evaluation_status="independent_external")
+        with self.assertRaises(ValueError) as ctx:
+            compare_benchmark_runs(base, cand)
+        self.assertIn("evaluation_status", str(ctx.exception))
+
+    def test_reports_all_simultaneous_mismatches_in_single_error(self):
+        base = _sample_report()
+        cand = _sample_report(
+            schema_version="9.2.0",
+            manifest_sha256="f" * 64,
+            dataset_id="other-dataset",
+            evaluation_status="independent_external",
+        )
+        with self.assertRaises(ValueError) as ctx:
+            compare_benchmark_runs(base, cand)
+        msg = str(ctx.exception)
+        for field in ("schema_version", "manifest_sha256", "dataset_id", "evaluation_status"):
+            self.assertIn(field, msg)
+
+    def test_fails_closed_on_missing_or_malformed_metadata(self):
+        base = _sample_report()
+
+        # Non-dict top-level report
+        with self.assertRaises(ValueError):
+            compare_benchmark_runs([], base)  # type: ignore[arg-type]
+
+        # Missing or non-dict experiment_metadata
+        no_meta = copy.deepcopy(base)
+        del no_meta["experiment_metadata"]
+        with self.assertRaises(ValueError) as ctx:
+            compare_benchmark_runs(no_meta, base)
+        self.assertIn("experiment_metadata", str(ctx.exception))
+
+        bad_meta = copy.deepcopy(base)
+        bad_meta["experiment_metadata"] = "not-a-dict"
+        with self.assertRaises(ValueError) as ctx:
+            compare_benchmark_runs(base, bad_meta)
+        self.assertIn("experiment_metadata", str(ctx.exception))
+
+        # Both reports missing the same required field must NOT match via None == None
+        missing_both_a = _sample_report()
+        missing_both_b = _sample_report()
+        del missing_both_a["experiment_metadata"]["manifest_sha256"]
+        del missing_both_b["experiment_metadata"]["manifest_sha256"]
+        with self.assertRaises(ValueError) as ctx:
+            compare_benchmark_runs(missing_both_a, missing_both_b)
+        self.assertIn("manifest_sha256", str(ctx.exception))
+
+        # Empty/whitespace string must fail closed
+        blank_cand = _sample_report(dataset_id="   ")
+        with self.assertRaises(ValueError) as ctx:
+            compare_benchmark_runs(base, blank_cand)
+        self.assertIn("dataset_id", str(ctx.exception))
+
+    def test_compatible_reports_produce_deterministic_deltas(self):
+        base = _sample_report(experiment_id="exp_base")
+        cand = _sample_report(experiment_id="exp_cand")
+        cand["splits"]["evaluation"]["noise_residual"]["overall"]["recall_tpr"] = 0.85
+        cand["splits"]["evaluation"]["noise_residual"]["overall"]["fpr"] = 0.02
+
+        diff1 = compare_benchmark_runs(base, cand)
+        diff2 = compare_benchmark_runs(base, cand)
+        self.assertEqual(diff1, diff2)
+        self.assertEqual(diff1["baseline_experiment_id"], "exp_base")
+        self.assertEqual(diff1["candidate_experiment_id"], "exp_cand")
+        self.assertFalse(diff1["fpr_regression_detected"])
+        self.assertEqual(diff1["analyzer_deltas"]["noise_residual"]["delta_recall_tpr"], 0.1)
+        self.assertEqual(diff1["analyzer_deltas"]["noise_residual"]["delta_fpr"], -0.03)
+
+    def test_cli_compare_exits_nonzero_without_partial_output_on_incompatibility(self):
+        base = _sample_report(experiment_id="exp_base")
+        incompat = _sample_report(
+            experiment_id="exp_other",
+            manifest_sha256="c" * 64,
+            dataset_id="different-dataset",
+        )
+        compat = _sample_report(experiment_id="exp_compat")
+        compat["splits"]["evaluation"]["noise_residual"]["overall"]["fpr"] = 0.10
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base_path = os.path.join(tmpdir, "base.json")
+            incompat_path = os.path.join(tmpdir, "incompat.json")
+            compat_path = os.path.join(tmpdir, "compat.json")
+            for path, payload in (
+                (base_path, base),
+                (incompat_path, incompat),
+                (compat_path, compat),
+            ):
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh)
+
+            # Incompatible -> exit code 1, empty stdout, clear stderr naming mismatched fields
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                rc = benchmark_cli_main(["--compare", base_path, incompat_path])
+            self.assertEqual(rc, 1)
+            self.assertEqual(stdout_buf.getvalue(), "")
+            err = stderr_buf.getvalue()
+            self.assertIn("manifest_sha256", err)
+            self.assertIn("dataset_id", err)
+
+            # Compatible -> exit code 0, valid JSON on stdout, empty stderr
+            stdout_ok = io.StringIO()
+            stderr_ok = io.StringIO()
+            with contextlib.redirect_stdout(stdout_ok), contextlib.redirect_stderr(stderr_ok):
+                rc_ok = benchmark_cli_main(["--compare", base_path, compat_path])
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(stderr_ok.getvalue(), "")
+            parsed = json.loads(stdout_ok.getvalue())
+            self.assertTrue(parsed["fpr_regression_detected"])
+            self.assertEqual(parsed["analyzer_deltas"]["noise_residual"]["delta_fpr"], 0.05)
 
 
 if __name__ == "__main__":

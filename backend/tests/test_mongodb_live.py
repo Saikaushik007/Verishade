@@ -1435,6 +1435,8 @@ asyncio.run(run())
                 role="analyst",
                 is_active=True,
                 email_verified=True,
+                created_at=now,
+                updated_at=now,
             )
             owner_b = UserPublic(
                 id="owner-82-b",
@@ -1443,6 +1445,8 @@ asyncio.run(run())
                 role="analyst",
                 is_active=True,
                 email_verified=True,
+                created_at=now,
+                updated_at=now,
             )
             try:
                 self.assertTrue(await ensure_security_indexes(db))

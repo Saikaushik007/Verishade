@@ -1208,6 +1208,183 @@ class LiveInfrastructureIntegrationTests(unittest.TestCase):
 
         asyncio.run(_verify_81())
 
+    def test_live_mongodb_stage8_1_true_process_crash_recovery(self):
+        """Live standalone MongoDB 7 test proving recovery across all 5 boundaries after abrupt os._exit(137)."""
+        require_live_mongo = os.getenv("VERISHADE_REQUIRE_LIVE_MONGO", "").lower() in {"1", "true", "yes"}
+        test_db_name = f"verishade_live_81_crash_{uuid.uuid4().hex[:10]}"
+
+        async def _probe_mongo() -> bool:
+            from motor.motor_asyncio import AsyncIOMotorClient
+
+            mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+            probe_client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=800, connectTimeoutMS=800)
+            try:
+                res = await probe_client.admin.command("ping")
+                return bool(res.get("ok", 0))
+            except Exception:
+                return False
+            finally:
+                probe_client.close()
+
+        if not asyncio.run(_probe_mongo()):
+            if require_live_mongo:
+                self.fail("VERISHADE_REQUIRE_LIVE_MONGO=1 is set, but MongoDB is not reachable.")
+            self.skipTest("Live MongoDB service is not running locally; skipping live process-crash recovery test.")
+
+        import subprocess
+        import sys
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        from motor.motor_asyncio import AsyncIOMotorClient
+        from app.db.indexes import ensure_security_indexes
+        from app.services.job_service import RESERVATION_TOMBSTONE_STATUS
+        from app.worker import ForensicWorkerRunner
+
+        mongo_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+        backend_dir = str(Path(__file__).resolve().parents[1])
+
+        child_script = """
+import asyncio, os, sys
+from datetime import datetime, timezone
+from motor.motor_asyncio import AsyncIOMotorClient
+from app.services.job_service import (
+    activate_job_slot,
+    fence_and_begin_commit_slot,
+    reserve_active_job_slots,
+)
+
+async def run():
+    mongo_url, db_name, boundary = sys.argv[1], sys.argv[2], sys.argv[3]
+    client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=3000, tz_aware=True)
+    db = client[db_name]
+    now = datetime.now(timezone.utc)
+    owner = f"owner-{boundary}"
+    s1, s2 = f"{boundary}-j1", f"{boundary}-j2"
+    batch_id = f"batch-{boundary}"
+
+    await reserve_active_job_slots(db, owner, 5, [s1, s2])
+    if boundary == "b1_after_quota":
+        os._exit(137)
+
+    await db.case_batches.insert_one({
+        "_id": batch_id,
+        "schema_version": 1,
+        "owner_id": owner,
+        "case_id": None,
+        "status": "committing",
+        "reservation_state": "reserved",
+        "expected_job_ids": [s1, s2],
+        "expected_items": [{"job_id": s1, "filename": "a.png"}, {"job_id": s2, "filename": "b.png"}],
+        "rejected_files": [],
+        "created_at": now,
+        "updated_at": now,
+    })
+    if boundary == "b2_after_batch_insert":
+        os._exit(137)
+
+    await fence_and_begin_commit_slot(db, owner, s1)
+    await db.forensic_jobs.insert_one({
+        "_id": s1, "owner_id": owner, "batch_id": batch_id,
+        "status": "queued", "stage": "queued", "filename": "a.png", "created_at": now,
+    })
+    if boundary == "b3_partial_job_insert":
+        await activate_job_slot(db, owner, s1)
+        os._exit(137)
+
+    await fence_and_begin_commit_slot(db, owner, s2)
+    await db.forensic_jobs.insert_one({
+        "_id": s2, "owner_id": owner, "batch_id": batch_id,
+        "status": "queued", "stage": "queued", "filename": "b.png", "created_at": now,
+    })
+    if boundary == "b4_all_jobs_before_promo":
+        os._exit(137)
+
+    await activate_job_slot(db, owner, s1)
+    if boundary == "b5_partial_promo":
+        os._exit(137)
+
+asyncio.run(run())
+"""
+
+        async def _verify_crash_recovery() -> None:
+            client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=3000, tz_aware=True)
+            db = client[test_db_name]
+            try:
+                self.assertTrue(await ensure_security_indexes(db))
+
+                boundaries = [
+                    "b1_after_quota",
+                    "b2_after_batch_insert",
+                    "b3_partial_job_insert",
+                    "b4_all_jobs_before_promo",
+                    "b5_partial_promo",
+                ]
+                env = dict(os.environ)
+                env["PYTHONPATH"] = backend_dir
+
+                # Spawn a separate OS process for each boundary and terminate abruptly with os._exit(137)
+                for b in boundaries:
+                    proc = subprocess.run(
+                        [sys.executable, "-c", child_script, mongo_url, test_db_name, b],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 137, f"Boundary {b} stderr={proc.stderr}")
+
+                # Fresh worker instance runs periodic reconciliation after 60s threshold (ZERO user polling)
+                future_now = datetime.now(timezone.utc) + timedelta(seconds=65)
+                runner_a = ForensicWorkerRunner(db=db, worker_id="w-fresh-a", concurrency=1)
+                runner_b = ForensicWorkerRunner(db=db, worker_id="w-fresh-b", concurrency=1)
+                await asyncio.gather(
+                    runner_a.run_periodic_batch_reconciliation(now=future_now, force=True),
+                    runner_b.run_periodic_batch_reconciliation(now=future_now, force=True),
+                )
+
+                # B1: crashed after quota reserve (no batch doc) -> both slots tombstoned & released
+                q1 = await db.user_job_quotas.find_one({"_id": "owner-b1_after_quota"})
+                self.assertEqual(len(q1["slots"]), 0)
+                for sid in ("b1_after_quota-j1", "b1_after_quota-j2"):
+                    self.assertEqual((await db.forensic_jobs.find_one({"_id": sid}))["status"], RESERVATION_TOMBSTONE_STATUS)
+
+                # B2: crashed after batch insert (0 jobs) -> batch reconciled, both slots tombstoned & released
+                self.assertEqual((await db.case_batches.find_one({"_id": "batch-b2_after_batch_insert"}))["status"], "reconciled")
+                self.assertEqual(len((await db.user_job_quotas.find_one({"_id": "owner-b2_after_batch_insert"}))["slots"]), 0)
+                for sid in ("b2_after_batch_insert-j1", "b2_after_batch_insert-j2"):
+                    self.assertEqual((await db.forensic_jobs.find_one({"_id": sid}))["status"], RESERVATION_TOMBSTONE_STATUS)
+
+                # B3: partial job insert (j1 active, j2 missing) -> j1 kept active, j2 tombstoned & released
+                self.assertEqual((await db.case_batches.find_one({"_id": "batch-b3_partial_job_insert"}))["status"], "reconciled")
+                q3 = await db.user_job_quotas.find_one({"_id": "owner-b3_partial_job_insert"})
+                self.assertEqual([(s["slot_id"], s["state"]) for s in q3["slots"]], [("b3_partial_job_insert-j1", "active")])
+                self.assertEqual((await db.forensic_jobs.find_one({"_id": "b3_partial_job_insert-j2"}))["status"], RESERVATION_TOMBSTONE_STATUS)
+
+                # B4: all jobs inserted before promotion -> BOTH promoted to active (never released!)
+                self.assertEqual((await db.case_batches.find_one({"_id": "batch-b4_all_jobs_before_promo"}))["status"], "reconciled")
+                q4 = await db.user_job_quotas.find_one({"_id": "owner-b4_all_jobs_before_promo"})
+                self.assertEqual(sorted((s["slot_id"], s["state"]) for s in q4["slots"]), [
+                    ("b4_all_jobs_before_promo-j1", "active"),
+                    ("b4_all_jobs_before_promo-j2", "active"),
+                ])
+
+                # B5: partial promotion (j1 active, j2 committing) -> BOTH active (never released!)
+                self.assertEqual((await db.case_batches.find_one({"_id": "batch-b5_partial_promo"}))["status"], "reconciled")
+                q5 = await db.user_job_quotas.find_one({"_id": "owner-b5_partial_promo"})
+                self.assertEqual(sorted((s["slot_id"], s["state"]) for s in q5["slots"]), [
+                    ("b5_partial_promo-j1", "active"),
+                    ("b5_partial_promo-j2", "active"),
+                ])
+
+                # Repeated sweep is 100% idempotent
+                again = await runner_a.run_periodic_batch_reconciliation(now=future_now, force=True)
+                self.assertEqual(again["reconciled_batches"], 0)
+            finally:
+                await client.drop_database(test_db_name)
+                client.close()
+
+        asyncio.run(_verify_crash_recovery())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -240,6 +240,39 @@ async def _reconcile_expired_reservations(
         )
 
 
+async def reconcile_expired_quota_reservations_sweep(
+    db: Any,
+    *,
+    now: datetime | None = None,
+    limit: int = 50,
+) -> dict[str, int]:
+    """Bounded periodic sweeper that reconciles expired in-flight quota slots across owners.
+
+    Ensures that even if an API process crashes abruptly after `reserve_active_job_slots`
+    and before creating a `case_batches` or `forensic_jobs` document (with zero subsequent
+    user activity), expired `reserved`/`committing` slots are safely tombstoned and released.
+    """
+    quotas = getattr(db, "user_job_quotas", None)
+    if quotas is None:
+        return {"owners_checked": 0}
+    ts = now or datetime.now(timezone.utc)
+    docs = (
+        await quotas.find(
+            {"slots.state": {"$in": list(_INFLIGHT_SLOT_STATES)}},
+            {"_id": 1},
+        )
+        .limit(max(1, int(limit)))
+        .to_list(length=max(1, int(limit)))
+    )
+    checked = 0
+    for doc in docs:
+        owner_id = doc.get("_id")
+        if isinstance(owner_id, str) and owner_id:
+            await _reconcile_expired_reservations(db, owner_id, ts)
+            checked += 1
+    return {"owners_checked": checked}
+
+
 async def reserve_active_job_slot(
     db: Any,
     owner_id: str,

@@ -572,6 +572,87 @@ class Stage81BatchOrchestrationTests(unittest.TestCase):
             unlinked = asyncio.run(self.db.case_batches.find_one({"_id": batch_id}))
             self.assertIsNone(unlinked["case_id"])
 
+    def test_abandoned_batch_and_orphaned_quota_recovered_by_worker_without_user_polling(self):
+        from app.worker import ForensicWorkerRunner
+
+        now = utc_now()
+        stale_ts = now - timedelta(seconds=BATCH_RECONCILE_THRESHOLD_SECONDS + 15)
+
+        # Scenario A: Abandoned stale committing batch (no user ever polls status or lists batches)
+        asyncio.run(self.db.user_job_quotas.update_one(
+            {"_id": "owner-abandoned"},
+            {"$set": {
+                "slots": [
+                    {"slot_id": "ab-live", "state": "committing", "reserved_at": stale_ts, "reservation_expires_at": now - timedelta(seconds=5)},
+                    {"slot_id": "ab-missing", "state": "reserved", "reserved_at": stale_ts, "reservation_expires_at": now - timedelta(seconds=5)},
+                ],
+                "updated_at": stale_ts,
+            }},
+            upsert=True,
+        ))
+        asyncio.run(self.db.forensic_jobs.insert_one({
+            "_id": "ab-live", "owner_id": "owner-abandoned", "batch_id": "batch-abandoned",
+            "status": "queued", "stage": "queued", "filename": "live.png", "created_at": stale_ts,
+        }))
+        asyncio.run(self.db.case_batches.insert_one({
+            "_id": "batch-abandoned",
+            "schema_version": 1,
+            "owner_id": "owner-abandoned",
+            "case_id": None,
+            "status": "committing",
+            "expected_job_ids": ["ab-live", "ab-missing"],
+            "expected_items": [
+                {"job_id": "ab-live", "filename": "live.png"},
+                {"job_id": "ab-missing", "filename": "missing.png"},
+            ],
+            "rejected_files": [],
+            "created_at": stale_ts,
+            "updated_at": stale_ts,
+        }))
+
+        # Scenario B: Orphaned expired quota reservation with NO case_batches doc (crash before batch insert)
+        asyncio.run(self.db.user_job_quotas.update_one(
+            {"_id": "owner-orphan-quota"},
+            {"$set": {
+                "slots": [
+                    {"slot_id": "orphan-s1", "state": "reserved", "reserved_at": stale_ts, "reservation_expires_at": now - timedelta(seconds=5)},
+                ],
+                "updated_at": stale_ts,
+            }},
+            upsert=True,
+        ))
+
+        runner = ForensicWorkerRunner(db=self.db, worker_id="w-periodic-test", concurrency=1)
+        # Run periodic reconciliation directly (ZERO user HTTP requests)
+        summary = asyncio.run(runner.run_periodic_batch_reconciliation(now=now, force=True))
+        self.assertEqual(summary["reconciled_batches"], 1)
+        self.assertEqual(summary["promoted_active"], 1)
+        self.assertEqual(summary["tombstoned"], 1)
+        self.assertGreaterEqual(summary["owners_checked"], 1)
+
+        # Verify Scenario A: batch reconciled, ab-live promoted to active, ab-missing tombstoned & released
+        b_after = asyncio.run(self.db.case_batches.find_one({"_id": "batch-abandoned"}))
+        self.assertEqual(b_after["status"], "reconciled")
+        q_ab = asyncio.run(self.db.user_job_quotas.find_one({"_id": "owner-abandoned"}))
+        self.assertEqual(len(q_ab["slots"]), 1)
+        self.assertEqual(q_ab["slots"][0]["slot_id"], "ab-live")
+        self.assertEqual(q_ab["slots"][0]["state"], "active")
+        t_ab = asyncio.run(self.db.forensic_jobs.find_one({"_id": "ab-missing"}))
+        self.assertEqual(t_ab["status"], RESERVATION_TOMBSTONE_STATUS)
+
+        # Verify Scenario B: orphaned quota slot tombstoned & released without any batch doc
+        q_or = asyncio.run(self.db.user_job_quotas.find_one({"_id": "owner-orphan-quota"}))
+        self.assertEqual(len(q_or["slots"]), 0)
+        t_or = asyncio.run(self.db.forensic_jobs.find_one({"_id": "orphan-s1"}))
+        self.assertEqual(t_or["status"], RESERVATION_TOMBSTONE_STATUS)
+
+        # Verify repeated sweep is idempotent and errors in reconciliation never terminate the worker
+        summary2 = asyncio.run(runner.run_periodic_batch_reconciliation(now=now, force=True))
+        self.assertEqual(summary2["reconciled_batches"], 0)
+        with patch("app.worker.reconcile_stale_committing_batches", side_effect=RuntimeError("transient-db-blip")):
+            dispatched = asyncio.run(runner.poll_and_dispatch_once())
+            self.assertIsInstance(dispatched, int)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -402,6 +402,12 @@ export async function adminAssignQuarantined(investigationId, { targetUserId, re
   ).data;
 }
 
+// --- Stage 9.4: Forensic Validation & Limitations Transparency ---
+
+export async function getForensicValidationSummary() {
+  return (await api.get('/forensics/validation-summary')).data;
+}
+
 // --- Health & Readiness ---
 
 export async function getHealth() {

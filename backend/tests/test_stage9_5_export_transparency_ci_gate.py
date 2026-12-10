@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import copy
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
+import zlib
 
 from starlette.requests import Request as StarletteRequest
 
@@ -71,6 +73,37 @@ def _sample_analysis_result() -> AnalysisResult:
     )
 
 
+def _extract_pdf_text_streams(pdf_bytes: bytes) -> str:
+    """Decompress FlateDecode PDF streams via stdlib zlib to verify rendered text content."""
+    chunks: list[str] = []
+    pos = 0
+    while True:
+        start = pdf_bytes.find(b"stream", pos)
+        if start == -1:
+            break
+        stream_start = start + len(b"stream")
+        if pdf_bytes[stream_start : stream_start + 2] == b"\r\n":
+            stream_start += 2
+        elif pdf_bytes[stream_start : stream_start + 1] == b"\n":
+            stream_start += 1
+        end = pdf_bytes.find(b"endstream", stream_start)
+        if end == -1:
+            break
+        raw_stream = pdf_bytes[stream_start:end].strip()
+        decoded = raw_stream
+        if decoded.endswith(b"~>"):
+            try:
+                decoded = base64.a85decode(decoded, adobe=True)
+            except ValueError:
+                pass
+        try:
+            chunks.append(zlib.decompress(decoded).decode("latin-1", errors="ignore"))
+        except zlib.error:
+            chunks.append(decoded.decode("latin-1", errors="ignore"))
+        pos = end + len(b"endstream")
+    return "\n".join(chunks)
+
+
 class TestStage95PdfDisclosure(unittest.TestCase):
     def test_pdf_includes_validation_disclosure_and_preserves_trust_score(self):
         result = _sample_analysis_result()
@@ -80,16 +113,23 @@ class TestStage95PdfDisclosure(unittest.TestCase):
         pdf_bytes = create_pdf_report(result)
         self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
         self.assertGreater(len(pdf_bytes), 1500)
+        rendered = _extract_pdf_text_streams(pdf_bytes)
+        self.assertIn("Scientific Validation", rendered)
+        self.assertIn("exploratory_synthetic", rendered)
+        self.assertIn("independent_external_samples = 0", rendered)
+        self.assertIn("JPEG Error Level Analysis", rendered)
+        self.assertIn("Copy-Move Region Similarity Analyzer", rendered)
         # Trust score and verdict untouched
         self.assertEqual(result.trust_score, orig_score)
         self.assertEqual(result.verdict, orig_verdict)
 
     def test_pdf_handles_unavailable_disclosure_and_escapes_dynamic_text(self):
         result = _sample_analysis_result()
-        # Unavailable disclosure path must not fail PDF generation
+        # Unavailable disclosure path must not fail PDF generation and must render explicit unavailable text
         with patch("app.services.report.get_forensic_validation_summary", side_effect=RuntimeError("unavailable")):
             fallback_pdf = create_pdf_report(result)
             self.assertTrue(fallback_pdf.startswith(b"%PDF-"))
+            self.assertIn("Scientific validation disclosure is currently unavailable", _extract_pdf_text_streams(fallback_pdf))
 
         # Special XML characters in dynamic disclosure strings must be safely escaped
         summary = get_forensic_validation_summary()

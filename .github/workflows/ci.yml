@@ -55,7 +55,7 @@ jobs:
 
       - name: Bytecode syntax check
         working-directory: backend
-        run: python -m compileall -q app tests main.py
+        run: python -m compileall -q app benchmarks tests main.py
 
       - name: Start temporary MinIO S3 service for live vault integration tests
         run: |

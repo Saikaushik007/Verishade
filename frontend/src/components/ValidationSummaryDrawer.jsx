@@ -1,5 +1,5 @@
 import { AlertTriangle, FlaskConical, RefreshCw, ShieldAlert, X } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { getForensicValidationSummary } from '../services/api';
 
 function statusBadgeStyle(kind) {
@@ -33,14 +33,18 @@ export default function ValidationSummaryDrawer({ open, onClose }) {
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState(null);
   const [errorState, setErrorState] = useState(null); // { type: 'auth' | 'server', message: string }
+  const requestIdRef = useRef(0);
 
   const loadSummary = useCallback(async () => {
+    const reqId = ++requestIdRef.current;
     setLoading(true);
     setErrorState(null);
     try {
       const summary = await getForensicValidationSummary();
+      if (reqId !== requestIdRef.current) return;
       setData(summary);
     } catch (err) {
+      if (reqId !== requestIdRef.current) return;
       const status = err?.response?.status;
       if (status === 401 || status === 403) {
         setErrorState({
@@ -55,18 +59,26 @@ export default function ValidationSummaryDrawer({ open, onClose }) {
       }
       setData(null);
     } finally {
-      setLoading(false);
+      if (reqId === requestIdRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    if (!open) return undefined;
+    if (!open) {
+      requestIdRef.current += 1;
+      return undefined;
+    }
     loadSummary();
     const onKeyDown = (e) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      requestIdRef.current += 1;
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, [open, loadSummary, onClose]);
 
   if (!open) return null;

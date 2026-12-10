@@ -365,7 +365,14 @@ def evaluate_calibration_drift(
                     "candidate_ci95": c_ci.get(metric_key),
                 }
 
-                if not isinstance(b_val, (int, float)) or isinstance(b_val, bool) or not isinstance(c_val, (int, float)) or isinstance(c_val, bool):
+                if (
+                    not isinstance(b_val, (int, float))
+                    or isinstance(b_val, bool)
+                    or not math.isfinite(float(b_val))
+                    or not isinstance(c_val, (int, float))
+                    or isinstance(c_val, bool)
+                    or not math.isfinite(float(c_val))
+                ):
                     entry_diag["status"] = "metric_unavailable"
                     entry_diag["reason"] = (
                         f"Required metric {metric_key!r} is missing or undefined (zero denominator) in baseline or candidate."

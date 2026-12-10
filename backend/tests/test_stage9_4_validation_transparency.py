@@ -194,6 +194,29 @@ class TestStage94CalibrationDriftGate(unittest.TestCase):
         self.assertEqual(res["unavailable_metric_count"], 1)
         self.assertEqual(res["unavailable_metrics"][0]["metric"], "recall_tpr")
 
+        # NaN / inf metric must also fail closed (never silently pass)
+        nan_cand = copy.deepcopy(base)
+        nan_cand["splits"]["evaluation"]["noise_residual"]["overall"]["fpr"] = float("nan")
+        nan_res = evaluate_calibration_drift(base, nan_cand)
+        self.assertFalse(nan_res["passed"])
+        self.assertEqual(nan_res["status"], "incomplete_metrics")
+        self.assertEqual(nan_res["unavailable_metrics"][0]["metric"], "fpr")
+
+    def test_exact_tolerance_boundaries(self):
+        base = _stat_report()
+        at_bound = copy.deepcopy(base)
+        at_bound["splits"]["evaluation"]["noise_residual"]["overall"]["fpr"] = 0.02
+        at_bound["splits"]["evaluation"]["ela_core_jpeg"]["overall"]["recall_tpr"] = 0.95
+        ok_res = evaluate_calibration_drift(base, at_bound, max_fpr_increase=0.02, max_tpr_drop=0.05)
+        self.assertTrue(ok_res["passed"])
+
+        over_bound = copy.deepcopy(base)
+        over_bound["splits"]["evaluation"]["noise_residual"]["overall"]["fpr"] = 0.0201
+        over_bound["splits"]["evaluation"]["ela_core_jpeg"]["overall"]["recall_tpr"] = 0.9499
+        fail_res = evaluate_calibration_drift(base, over_bound, max_fpr_increase=0.02, max_tpr_drop=0.05)
+        self.assertFalse(fail_res["passed"])
+        self.assertEqual(fail_res["regression_count"], 2)
+
     def test_incompatible_manifests_statuses_and_malformed_reports_fail_closed(self):
         base = _stat_report()
         # Manifest mismatch

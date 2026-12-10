@@ -14,6 +14,9 @@ Design guarantees:
   - Synthetic datasets can NEVER achieve `external_evaluation_eligible` status.
   - Clearly distinguishes `eligible`, `rejected`, and `excluded` samples with exact
     machine-readable reasons; never silently drops invalid records.
+  - NOTE: Automated metadata checks are a technical fail-closed gate, NOT legal
+    verification; human legal/compliance review is still required for external licenses
+    and authorization evidence.
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ from typing import Any
 
 from benchmarks.image_transforms import (
     CONTENT_PRESERVING,
+    MAX_INPUT_BYTES,
     _sha256_hex,
     _validate_and_open_source,
 )
@@ -80,6 +84,7 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 
 
 @dataclass(frozen=True)
@@ -496,7 +501,11 @@ def ingest_governed_corpus(
         else:
             eligibility_status = ELIGIBILITY_EXTERNAL_ELIGIBLE
 
-    eligible_items = imported_items if leakage["leakage_free"] else []
+    eligible_items = (
+        imported_items
+        if (eligibility_status != ELIGIBILITY_EXTERNAL_PENDING and leakage["leakage_free"])
+        else []
+    )
     split_dist = dict(sorted(Counter(e.split for e in entries).items()))
     positives = sum(1 for e in entries if e.is_manipulated)
     negatives = sum(1 for e in entries if not e.is_manipulated)
@@ -544,12 +553,24 @@ def ingest_governed_corpus(
     }
 
 
+def _require_bool(mapping: dict[str, Any], key: str, *, default: bool | None = None) -> bool:
+    if key not in mapping:
+        if default is not None:
+            return default
+        raise ValueError(f"Missing required boolean field: {key!r}")
+    val = mapping[key]
+    if not isinstance(val, bool):
+        raise ValueError(f"Field {key!r} must be a JSON boolean, got {type(val).__name__}.")
+    return val
+
+
 def load_corpus_from_manifest_file(
     manifest_path: str | Path,
 ) -> tuple[CorpusRegistration, list[CorpusSampleRecord]]:
     """Load a governed corpus registration and local sample files from an audited JSON manifest.
 
-    Strictly offline: refuses URLs in sample `file_path` and resolves paths relative to manifest_path.parent.
+    Strictly offline: refuses URI schemes, absolute paths, symlinks, path traversal,
+    and files exceeding MAX_INPUT_BYTES before reading bytes into memory.
     """
     path = Path(manifest_path).resolve()
     raw_doc = json.loads(path.read_text(encoding="utf-8"))
@@ -563,6 +584,10 @@ def load_corpus_from_manifest_file(
     if not isinstance(samples_data, list):
         raise ValueError("Corpus manifest missing 'samples' list.")
 
+    raw_uses = reg_data.get("permitted_uses")
+    if not isinstance(raw_uses, list) or not all(isinstance(u, str) for u in raw_uses):
+        raise ValueError("registration.permitted_uses must be a JSON list of strings.")
+
     reg = CorpusRegistration(
         dataset_id=str(reg_data.get("dataset_id", "")),
         dataset_version=str(reg_data.get("dataset_version", "")),
@@ -572,13 +597,13 @@ def load_corpus_from_manifest_file(
         acquisition_date=str(reg_data.get("acquisition_date", "")),
         license_id=str(reg_data.get("license_id", "")),
         license_reference=str(reg_data.get("license_reference", "")),
-        permitted_uses=tuple(reg_data.get("permitted_uses") or ()),
-        redistribution_allowed=bool(reg_data.get("redistribution_allowed", False)),
-        attribution_required=bool(reg_data.get("attribution_required", False)),
+        permitted_uses=tuple(raw_uses),
+        redistribution_allowed=_require_bool(reg_data, "redistribution_allowed", default=False),
+        attribution_required=_require_bool(reg_data, "attribution_required", default=False),
         attribution_text=reg_data.get("attribution_text"),
         access_restrictions=reg_data.get("access_restrictions"),
         access_expires_at=reg_data.get("access_expires_at"),
-        consent_required=bool(reg_data.get("consent_required", False)),
+        consent_required=_require_bool(reg_data, "consent_required", default=False),
         consent_evidence_reference=reg_data.get("consent_evidence_reference"),
         maintainer=str(reg_data.get("maintainer", "")),
         description=str(reg_data.get("description", "")),
@@ -593,17 +618,35 @@ def load_corpus_from_manifest_file(
     for item in samples_data:
         if not isinstance(item, dict):
             raise ValueError("Each entry in 'samples' must be a JSON object.")
+
+        raw_chain = item.get("transform_chain", [])
+        if not isinstance(raw_chain, list) or not all(isinstance(step, dict) for step in raw_chain):
+            raise ValueError("sample.transform_chain must be a JSON list of objects.")
+
         rel_file = item.get("file_path")
         img_bytes: bytes | None = None
+        if rel_file is not None and not isinstance(rel_file, str):
+            raise ValueError("sample.file_path must be a string or null.")
         if isinstance(rel_file, str) and rel_file.strip():
-            if rel_file.strip().lower().startswith(("http://", "https://", "ftp://")):
-                raise ValueError(f"Remote URLs are forbidden in offline corpus manifests: {rel_file!r}")
-            sample_path = (base_dir / rel_file).resolve()
+            clean_rel = rel_file.strip()
+            if _URI_SCHEME_RE.match(clean_rel):
+                raise ValueError(f"Remote or URI schemes are forbidden in offline corpus manifests: {rel_file!r}")
+            if Path(clean_rel).is_absolute():
+                raise ValueError(f"Absolute file_path is forbidden in offline corpus manifests: {rel_file!r}")
+            raw_candidate = base_dir / clean_rel
+            if raw_candidate.is_symlink():
+                raise ValueError(f"Symlink file_path is forbidden in offline corpus manifests: {rel_file!r}")
+            sample_path = raw_candidate.resolve()
             try:
                 sample_path.relative_to(base_dir)
             except ValueError as exc:
                 raise ValueError(f"Sample file_path escapes manifest directory: {rel_file!r}") from exc
             if sample_path.is_file():
+                file_size = sample_path.stat().st_size
+                if file_size > MAX_INPUT_BYTES:
+                    raise ValueError(
+                        f"Sample file {rel_file!r} exceeds MAX_INPUT_BYTES ({file_size} > {MAX_INPUT_BYTES})."
+                    )
                 img_bytes = sample_path.read_bytes()
 
         records.append(
@@ -612,14 +655,14 @@ def load_corpus_from_manifest_file(
                 source_record_id=str(item.get("source_record_id", "")),
                 split=str(item.get("split", "")),
                 category=str(item.get("category", "")),
-                is_manipulated=item.get("is_manipulated"),  # type: ignore[arg-type]
-                is_hard_negative=bool(item.get("is_hard_negative", False)),
+                is_manipulated=_require_bool(item, "is_manipulated"),
+                is_hard_negative=_require_bool(item, "is_hard_negative", default=False),
                 label_source=str(item.get("label_source", "")),
                 image_bytes=img_bytes,
                 parent_sample_id=item.get("parent_sample_id"),
                 root_original_id=item.get("root_original_id"),
                 transform_condition=str(item.get("transform_condition", "original")),
-                transform_chain=tuple(item.get("transform_chain") or ()),
+                transform_chain=tuple(raw_chain),
                 content_alteration_class=str(item.get("content_alteration_class", CONTENT_PRESERVING)),
                 expected_sha256=item.get("expected_sha256"),
                 exclude_reason=item.get("exclude_reason"),

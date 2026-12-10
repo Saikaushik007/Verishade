@@ -22,6 +22,7 @@ if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
 from app.core.config import get_settings
+import benchmarks.corpus_governance as corpus_governance_mod
 from benchmarks.corpus_governance import (
     ELIGIBILITY_EXPLORATORY_SYNTHETIC,
     ELIGIBILITY_EXTERNAL_ELIGIBLE,
@@ -197,6 +198,8 @@ class TestStage93ControlledIngestionAndLineage(unittest.TestCase):
         self.assertEqual(report["benchmark_eligibility_status"], ELIGIBILITY_EXTERNAL_PENDING)
         self.assertEqual(report["counts"]["submitted"], 6)
         self.assertEqual(report["counts"]["imported"], 2)
+        self.assertEqual(report["counts"]["eligible"], 0)
+        self.assertEqual(report["eligible_items"], [])
         self.assertEqual(report["counts"]["excluded"], 1)
         self.assertEqual(report["counts"]["rejected"], 3)
         rejected_ids = {r["sample_id"] for r in report["rejected_samples"]}
@@ -286,7 +289,7 @@ class TestStage93ControlledIngestionAndLineage(unittest.TestCase):
             )
             with self.assertRaises(ValueError) as ctx_url:
                 load_corpus_from_manifest_file(url_manifest)
-            self.assertIn("Remote URLs", str(ctx_url.exception))
+            self.assertIn("URI", str(ctx_url.exception))
 
             # Path traversal forbidden
             trav_manifest = base / "trav.json"
@@ -312,6 +315,106 @@ class TestStage93ControlledIngestionAndLineage(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx_trav:
                 load_corpus_from_manifest_file(trav_manifest)
             self.assertIn("escapes", str(ctx_trav.exception))
+
+            # file:// URI scheme and absolute path forbidden
+            file_uri_manifest = base / "file_uri.json"
+            file_uri_manifest.write_text(
+                json.dumps(
+                    {
+                        "registration": _valid_external_registration().__dict__,
+                        "samples": [
+                            {
+                                "sample_id": "s1",
+                                "source_record_id": "r1",
+                                "split": "evaluation",
+                                "category": "authentic",
+                                "is_manipulated": False,
+                                "label_source": "test",
+                                "file_path": "file:///etc/passwd",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx_uri:
+                load_corpus_from_manifest_file(file_uri_manifest)
+            self.assertIn("URI", str(ctx_uri.exception))
+
+            abs_manifest = base / "abs.json"
+            abs_manifest.write_text(
+                json.dumps(
+                    {
+                        "registration": _valid_external_registration().__dict__,
+                        "samples": [
+                            {
+                                "sample_id": "s1",
+                                "source_record_id": "r1",
+                                "split": "evaluation",
+                                "category": "authentic",
+                                "is_manipulated": False,
+                                "label_source": "test",
+                                "file_path": str(base / "img.jpg"),
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx_abs:
+                load_corpus_from_manifest_file(abs_manifest)
+            self.assertIn("Absolute", str(ctx_abs.exception))
+
+            # Oversized local file rejected BEFORE read_bytes via MAX_INPUT_BYTES
+            local_img = base / "small.jpg"
+            local_img.write_bytes(_fixture_jpeg(404))
+            size_manifest = base / "size.json"
+            size_manifest.write_text(
+                json.dumps(
+                    {
+                        "registration": _valid_external_registration().__dict__,
+                        "samples": [
+                            {
+                                "sample_id": "s1",
+                                "source_record_id": "r1",
+                                "split": "evaluation",
+                                "category": "authentic",
+                                "is_manipulated": False,
+                                "label_source": "test",
+                                "file_path": "small.jpg",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.object(corpus_governance_mod, "MAX_INPUT_BYTES", 64):
+                with self.assertRaises(ValueError) as ctx_sz:
+                    load_corpus_from_manifest_file(size_manifest)
+                self.assertIn("MAX_INPUT_BYTES", str(ctx_sz.exception))
+
+            # Unexpected JSON types (string for boolean or permitted_uses) fail closed
+            bad_types_manifest = base / "bad_types.json"
+            bad_reg = dict(_valid_external_registration().__dict__)
+            bad_reg["redistribution_allowed"] = "false"
+            bad_types_manifest.write_text(
+                json.dumps({"registration": bad_reg, "samples": []}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx_bool:
+                load_corpus_from_manifest_file(bad_types_manifest)
+            self.assertIn("boolean", str(ctx_bool.exception))
+
+            bad_uses_reg = dict(_valid_external_registration().__dict__)
+            bad_uses_reg["permitted_uses"] = "evaluation"
+            bad_uses_manifest = base / "bad_uses.json"
+            bad_uses_manifest.write_text(
+                json.dumps({"registration": bad_uses_reg, "samples": []}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx_uses:
+                load_corpus_from_manifest_file(bad_uses_manifest)
+            self.assertIn("permitted_uses", str(ctx_uses.exception))
 
 
 class TestStage93GovernedBenchmarkIntegration(unittest.TestCase):
@@ -371,6 +474,7 @@ class TestStage93GovernedBenchmarkIntegration(unittest.TestCase):
             as_of_date=date(2026, 12, 10),
         )
         self.assertEqual(unlicensed_rep["experiment_metadata"]["evaluation_status"], ELIGIBILITY_EXTERNAL_PENDING)
+        self.assertEqual(unlicensed_rep["corpus_governance"]["counts"]["eligible"], 0)
         self.assertEqual(unlicensed_rep["robustness_by_condition"], {})
 
         # Production defaults & experimental trust-score isolation remain untouched

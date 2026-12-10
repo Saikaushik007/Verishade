@@ -164,7 +164,7 @@ PYTHONPATH=backend python backend/benchmarks/robustness_benchmark.py --compare b
 
 ## 6. Stage 9.3 — Independent Evaluation Corpus Governance & Controlled Ingestion
 
-> **Status Disclosure:** Stage 9.3 implements the governance schema, offline ingestion validator, and fail-closed benchmark eligibility pathway. **No actual external real-world corpus has been acquired or bundled.** All production benchmark numbers in this document remain `exploratory_synthetic` (`independent_external_samples = 0`).
+> **Status Disclosure:** Stage 9.3 implements the governance schema, offline ingestion validator, and fail-closed benchmark eligibility pathway. **No actual external real-world corpus has been acquired or bundled.** All production benchmark numbers in this document remain `exploratory_synthetic` (`independent_external_samples = 0`). Automated metadata checks are a **technical fail-closed gate, not legal verification** — human legal and compliance review is still required before relying on any external license or authorization reference.
 
 ### Corpus Registration & Licensing Rules (`backend/benchmarks/corpus_governance.py`)
 Every external corpus submitted for evaluation must supply an auditable `CorpusRegistration` record including:

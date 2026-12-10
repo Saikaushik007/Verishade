@@ -95,3 +95,62 @@ PYTHONPATH=backend python backend/benchmarks/statistical_benchmark.py --compare 
 ### pHash Candidate Generation vs Final Classification (`d <= 8`, 24-image synthetic gallery)
 - **Candidate generation:** `1.04 / 24` mean candidates (`95.67%` reduction); `d <= 3` band recall `1.0000` (`5/5`).
 - **Final indexed classification:** `TPR = 0.8333`, `FPR = 0.3333`, `Precision = 0.7143`, `F1 = 0.7692` — demonstrating that structurally similar synthetic scenes can collide in 64-bit DCT pHash even at `d <= 8`, reinforcing that perceptual similarity is never proof of common origin.
+
+---
+
+## 5. Stage 9.2 — Forensic Robustness & Real-World Generalization
+
+Reproduce:
+
+```bash
+PYTHONPATH=backend python backend/benchmarks/robustness_benchmark.py --markdown
+PYTHONPATH=backend python backend/benchmarks/robustness_benchmark.py --compare baseline.json candidate.json
+```
+
+### Transformation Methodology & Provenance Governance
+- **Engine:** `backend/benchmarks/image_transforms.py` applies deterministic, parameterized transformations (`jpeg_recompress`, `repeated_jpeg`, `resize`, `crop`, `screenshot_like`, `color_adjust`, `metadata_strip`, `metadata_preserve`, and multi-step chains) while keeping source bytes immutable and recording `source_sha256`, `output_sha256`, dimensions, format, `content_alteration_class` (`content_preserving`, `perceptual_lossy`, `geometric_content_altering`), and `chain_signature`.
+- **Lineage & Leakage Integrity:** `backend/benchmarks/robustness_benchmark.py` tracks `parent_sample_id` and `root_original_id` on every sample and rejects cross-split lineage leakage (a transformed derivative of a calibration original cannot enter evaluation). Transformed derivatives are never counted as independent originals.
+- **Explicit Evaluation Status Taxonomy:**
+  - `exploratory_synthetic` — assigned whenever any synthetic sample is present (active for default runs; `independent_external_samples = 0`).
+  - `curated_evaluation` — requires zero synthetic samples and curated/audited provenance.
+  - `independent_external_evaluation` — requires 100% independently sourced, licensed external samples with leakage-free splits.
+
+### Measured Evaluation Split (`exp92_0539ba7653e9b4d1`, `seed = 2026092`, `evaluation_status = exploratory_synthetic`)
+- **Dataset Manifest SHA-256:** `7c699eecc9f8aa6604f53ad48e80eba0f39305b529a2e9551e2fd91dba5acfa6`
+- **Sample Composition:** `30` disjoint synthetic originals (`15` calibration, `15` evaluation: `5` standard authentic + `5` hard-negative authentic + `5` noise-splice positives), `180` total manifest entries across `11` conditions, `leakage_free = True`, `independent_external_samples = 0`.
+
+#### Analyzer Robustness by Transformation Condition (`n = 5` positives, `n = 10` negatives per condition)
+| Condition | Alteration Class | ELA TPR / FPR | Noise-Res TPR / FPR | JPEG Ghost TPR / FPR | Copy-Move TPR / FPR |
+|---|---|---|---|---|---|
+| `original` | `content_preserving` | `1.0 / 0.0` | `1.0 / 0.0` | `0.0 / 0.0` | `0.0 / 0.3` |
+| `jpeg_q85` | `content_preserving` | `1.0 / 0.0` | `1.0 / 0.0` | `0.0 / 0.0` | `0.0 / 0.4` |
+| `jpeg_q60` | `perceptual_lossy` | `0.0 / 0.0` | `1.0 / 0.0` | `0.0 / 0.0` | `0.0 / 0.3` |
+| `resize_75pct` | `perceptual_lossy` | `1.0 / 0.0` | `1.0 / 0.0` | `0.0 / 0.0` | `0.0 / 0.4` |
+| `crop_10pct` | `geometric_content_altering` | `1.0 / 0.0` | `1.0 / 0.0` | `0.0 / 0.0` | `0.0 / 0.3` |
+| `screenshot_like_png` | `perceptual_lossy` | `N/A (15)` | `1.0 / 0.0` | `N/A (15)` | `0.0 / 0.3` |
+| `color_shift` | `perceptual_lossy` | `1.0 / 0.0` | `1.0 / 0.0` | `0.0 / 0.0` | `0.0 / 0.4` |
+| `metadata_strip` | `content_preserving` | `1.0 / 0.0` | `1.0 / 0.0` | `0.0 / 0.0` | `0.0 / 0.3` |
+| `metadata_preserve` | `content_preserving` | `1.0 / 0.0` | `1.0 / 0.0` | `0.0 / 0.0` | `0.0 / 0.3` |
+| `repeated_jpeg_85_70` | `perceptual_lossy` | `0.0 / 0.0` | `1.0 / 0.1` | `0.0 / 0.0` | `0.0 / 0.8` |
+| `chain_resize_recompress_strip` | `perceptual_lossy` | `0.0 / 0.0` | `1.0 / 0.0` | `0.0 / 0.0` | `0.0 / 0.3` |
+
+#### pHash Candidate Retrieval vs Final Classification (`d <= 8`, 20-image gallery, 10 pos / 10 neg queries)
+| Condition | Median `d` (Max `d`) | `d <= 3` Band Recall | Mean Cands | Indexed TPR | Indexed FPR | Indexed F1 |
+|---|---:|---:|---:|---:|---:|---:|
+| `original` | `0.0` (`0`) | `1.0 (10)` | `0.85` | `1.0` | `0.3` | `0.8695` |
+| `jpeg_q85` | `5.0` (`8`) | `1.0 (2)` | `0.70` | `0.8` | `0.3` | `0.7619` |
+| `jpeg_q60` | `5.0` (`14`) | `1.0 (2)` | `0.75` | `0.7` | `0.1` | `0.7778` |
+| `resize_75pct` | `5.0` (`10`) | `1.0 (3)` | `0.75` | `0.8` | `0.3` | `0.7619` |
+| `crop_10pct` | `13.0` (`20`) | `N/A (0)` | `0.80` | `0.3` | `0.2` | `0.4000` |
+| `screenshot_like_png` | `4.0` (`8`) | `1.0 (4)` | `0.80` | `0.9` | `0.3` | `0.8182` |
+| `color_shift` | `7.0` (`10`) | `1.0 (4)` | `0.75` | `0.7` | `0.3` | `0.7000` |
+| `metadata_strip` | `0.0` (`2`) | `1.0 (10)` | `0.85` | `1.0` | `0.3` | `0.8695` |
+| `metadata_preserve` | `0.0` (`2`) | `1.0 (10)` | `0.85` | `1.0` | `0.3` | `0.8695` |
+| `repeated_jpeg_85_70` | `8.0` (`12`) | `1.0 (2)` | `0.70` | `0.7` | `0.2` | `0.7369` |
+| `chain_resize_recompress_strip` | `4.0` (`10`) | `1.0 (2)` | `0.70` | `0.8` | `0.3` | `0.7619` |
+
+### Key Failure Modes & Generalization Disclosures
+- **ELA recompression collapse:** `ela_core_jpeg` TPR drops from `1.0` to `0.0` under `jpeg_q60`, `repeated_jpeg_85_70`, and `chain_resize_recompress_strip` because uniform low-quality re-encoding erases local Q90 error-level contrast.
+- **Copy-move recompression instability:** `copy_move` FPR escalates from `0.30` on originals to `0.80` (`8/10`) under `repeated_jpeg_85_70`, further confirming that `VERISHADE_ANALYZER_COPY_MOVE_ENABLED` must remain `false` by default and all experimental analyzers must remain at `score_impact = 0.0`.
+- **pHash geometric sensitivity:** `crop_10pct` shifts median Hamming distance from `0.0` to `13.0` and drops indexed TPR from `1.0` to `0.3`.
+- **Synthetic vs real-world boundary:** `screenshot_like_png` is a synthetic rescale/PNG/metadata-strip approximation and does **not** represent genuine OS/browser screenshots or real social-media transcoding pipelines. Real-world generalization requires an independently sourced, properly licensed external evaluation corpus.

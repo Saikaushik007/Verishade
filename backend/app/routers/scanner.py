@@ -39,6 +39,10 @@ from app.services.pagination import (
 from app.services.rate_limiter import enforce_rate_limit
 from app.services.retention_hold import ensure_investigation_not_under_hold
 from app.services.upload_stream import stream_upload_with_hashes
+from app.services.validation_summary import (
+    ForensicValidationSummaryResponse,
+    get_forensic_validation_summary,
+)
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -522,3 +526,12 @@ async def generate_report(
         media_type="application/pdf",
         headers={"Content-Disposition": f"attachment; filename=report_{scan_id}.pdf"},
     )
+
+
+@router.get("/forensics/validation-summary", response_model=ForensicValidationSummaryResponse)
+async def get_validation_summary(
+    user: UserPublic = Depends(get_current_user),
+):
+    """Return the read-only forensic validation status, runtime flags, and documented limitations."""
+    _ = user  # Enforces authenticated session via get_current_user
+    return get_forensic_validation_summary()

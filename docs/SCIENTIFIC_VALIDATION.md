@@ -193,3 +193,24 @@ Every external corpus submitted for evaluation must supply an auditable `CorpusR
 PYTHONPATH=backend python -m pytest backend/tests/test_stage9_3_corpus_governance.py -v
 PYTHONPATH=backend python backend/benchmarks/robustness_benchmark.py --corpus-manifest path/to/local_fixture_manifest.json
 ```
+
+---
+
+## 7. Stage 9.4 — Forensic Validation Cards, Calibration Drift Gate & Investigator Transparency
+
+### Validation Cards & Calibration Drift Gate (`backend/benchmarks/validation_registry.py`)
+- **`build_validation_cards()`** produces per-analyzer structured cards strictly separating runtime configuration (`tier`, `enabled`, `trust_score_impact`, `enabled_implies_validated = False`), experimentally measured results (preserving `experiment_id`, `dataset_id`, `manifest_sha256`, sample counts, and Wilson 95% CIs), external evaluation eligibility, and documented failure modes. Missing benchmark inputs yield an explicit `evidence_state = "unavailable"` state rather than fabricated metrics.
+- **`evaluate_calibration_drift()`** enforces fail-closed regression gating across compatible Stage 9.1, 9.2, or 9.3 reports:
+  - Reuses Stage 9.1 `_validate_comparison_compatibility()` (rejecting mismatched `schema_version`, `manifest_sha256`, `dataset_id`, or `evaluation_status`).
+  - Never treats missing FPR/TPR metrics or zero denominators as `0.0` (fails closed with `status = "incomplete_metrics"`).
+  - CLI exit codes: `0` (passed), `1` (incompatible/malformed input, empty `stdout`), `2` (FPR regression, TPR degradation, or missing required metric, JSON report on `stdout`).
+
+```bash
+PYTHONPATH=backend python backend/benchmarks/validation_registry.py --cards
+PYTHONPATH=backend python backend/benchmarks/validation_registry.py --check-drift baseline.json candidate.json
+```
+
+### Read-Only Investigator Transparency (`GET /api/v1/forensics/validation-summary`)
+- Authenticated via `get_current_user` (unauthenticated requests return `401`).
+- Performs zero runtime benchmark execution, zero local filesystem reads, and zero trust-score modifications.
+- Surfaced directly in the investigator workspace via the **Validation & limits** drawer (`frontend/src/components/ValidationSummaryDrawer.jsx`), distinguishing `Core` vs `Experimental`, `Enabled` vs `Disabled`, `Evaluated (measured_synthetic)` vs `Not evaluated / unavailable`, synthetic vs external evidence (`independent_external_samples = 0`), and documented failure modes.

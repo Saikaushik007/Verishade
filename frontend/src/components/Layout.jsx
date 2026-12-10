@@ -1,6 +1,7 @@
-import { Activity, Archive, ArrowUpRight, FolderKanban, LogOut, Menu, Settings2, Shield, ShieldCheck, UserCircle2, X } from 'lucide-react';
+import { Activity, Archive, ArrowUpRight, FlaskConical, FolderKanban, LogOut, Menu, Settings2, Shield, ShieldCheck, UserCircle2, X } from 'lucide-react';
 import { createElement, useState } from 'react';
 import { apiDocsUrl } from '../services/api';
+import ValidationSummaryDrawer from './ValidationSummaryDrawer';
 
 const items = [
   { id: 'dashboard', label: 'Command center', icon: Activity, group: 'WORKSPACE' },
@@ -12,6 +13,7 @@ const items = [
 
 export default function Layout({ children, activeTab, onTabChange, user, onLogout }) {
   const [open, setOpen] = useState(false);
+  const [validationOpen, setValidationOpen] = useState(false);
   const navigate = (id) => {
     onTabChange(id);
     setOpen(false);
@@ -78,6 +80,14 @@ export default function Layout({ children, activeTab, onTabChange, user, onLogou
           </div>
           <div className="topbar-right">
             <div className="live-indicator"><span/> AUTHENTICATED SESSION</div>
+            <button
+              type="button"
+              className="api-link"
+              onClick={() => setValidationOpen(true)}
+              style={{ background: 'transparent', cursor: 'pointer' }}
+            >
+              <FlaskConical size={14}/> Validation &amp; limits
+            </button>
             <a href={apiDocsUrl()} target="_blank" rel="noreferrer" className="api-link">API docs <ArrowUpRight size={14}/></a>
           </div>
         </header>
@@ -88,6 +98,7 @@ export default function Layout({ children, activeTab, onTabChange, user, onLogou
           <span>OWNERSHIP-ISOLATED WORKSPACE</span>
         </footer>
       </main>
+      <ValidationSummaryDrawer open={validationOpen} onClose={() => setValidationOpen(false)} />
     </div>
   );
 }

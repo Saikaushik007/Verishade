@@ -119,7 +119,9 @@ PYTHONPATH=backend python backend/benchmarks/robustness_benchmark.py --compare b
 - **Dataset Manifest SHA-256:** `7c699eecc9f8aa6604f53ad48e80eba0f39305b529a2e9551e2fd91dba5acfa6`
 - **Sample Composition:** `30` disjoint synthetic originals (`15` calibration, `15` evaluation: `5` standard authentic + `5` hard-negative authentic + `5` noise-splice positives), `180` total manifest entries across `11` conditions, `leakage_free = True`, `independent_external_samples = 0`.
 
-#### Analyzer Robustness by Transformation Condition (`n = 5` positives, `n = 10` negatives per condition)
+#### Analyzer Robustness by Transformation Condition (Sample-Level: `n = 5` positives, `n = 10` negatives per condition)
+> **Low-Sample CI Note:** With `n = 5` positives per condition, a `1.0` (`5/5`) TPR carries a wide 95% Wilson CI of `[0.5655, 1.0]`, and a `0.0` (`0/5`) TPR carries `[0.0, 0.4345]`. With `n = 10` negatives, `0.0` (`0/10`) FPR carries `[0.0, 0.2775]`, and `0.8` (`8/10`) FPR carries `[0.4902, 0.9433]`. These exploratory synthetic counts do **not** imply real-world generalization.
+
 | Condition | Alteration Class | ELA TPR / FPR | Noise-Res TPR / FPR | JPEG Ghost TPR / FPR | Copy-Move TPR / FPR |
 |---|---|---|---|---|---|
 | `original` | `content_preserving` | `1.0 / 0.0` | `1.0 / 0.0` | `0.0 / 0.0` | `0.0 / 0.3` |
@@ -134,20 +136,23 @@ PYTHONPATH=backend python backend/benchmarks/robustness_benchmark.py --compare b
 | `repeated_jpeg_85_70` | `perceptual_lossy` | `0.0 / 0.0` | `1.0 / 0.1` | `0.0 / 0.0` | `0.0 / 0.8` |
 | `chain_resize_recompress_strip` | `perceptual_lossy` | `0.0 / 0.0` | `1.0 / 0.0` | `0.0 / 0.0` | `0.0 / 0.3` |
 
-#### pHash Candidate Retrieval vs Final Classification (`d <= 8`, 20-image gallery, 10 pos / 10 neg queries)
-| Condition | Median `d` (Max `d`) | `d <= 3` Band Recall | Mean Cands | Indexed TPR | Indexed FPR | Indexed F1 |
-|---|---:|---:|---:|---:|---:|---:|
-| `original` | `0.0` (`0`) | `1.0 (10)` | `0.85` | `1.0` | `0.3` | `0.8695` |
-| `jpeg_q85` | `5.0` (`8`) | `1.0 (2)` | `0.70` | `0.8` | `0.3` | `0.7619` |
-| `jpeg_q60` | `5.0` (`14`) | `1.0 (2)` | `0.75` | `0.7` | `0.1` | `0.7778` |
-| `resize_75pct` | `5.0` (`10`) | `1.0 (3)` | `0.75` | `0.8` | `0.3` | `0.7619` |
-| `crop_10pct` | `13.0` (`20`) | `N/A (0)` | `0.80` | `0.3` | `0.2` | `0.4000` |
-| `screenshot_like_png` | `4.0` (`8`) | `1.0 (4)` | `0.80` | `0.9` | `0.3` | `0.8182` |
-| `color_shift` | `7.0` (`10`) | `1.0 (4)` | `0.75` | `0.7` | `0.3` | `0.7000` |
-| `metadata_strip` | `0.0` (`2`) | `1.0 (10)` | `0.85` | `1.0` | `0.3` | `0.8695` |
-| `metadata_preserve` | `0.0` (`2`) | `1.0 (10)` | `0.85` | `1.0` | `0.3` | `0.8695` |
-| `repeated_jpeg_85_70` | `8.0` (`12`) | `1.0 (2)` | `0.70` | `0.7` | `0.2` | `0.7369` |
-| `chain_resize_recompress_strip` | `4.0` (`10`) | `1.0 (2)` | `0.70` | `0.8` | `0.3` | `0.7619` |
+#### pHash Candidate Retrieval vs Final Classification (Query-Level: `d <= 8`, 20-image gallery, 10 eligible pos / 10 neg queries, 0 excluded)
+- **Strict Candidate Recall:** `target_in_candidates / eligible_positive_queries` (all 10 eligible positive queries in denominator; empty candidate sets count as misses; reported with 95% Wilson CI).
+- **Conditional `d <= 3` Band Recall:** `d_le_3_hits / d_le_3_eligible` (strictly conditional on the subset of positive queries whose transformed Hamming distance satisfies `d <= 3`, verifying the 4×16-bit pigeonhole invariant only on that subset).
+
+| Condition | Median `d` (Max `d`) | Strict Cand Recall (`hits/elig`, 95% CI) | Cond. `d <= 3` Recall (`hits/d<=3`) | Mean Cands | Indexed TPR | Indexed FPR | Indexed F1 |
+|---|---:|---|---|---:|---:|---:|---:|
+| `original` | `0.0` (`0`) | `1.0 (10/10, [0.7225, 1.0])` | `1.0 (10/10)` | `0.85` | `1.0` | `0.3` | `0.8695` |
+| `jpeg_q85` | `5.0` (`8`) | `0.8 (8/10, [0.4902, 0.9433])` | `1.0 (2/2)` | `0.70` | `0.8` | `0.3` | `0.7619` |
+| `jpeg_q60` | `5.0` (`14`) | `0.9 (9/10, [0.5958, 0.9821])` | `1.0 (2/2)` | `0.75` | `0.7` | `0.1` | `0.7778` |
+| `resize_75pct` | `5.0` (`10`) | `0.8 (8/10, [0.4902, 0.9433])` | `1.0 (3/3)` | `0.75` | `0.8` | `0.3` | `0.7619` |
+| `crop_10pct` | `13.0` (`20`) | `0.6 (6/10, [0.3127, 0.8318])` | `N/A (0/0)` | `0.80` | `0.3` | `0.2` | `0.4000` |
+| `screenshot_like_png` | `4.0` (`8`) | `0.9 (9/10, [0.5958, 0.9821])` | `1.0 (4/4)` | `0.80` | `0.9` | `0.3` | `0.8182` |
+| `color_shift` | `7.0` (`10`) | `0.8 (8/10, [0.4902, 0.9433])` | `1.0 (4/4)` | `0.75` | `0.7` | `0.3` | `0.7000` |
+| `metadata_strip` | `0.0` (`2`) | `1.0 (10/10, [0.7225, 1.0])` | `1.0 (10/10)` | `0.85` | `1.0` | `0.3` | `0.8695` |
+| `metadata_preserve` | `0.0` (`2`) | `1.0 (10/10, [0.7225, 1.0])` | `1.0 (10/10)` | `0.85` | `1.0` | `0.3` | `0.8695` |
+| `repeated_jpeg_85_70` | `8.0` (`12`) | `0.8 (8/10, [0.4902, 0.9433])` | `1.0 (2/2)` | `0.70` | `0.7` | `0.2` | `0.7369` |
+| `chain_resize_recompress_strip` | `4.0` (`10`) | `0.9 (9/10, [0.5958, 0.9821])` | `1.0 (2/2)` | `0.70` | `0.8` | `0.3` | `0.7619` |
 
 ### Key Failure Modes & Generalization Disclosures
 - **ELA recompression collapse:** `ela_core_jpeg` TPR drops from `1.0` to `0.0` under `jpeg_q60`, `repeated_jpeg_85_70`, and `chain_resize_recompress_strip` because uniform low-quality re-encoding erases local Q90 error-level contrast.

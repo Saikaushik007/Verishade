@@ -12,7 +12,9 @@ Supported deterministic operations:
                      (explicitly NOT equivalent to a genuine OS/browser screenshot).
   - color_adjust: Deterministic brightness, contrast, and color saturation shifts.
   - metadata_strip: Re-encode stripping EXIF/ICC/text metadata chunks.
-  - metadata_preserve: Re-encode preserving existing EXIF bytes (or deterministic synthetic EXIF).
+  - metadata_preserve: Re-encode as JPEG preserving existing JPEG EXIF bytes (or deterministic
+                       synthetic EXIF when requested). Scoped to JPEG EXIF only; does NOT claim
+                       universal metadata preservation across PNG/WebP XMP/tEXt/iTXt chunks.
 
 All operations enforce input byte limits, decompression-bomb pixel limits, dimension bounds,
 and strict parameter validation.

@@ -69,6 +69,7 @@ from benchmarks.scientific_validation import (
 from benchmarks.statistical_benchmark import (
     _validate_comparison_compatibility,
     compute_binary_metrics,
+    wilson_ci,
 )
 
 ROBUSTNESS_SCHEMA_VERSION = "9.2.0"
@@ -173,22 +174,48 @@ def validate_lineage_entry(entry: LineageDatasetEntry) -> None:
 
 
 def detect_lineage_leakage(entries: list[LineageDatasetEntry]) -> dict[str, Any]:
-    """Detect duplicate IDs, byte duplicates, cross-split SHA-256 leakage, and cross-split lineage leakage."""
+    """Detect duplicate IDs, byte duplicates, cross-split SHA-256/lineage leakage, orphans, and cycles."""
     id_counts = Counter(e.sample_id for e in entries)
     duplicate_ids = sorted(sid for sid, cnt in id_counts.items() if cnt > 1)
+    by_id: dict[str, LineageDatasetEntry] = {}
+    for e in entries:
+        by_id.setdefault(e.sample_id, e)
     known_ids = set(id_counts.keys())
 
     sha_to_splits: dict[str, set[str]] = defaultdict(set)
     root_to_splits: dict[str, set[str]] = defaultdict(set)
     split_sha_counts: dict[str, Counter[str]] = defaultdict(Counter)
     orphaned_parents: list[str] = []
+    self_referential_parents: list[str] = []
+    root_mismatches: list[str] = []
+    cyclic_samples: set[str] = set()
 
     for e in entries:
         sha_to_splits[e.sha256].add(e.split)
         root_to_splits[e.root_original_id].add(e.split)
         split_sha_counts[e.split][e.sha256] += 1
-        if e.parent_sample_id is not None and e.parent_sample_id not in known_ids:
-            orphaned_parents.append(e.sample_id)
+        if e.parent_sample_id is not None:
+            if e.parent_sample_id == e.sample_id:
+                self_referential_parents.append(e.sample_id)
+            elif e.parent_sample_id not in known_ids:
+                orphaned_parents.append(e.sample_id)
+            else:
+                parent_entry = by_id[e.parent_sample_id]
+                if e.root_original_id != parent_entry.root_original_id:
+                    root_mismatches.append(e.sample_id)
+        elif e.root_original_id != e.sample_id:
+            root_mismatches.append(e.sample_id)
+
+    # Cycle detection across parent_sample_id pointers
+    for e in entries:
+        seen: set[str] = set()
+        curr: LineageDatasetEntry | None = e
+        while curr is not None and curr.parent_sample_id is not None:
+            if curr.sample_id in seen:
+                cyclic_samples.update(seen)
+                break
+            seen.add(curr.sample_id)
+            curr = by_id.get(curr.parent_sample_id)
 
     cross_split_hashes = sorted(sha for sha, splits in sha_to_splits.items() if len(splits) > 1)
     cross_split_lineages = sorted(root for root, splits in root_to_splits.items() if len(splits) > 1)
@@ -198,6 +225,9 @@ def detect_lineage_leakage(entries: list[LineageDatasetEntry]) -> dict[str, Any]
         if any(cnt > 1 for cnt in counts.values())
     }
     orphaned_parents.sort()
+    self_referential_parents.sort()
+    root_mismatches.sort()
+    cyclic_list = sorted(cyclic_samples)
 
     leakage_free = not (
         duplicate_ids
@@ -205,6 +235,9 @@ def detect_lineage_leakage(entries: list[LineageDatasetEntry]) -> dict[str, Any]
         or cross_split_lineages
         or within_split_dups
         or orphaned_parents
+        or self_referential_parents
+        or root_mismatches
+        or cyclic_list
     )
     return {
         "leakage_free": leakage_free,
@@ -213,6 +246,9 @@ def detect_lineage_leakage(entries: list[LineageDatasetEntry]) -> dict[str, Any]
         "cross_split_lineage_leakage": cross_split_lineages,
         "within_split_sha256_duplicates": within_split_dups,
         "orphaned_parent_references": orphaned_parents,
+        "self_referential_parents": self_referential_parents,
+        "root_original_mismatches": root_mismatches,
+        "cyclic_lineage_samples": cyclic_list,
     }
 
 
@@ -471,6 +507,64 @@ def _delta_opt(base_val: float | None, cond_val: float | None) -> float | None:
     return round(cond_val - base_val, 4)
 
 
+def compute_phash_retrieval_metrics(
+    positive_records: list[dict[str, Any]],
+    *,
+    gallery_size: int,
+    all_candidate_counts: list[int] | None = None,
+    excluded_queries: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Compute strict and conditional pHash band-retrieval metrics with explicit denominators and Wilson 95% CIs.
+
+    Each item in `positive_records` represents one eligible positive query:
+      {"true_distance": int, "target_in_candidates": bool, "candidate_count": int}
+    Queries with empty candidate sets (`candidate_count == 0`, `target_in_candidates == False`)
+    are strictly counted as misses in `strict_candidate_recall`.
+    """
+    excluded = list(excluded_queries or [])
+    eligible_total = len(positive_records)
+    strict_found = sum(1 for r in positive_records if bool(r["target_in_candidates"]))
+
+    d_le3_records = [r for r in positive_records if int(r["true_distance"]) <= 3]
+    d_le3_total = len(d_le3_records)
+    d_le3_found = sum(1 for r in d_le3_records if bool(r["target_in_candidates"]))
+
+    d_4_8_records = [r for r in positive_records if 4 <= int(r["true_distance"]) <= SIMILARITY_HAMMING_THRESHOLD]
+    d_4_8_total = len(d_4_8_records)
+    d_4_8_found = sum(1 for r in d_4_8_records if bool(r["target_in_candidates"]))
+
+    cand_counts = (
+        list(all_candidate_counts)
+        if all_candidate_counts is not None
+        else [int(r["candidate_count"]) for r in positive_records]
+    )
+    mean_cands = round(float(np.mean(cand_counts)), 2) if cand_counts else 0.0
+
+    strict_recall = round(strict_found / eligible_total, 4) if eligible_total > 0 else None
+    cond_d_le3_recall = round(d_le3_found / d_le3_total, 4) if d_le3_total > 0 else None
+    cond_d_4_8_recall = round(d_4_8_found / d_4_8_total, 4) if d_4_8_total > 0 else None
+
+    return {
+        "eligible_positive_queries": eligible_total,
+        "excluded_query_count": len(excluded),
+        "excluded_queries": excluded,
+        "strict_target_hits": strict_found,
+        "strict_candidate_recall": strict_recall,
+        "strict_candidate_recall_ci95": wilson_ci(strict_found, eligible_total),
+        "conditional_d_le_3_hits": d_le3_found,
+        "conditional_d_le_3_eligible": d_le3_total,
+        "conditional_d_le_3_band_recall": cond_d_le3_recall,
+        "conditional_d_le_3_band_recall_ci95": wilson_ci(d_le3_found, d_le3_total),
+        "conditional_d_4_to_8_hits": d_4_8_found,
+        "conditional_d_4_to_8_eligible": d_4_8_total,
+        "conditional_d_4_to_8_band_recall": cond_d_4_8_recall,
+        "conditional_d_4_to_8_band_recall_ci95": wilson_ci(d_4_8_found, d_4_8_total),
+        "mean_candidates_retrieved": mean_cands,
+        "max_candidates_retrieved": max(cand_counts) if cand_counts else 0,
+        "candidate_reduction_ratio": round(1.0 - (mean_cands / max(1, gallery_size)), 4),
+    }
+
+
 def evaluate_phash_robustness_by_condition(
     *,
     seed: int = DEFAULT_SEED,
@@ -508,16 +602,20 @@ def evaluate_phash_robustness_by_condition(
     per_condition: dict[str, Any] = {}
     for cond_name, steps in conditions.items():
         pos_distances: list[int] = []
+        pos_records: list[dict[str, Any]] = []
+        excluded_queries: list[dict[str, str]] = []
         cand_counts: list[int] = []
-        d_le3_total = d_le3_found = 0
-        d_4_8_total = d_4_8_found = 0
         cls_tp = cls_fp = cls_tn = cls_fn = 0
         ref_tp = ref_fp = ref_tn = ref_fn = 0
 
         for idx in range(min(n_positive_queries, gallery_size)):
-            transformed = apply_transform_chain(gallery_raws[idx], steps, source_id=f"gal-{idx:02d}")
-            with Image.open(BytesIO(transformed.output_bytes)) as qim:
-                qh = perceptual_hash_from_image(qim)
+            try:
+                transformed = apply_transform_chain(gallery_raws[idx], steps, source_id=f"gal-{idx:02d}")
+                with Image.open(BytesIO(transformed.output_bytes)) as qim:
+                    qh = perceptual_hash_from_image(qim)
+            except Exception as exc:  # pragma: no cover - defensive disclosure
+                excluded_queries.append({"query_id": f"gal-{idx:02d}", "reason": str(exc)})
+                continue
 
             cands: set[int] = set()
             for b in compute_phash_bands(qh):
@@ -526,14 +624,13 @@ def evaluate_phash_robustness_by_condition(
 
             true_d = hamming_distance(qh, gallery_hashes[idx])
             pos_distances.append(true_d)
-            if true_d <= 3:
-                d_le3_total += 1
-                if idx in cands:
-                    d_le3_found += 1
-            elif 4 <= true_d <= SIMILARITY_HAMMING_THRESHOLD:
-                d_4_8_total += 1
-                if idx in cands:
-                    d_4_8_found += 1
+            pos_records.append(
+                {
+                    "true_distance": true_d,
+                    "target_in_candidates": idx in cands,
+                    "candidate_count": len(cands),
+                }
+            )
 
             ref_hit = any(hamming_distance(qh, gh) <= SIMILARITY_HAMMING_THRESHOLD for gh in gallery_hashes)
             idx_hit = any(hamming_distance(qh, gallery_hashes[c]) <= SIMILARITY_HAMMING_THRESHOLD for c in cands)
@@ -547,9 +644,13 @@ def evaluate_phash_robustness_by_condition(
                 cls_fn += 1
 
         for n_idx, nraw in enumerate(neg_raws):
-            transformed_neg = apply_transform_chain(nraw, steps, source_id=f"neg-{n_idx:02d}")
-            with Image.open(BytesIO(transformed_neg.output_bytes)) as nim:
-                qh = perceptual_hash_from_image(nim)
+            try:
+                transformed_neg = apply_transform_chain(nraw, steps, source_id=f"neg-{n_idx:02d}")
+                with Image.open(BytesIO(transformed_neg.output_bytes)) as nim:
+                    qh = perceptual_hash_from_image(nim)
+            except Exception as exc:  # pragma: no cover - defensive disclosure
+                excluded_queries.append({"query_id": f"neg-{n_idx:02d}", "reason": str(exc)})
+                continue
             cands = set()
             for b in compute_phash_bands(qh):
                 cands.update(band_index.get(b, set()))
@@ -566,23 +667,21 @@ def evaluate_phash_robustness_by_condition(
             else:
                 cls_tn += 1
 
-        mean_cands = round(float(np.mean(cand_counts)), 2) if cand_counts else 0.0
         per_condition[cond_name] = {
+            "measurement_unit": "query_level",
             "positive_hamming_distance": {
+                "n": len(pos_distances),
                 "min": int(min(pos_distances)) if pos_distances else None,
                 "median": round(float(np.median(pos_distances)), 2) if pos_distances else None,
                 "mean": round(float(np.mean(pos_distances)), 2) if pos_distances else None,
                 "max": int(max(pos_distances)) if pos_distances else None,
             },
-            "candidate_generation": {
-                "mean_candidates_retrieved": mean_cands,
-                "max_candidates_retrieved": max(cand_counts) if cand_counts else 0,
-                "candidate_reduction_ratio": round(1.0 - (mean_cands / max(1, gallery_size)), 4),
-                "d_le_3_total": d_le3_total,
-                "d_le_3_candidate_recall": round(d_le3_found / d_le3_total, 4) if d_le3_total else None,
-                "d_4_to_8_total": d_4_8_total,
-                "d_4_to_8_candidate_recall": round(d_4_8_found / d_4_8_total, 4) if d_4_8_total else None,
-            },
+            "candidate_generation": compute_phash_retrieval_metrics(
+                pos_records,
+                gallery_size=gallery_size,
+                all_candidate_counts=cand_counts,
+                excluded_queries=excluded_queries,
+            ),
             "indexed_classification_metrics": compute_binary_metrics(cls_tp, cls_fp, cls_tn, cls_fn),
             "exhaustive_reference_metrics": compute_binary_metrics(ref_tp, ref_fp, ref_tn, ref_fn),
         }
@@ -692,6 +791,7 @@ def run_robustness_benchmark(
         sample_alteration_classes = sorted({e.content_alteration_class for e, _ in items})
         sample_formats = sorted({e.image_format for e, _ in items})
         robustness_by_condition[cond_name] = {
+            "measurement_unit": "sample_level",
             "sample_count": len(items),
             "independent_originals": len({e.root_original_id for e, _ in items}),
             "content_alteration_classes": sample_alteration_classes,
@@ -762,18 +862,29 @@ def format_markdown(report: dict[str, Any]) -> str:
 
     lines.extend([
         "",
-        "## pHash Candidate Retrieval vs Final Classification (`d <= 8`) by Condition",
-        "| Condition | Median d (Max d) | d<=3 Band Recall | Mean Cands | Indexed TPR | Indexed FPR | Indexed F1 |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "## pHash Candidate Retrieval vs Final Classification (`d <= 8`) by Condition (Query-Level)",
+        "| Condition | Median d (Max d) | Strict Cand Recall (hits/elig, 95% CI) | Cond. d<=3 Recall (hits/d<=3) | Mean Cands | Indexed TPR | Indexed FPR | Indexed F1 |",
+        "|---|---:|---|---|---:|---:|---:|---:|",
     ])
     for cond_name, pdata in ph.items():
         dist = pdata["positive_hamming_distance"]
         cg = pdata["candidate_generation"]
         ic = pdata["indexed_classification_metrics"]
-        d3 = cg["d_le_3_candidate_recall"]
-        d3_str = f"{d3} ({cg['d_le_3_total']})" if d3 is not None else "N/A (0)"
+        sr = cg["strict_candidate_recall"]
+        sr_ci = cg["strict_candidate_recall_ci95"]
+        sr_str = (
+            f"{sr} ({cg['strict_target_hits']}/{cg['eligible_positive_queries']}, [{sr_ci['ci95_low']}, {sr_ci['ci95_high']}])"
+            if sr is not None and sr_ci is not None
+            else f"N/A (0/{cg['eligible_positive_queries']})"
+        )
+        d3 = cg["conditional_d_le_3_band_recall"]
+        d3_str = (
+            f"{d3} ({cg['conditional_d_le_3_hits']}/{cg['conditional_d_le_3_eligible']})"
+            if d3 is not None
+            else "N/A (0/0)"
+        )
         lines.append(
-            f"| `{cond_name}` | `{dist['median']}` (`{dist['max']}`) | `{d3_str}` | `{cg['mean_candidates_retrieved']}` | `{ic['recall_tpr']}` | `{ic['fpr']}` | `{ic['f1']}` |"
+            f"| `{cond_name}` | `{dist['median']}` (`{dist['max']}`) | `{sr_str}` | `{d3_str}` | `{cg['mean_candidates_retrieved']}` | `{ic['recall_tpr']}` | `{ic['fpr']}` | `{ic['f1']}` |"
         )
 
     lines.extend(["", "## Documented Scientific Limitations"])

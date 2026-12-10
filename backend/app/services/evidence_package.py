@@ -32,6 +32,7 @@ from app.services.artifact_vault import (
 )
 from app.services.audit_logger import record_audit_event
 from app.services.evidence_graph import ACTIVE_GRAPH_CASE_STATUSES, validate_case_id
+from app.services.validation_summary import get_forensic_validation_summary
 from app.services.retention_hold import case_has_active_hold
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,7 @@ PACKAGE_SCHEMA_VERSION = "1.0"
 PACKAGE_INTEGRITY_LEVEL = "level_1_sha256"
 MANIFEST_FILENAME = "manifest.json"
 README_FILENAME = "README_VERIFICATION.txt"
+VALIDATION_DISCLOSURE_FILENAME = "validation_disclosure.json"
 
 MAX_EXPORT_INVESTIGATIONS = 100
 MAX_EXPORT_ENTRIES = 500
@@ -357,6 +359,16 @@ async def export_case_evidence_package(
                 arcname="case/case.json",
                 data=_canonical_json_bytes(case_meta),
                 role="case_metadata",
+                content_type="application/json",
+            )
+
+            # 2b. Scientific validation & limitations disclosure (Stage 9.5)
+            validation_payload = get_forensic_validation_summary().model_dump()
+            _register_and_write(
+                zf,
+                arcname=VALIDATION_DISCLOSURE_FILENAME,
+                data=_canonical_json_bytes(validation_payload),
+                role="validation_disclosure",
                 content_type="application/json",
             )
 

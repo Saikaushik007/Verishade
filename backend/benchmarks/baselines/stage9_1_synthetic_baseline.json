@@ -1,0 +1,901 @@
+{
+  "dataset_governance": {
+    "by_category": {
+      "authentic_standard": 16,
+      "hard_negative_high_contrast_edges": 2,
+      "hard_negative_high_iso_noise": 2,
+      "hard_negative_mixed_texture": 2,
+      "hard_negative_periodic_grid": 2,
+      "hard_negative_social_resave": 2,
+      "noise_splice": 16
+    },
+    "by_provenance": {
+      "synthetic": 42
+    },
+    "by_split": {
+      "calibration": 21,
+      "evaluation": 21
+    },
+    "dataset_id": "verishade-synthetic-v9.1-seed-2026091",
+    "independent_external_samples": 0,
+    "leakage_check": {
+      "cross_split_sha256_leakage": [],
+      "duplicate_sample_ids": [],
+      "leakage_free": true,
+      "within_split_sha256_duplicates": {}
+    },
+    "licenses": [
+      "MIT-synthetic-generated"
+    ],
+    "manifest_sha256": "6c2335673b8f950f0c7747c28455662de822b3c16906ef7b571b4ea37e640793",
+    "total_samples": 42
+  },
+  "experiment_metadata": {
+    "calibration_seed": 2026091,
+    "dataset_id": "verishade-synthetic-v9.1-seed-2026091",
+    "evaluation_seed": 2036091,
+    "evaluation_status": "exploratory_synthetic",
+    "experiment_id": "exp_d02af7a67fd02b59",
+    "manifest_sha256": "6c2335673b8f950f0c7747c28455662de822b3c16906ef7b571b4ea37e640793",
+    "python_version": "3.14.2",
+    "schema_version": "9.1.0",
+    "seed": 2026091
+  },
+  "limitations": [
+    "Default runs evaluate deterministic synthetic datasets (`evaluation_status = exploratory_synthetic`); synthetic metrics do NOT establish wild real-world camera accuracy.",
+    "Small sample sizes produce wide Wilson 95% confidence intervals; narrow synthetic intervals reflect controlled-scene consistency, not real-world population variance.",
+    "No independently sourced external real-world forensic corpus is bundled due to copyright and licensing governance; supply an audited external manifest when available.",
+    "Benchmark execution is strictly isolated from production request paths and does not modify production trust scores or thresholds."
+  ],
+  "phash_retrieval_vs_classification": {
+    "candidate_generation": {
+      "candidate_reduction_ratio": 0.9567,
+      "d_4_to_8_candidate_recall": 0.8333,
+      "d_4_to_8_total": 6,
+      "d_le_3_candidate_recall": 1.0,
+      "d_le_3_total": 5,
+      "max_candidates_retrieved": 2,
+      "mean_candidates_retrieved": 1.04
+    },
+    "exhaustive_reference_metrics": {
+      "balanced_accuracy": 0.7917,
+      "confidence_intervals_95": {
+        "fpr": {
+          "ci95_high": 0.6094,
+          "ci95_low": 0.1381,
+          "low_sample_warning": false,
+          "n": 12,
+          "point_estimate": 0.3333
+        },
+        "precision": {
+          "ci95_high": 0.891,
+          "ci95_low": 0.4805,
+          "low_sample_warning": false,
+          "n": 15,
+          "point_estimate": 0.7333
+        },
+        "recall_tpr": {
+          "ci95_high": 0.9851,
+          "ci95_low": 0.6461,
+          "low_sample_warning": false,
+          "n": 12,
+          "point_estimate": 0.9167
+        },
+        "specificity_tnr": {
+          "ci95_high": 0.8619,
+          "ci95_low": 0.3906,
+          "low_sample_warning": false,
+          "n": 12,
+          "point_estimate": 0.6667
+        }
+      },
+      "confusion_matrix": {
+        "fn": 1,
+        "fp": 4,
+        "tn": 8,
+        "tp": 11
+      },
+      "f1": 0.8148,
+      "fnr": 0.0833,
+      "fpr": 0.3333,
+      "negatives": 12,
+      "positives": 12,
+      "precision": 0.7333,
+      "recall_tpr": 0.9167,
+      "sample_warnings": [],
+      "specificity_tnr": 0.6667
+    },
+    "gallery_size": 24,
+    "indexed_classification_metrics": {
+      "balanced_accuracy": 0.75,
+      "confidence_intervals_95": {
+        "fpr": {
+          "ci95_high": 0.6094,
+          "ci95_low": 0.1381,
+          "low_sample_warning": false,
+          "n": 12,
+          "point_estimate": 0.3333
+        },
+        "precision": {
+          "ci95_high": 0.8828,
+          "ci95_low": 0.4535,
+          "low_sample_warning": false,
+          "n": 14,
+          "point_estimate": 0.7143
+        },
+        "recall_tpr": {
+          "ci95_high": 0.953,
+          "ci95_low": 0.552,
+          "low_sample_warning": false,
+          "n": 12,
+          "point_estimate": 0.8333
+        },
+        "specificity_tnr": {
+          "ci95_high": 0.8619,
+          "ci95_low": 0.3906,
+          "low_sample_warning": false,
+          "n": 12,
+          "point_estimate": 0.6667
+        }
+      },
+      "confusion_matrix": {
+        "fn": 2,
+        "fp": 4,
+        "tn": 8,
+        "tp": 10
+      },
+      "f1": 0.7692,
+      "fnr": 0.1667,
+      "fpr": 0.3333,
+      "negatives": 12,
+      "positives": 12,
+      "precision": 0.7143,
+      "recall_tpr": 0.8333,
+      "sample_warnings": [],
+      "specificity_tnr": 0.6667
+    },
+    "threshold_d": 8
+  },
+  "splits": {
+    "calibration": {
+      "copy_move": {
+        "hard_negative_only": {
+          "balanced_accuracy": null,
+          "confidence_intervals_95": {
+            "fpr": {
+              "ci95_high": 0.8824,
+              "ci95_low": 0.2307,
+              "low_sample_warning": true,
+              "n": 5,
+              "point_estimate": 0.6
+            },
+            "precision": {
+              "ci95_high": 0.5615,
+              "ci95_low": 0.0,
+              "low_sample_warning": true,
+              "n": 3,
+              "point_estimate": 0.0
+            },
+            "recall_tpr": null,
+            "specificity_tnr": {
+              "ci95_high": 0.7693,
+              "ci95_low": 0.1176,
+              "low_sample_warning": true,
+              "n": 5,
+              "point_estimate": 0.4
+            }
+          },
+          "confusion_matrix": {
+            "fn": 0,
+            "fp": 3,
+            "tn": 2,
+            "tp": 0
+          },
+          "f1": null,
+          "fnr": null,
+          "fpr": 0.6,
+          "negatives": 5,
+          "positives": 0,
+          "precision": 0.0,
+          "recall_tpr": null,
+          "sample_warnings": [
+            "No positive samples; recall_tpr, fnr, and f1 are undefined.",
+            "Low negative sample count (n=5 < 10); wide CI."
+          ],
+          "specificity_tnr": 0.4
+        },
+        "overall": {
+          "balanced_accuracy": 0.3846,
+          "confidence_intervals_95": {
+            "fpr": {
+              "ci95_high": 0.5026,
+              "ci95_low": 0.0818,
+              "low_sample_warning": false,
+              "n": 13,
+              "point_estimate": 0.2308
+            },
+            "precision": {
+              "ci95_high": 0.5615,
+              "ci95_low": 0.0,
+              "low_sample_warning": true,
+              "n": 3,
+              "point_estimate": 0.0
+            },
+            "recall_tpr": {
+              "ci95_high": 0.3244,
+              "ci95_low": 0.0,
+              "low_sample_warning": true,
+              "n": 8,
+              "point_estimate": 0.0
+            },
+            "specificity_tnr": {
+              "ci95_high": 0.9182,
+              "ci95_low": 0.4974,
+              "low_sample_warning": false,
+              "n": 13,
+              "point_estimate": 0.7692
+            }
+          },
+          "confusion_matrix": {
+            "fn": 8,
+            "fp": 3,
+            "tn": 10,
+            "tp": 0
+          },
+          "f1": 0.0,
+          "fnr": 1.0,
+          "fpr": 0.2308,
+          "negatives": 13,
+          "positives": 8,
+          "precision": 0.0,
+          "recall_tpr": 0.0,
+          "sample_warnings": [
+            "Low positive sample count (n=8 < 10); wide CI."
+          ],
+          "specificity_tnr": 0.7692
+        },
+        "trust_score_impact": 0.0
+      },
+      "ela_core_jpeg": {
+        "hard_negative_only": {
+          "balanced_accuracy": null,
+          "confidence_intervals_95": {
+            "fpr": {
+              "ci95_high": 0.4345,
+              "ci95_low": 0.0,
+              "low_sample_warning": true,
+              "n": 5,
+              "point_estimate": 0.0
+            },
+            "precision": null,
+            "recall_tpr": null,
+            "specificity_tnr": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.5655,
+              "low_sample_warning": true,
+              "n": 5,
+              "point_estimate": 1.0
+            }
+          },
+          "confusion_matrix": {
+            "fn": 0,
+            "fp": 0,
+            "tn": 5,
+            "tp": 0
+          },
+          "f1": null,
+          "fnr": null,
+          "fpr": 0.0,
+          "negatives": 5,
+          "positives": 0,
+          "precision": null,
+          "recall_tpr": null,
+          "sample_warnings": [
+            "No positive samples; recall_tpr, fnr, and f1 are undefined.",
+            "Low negative sample count (n=5 < 10); wide CI."
+          ],
+          "specificity_tnr": 1.0
+        },
+        "overall": {
+          "balanced_accuracy": 1.0,
+          "confidence_intervals_95": {
+            "fpr": {
+              "ci95_high": 0.2281,
+              "ci95_low": 0.0,
+              "low_sample_warning": false,
+              "n": 13,
+              "point_estimate": 0.0
+            },
+            "precision": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.6756,
+              "low_sample_warning": true,
+              "n": 8,
+              "point_estimate": 1.0
+            },
+            "recall_tpr": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.6756,
+              "low_sample_warning": true,
+              "n": 8,
+              "point_estimate": 1.0
+            },
+            "specificity_tnr": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.7719,
+              "low_sample_warning": false,
+              "n": 13,
+              "point_estimate": 1.0
+            }
+          },
+          "confusion_matrix": {
+            "fn": 0,
+            "fp": 0,
+            "tn": 13,
+            "tp": 8
+          },
+          "f1": 1.0,
+          "fnr": 0.0,
+          "fpr": 0.0,
+          "negatives": 13,
+          "positives": 8,
+          "precision": 1.0,
+          "recall_tpr": 1.0,
+          "sample_warnings": [
+            "Low positive sample count (n=8 < 10); wide CI."
+          ],
+          "specificity_tnr": 1.0
+        },
+        "trust_score_impact": -0.08
+      },
+      "jpeg_dqt_ghost": {
+        "hard_negative_only": {
+          "balanced_accuracy": null,
+          "confidence_intervals_95": {
+            "fpr": {
+              "ci95_high": 0.4345,
+              "ci95_low": 0.0,
+              "low_sample_warning": true,
+              "n": 5,
+              "point_estimate": 0.0
+            },
+            "precision": null,
+            "recall_tpr": null,
+            "specificity_tnr": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.5655,
+              "low_sample_warning": true,
+              "n": 5,
+              "point_estimate": 1.0
+            }
+          },
+          "confusion_matrix": {
+            "fn": 0,
+            "fp": 0,
+            "tn": 5,
+            "tp": 0
+          },
+          "f1": null,
+          "fnr": null,
+          "fpr": 0.0,
+          "negatives": 5,
+          "positives": 0,
+          "precision": null,
+          "recall_tpr": null,
+          "sample_warnings": [
+            "No positive samples; recall_tpr, fnr, and f1 are undefined.",
+            "Low negative sample count (n=5 < 10); wide CI."
+          ],
+          "specificity_tnr": 1.0
+        },
+        "overall": {
+          "balanced_accuracy": 0.5,
+          "confidence_intervals_95": {
+            "fpr": {
+              "ci95_high": 0.2281,
+              "ci95_low": 0.0,
+              "low_sample_warning": false,
+              "n": 13,
+              "point_estimate": 0.0
+            },
+            "precision": null,
+            "recall_tpr": {
+              "ci95_high": 0.3244,
+              "ci95_low": 0.0,
+              "low_sample_warning": true,
+              "n": 8,
+              "point_estimate": 0.0
+            },
+            "specificity_tnr": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.7719,
+              "low_sample_warning": false,
+              "n": 13,
+              "point_estimate": 1.0
+            }
+          },
+          "confusion_matrix": {
+            "fn": 8,
+            "fp": 0,
+            "tn": 13,
+            "tp": 0
+          },
+          "f1": 0.0,
+          "fnr": 1.0,
+          "fpr": 0.0,
+          "negatives": 13,
+          "positives": 8,
+          "precision": null,
+          "recall_tpr": 0.0,
+          "sample_warnings": [
+            "Low positive sample count (n=8 < 10); wide CI."
+          ],
+          "specificity_tnr": 1.0
+        },
+        "trust_score_impact": 0.0
+      },
+      "noise_residual": {
+        "hard_negative_only": {
+          "balanced_accuracy": null,
+          "confidence_intervals_95": {
+            "fpr": {
+              "ci95_high": 0.4345,
+              "ci95_low": 0.0,
+              "low_sample_warning": true,
+              "n": 5,
+              "point_estimate": 0.0
+            },
+            "precision": null,
+            "recall_tpr": null,
+            "specificity_tnr": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.5655,
+              "low_sample_warning": true,
+              "n": 5,
+              "point_estimate": 1.0
+            }
+          },
+          "confusion_matrix": {
+            "fn": 0,
+            "fp": 0,
+            "tn": 5,
+            "tp": 0
+          },
+          "f1": null,
+          "fnr": null,
+          "fpr": 0.0,
+          "negatives": 5,
+          "positives": 0,
+          "precision": null,
+          "recall_tpr": null,
+          "sample_warnings": [
+            "No positive samples; recall_tpr, fnr, and f1 are undefined.",
+            "Low negative sample count (n=5 < 10); wide CI."
+          ],
+          "specificity_tnr": 1.0
+        },
+        "overall": {
+          "balanced_accuracy": 1.0,
+          "confidence_intervals_95": {
+            "fpr": {
+              "ci95_high": 0.2281,
+              "ci95_low": 0.0,
+              "low_sample_warning": false,
+              "n": 13,
+              "point_estimate": 0.0
+            },
+            "precision": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.6756,
+              "low_sample_warning": true,
+              "n": 8,
+              "point_estimate": 1.0
+            },
+            "recall_tpr": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.6756,
+              "low_sample_warning": true,
+              "n": 8,
+              "point_estimate": 1.0
+            },
+            "specificity_tnr": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.7719,
+              "low_sample_warning": false,
+              "n": 13,
+              "point_estimate": 1.0
+            }
+          },
+          "confusion_matrix": {
+            "fn": 0,
+            "fp": 0,
+            "tn": 13,
+            "tp": 8
+          },
+          "f1": 1.0,
+          "fnr": 0.0,
+          "fpr": 0.0,
+          "negatives": 13,
+          "positives": 8,
+          "precision": 1.0,
+          "recall_tpr": 1.0,
+          "sample_warnings": [
+            "Low positive sample count (n=8 < 10); wide CI."
+          ],
+          "specificity_tnr": 1.0
+        },
+        "trust_score_impact": 0.0
+      }
+    },
+    "evaluation": {
+      "copy_move": {
+        "hard_negative_only": {
+          "balanced_accuracy": null,
+          "confidence_intervals_95": {
+            "fpr": {
+              "ci95_high": 0.8824,
+              "ci95_low": 0.2307,
+              "low_sample_warning": true,
+              "n": 5,
+              "point_estimate": 0.6
+            },
+            "precision": {
+              "ci95_high": 0.5615,
+              "ci95_low": 0.0,
+              "low_sample_warning": true,
+              "n": 3,
+              "point_estimate": 0.0
+            },
+            "recall_tpr": null,
+            "specificity_tnr": {
+              "ci95_high": 0.7693,
+              "ci95_low": 0.1176,
+              "low_sample_warning": true,
+              "n": 5,
+              "point_estimate": 0.4
+            }
+          },
+          "confusion_matrix": {
+            "fn": 0,
+            "fp": 3,
+            "tn": 2,
+            "tp": 0
+          },
+          "f1": null,
+          "fnr": null,
+          "fpr": 0.6,
+          "negatives": 5,
+          "positives": 0,
+          "precision": 0.0,
+          "recall_tpr": null,
+          "sample_warnings": [
+            "No positive samples; recall_tpr, fnr, and f1 are undefined.",
+            "Low negative sample count (n=5 < 10); wide CI."
+          ],
+          "specificity_tnr": 0.4
+        },
+        "overall": {
+          "balanced_accuracy": 0.3846,
+          "confidence_intervals_95": {
+            "fpr": {
+              "ci95_high": 0.5026,
+              "ci95_low": 0.0818,
+              "low_sample_warning": false,
+              "n": 13,
+              "point_estimate": 0.2308
+            },
+            "precision": {
+              "ci95_high": 0.5615,
+              "ci95_low": 0.0,
+              "low_sample_warning": true,
+              "n": 3,
+              "point_estimate": 0.0
+            },
+            "recall_tpr": {
+              "ci95_high": 0.3244,
+              "ci95_low": 0.0,
+              "low_sample_warning": true,
+              "n": 8,
+              "point_estimate": 0.0
+            },
+            "specificity_tnr": {
+              "ci95_high": 0.9182,
+              "ci95_low": 0.4974,
+              "low_sample_warning": false,
+              "n": 13,
+              "point_estimate": 0.7692
+            }
+          },
+          "confusion_matrix": {
+            "fn": 8,
+            "fp": 3,
+            "tn": 10,
+            "tp": 0
+          },
+          "f1": 0.0,
+          "fnr": 1.0,
+          "fpr": 0.2308,
+          "negatives": 13,
+          "positives": 8,
+          "precision": 0.0,
+          "recall_tpr": 0.0,
+          "sample_warnings": [
+            "Low positive sample count (n=8 < 10); wide CI."
+          ],
+          "specificity_tnr": 0.7692
+        },
+        "trust_score_impact": 0.0
+      },
+      "ela_core_jpeg": {
+        "hard_negative_only": {
+          "balanced_accuracy": null,
+          "confidence_intervals_95": {
+            "fpr": {
+              "ci95_high": 0.4345,
+              "ci95_low": 0.0,
+              "low_sample_warning": true,
+              "n": 5,
+              "point_estimate": 0.0
+            },
+            "precision": null,
+            "recall_tpr": null,
+            "specificity_tnr": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.5655,
+              "low_sample_warning": true,
+              "n": 5,
+              "point_estimate": 1.0
+            }
+          },
+          "confusion_matrix": {
+            "fn": 0,
+            "fp": 0,
+            "tn": 5,
+            "tp": 0
+          },
+          "f1": null,
+          "fnr": null,
+          "fpr": 0.0,
+          "negatives": 5,
+          "positives": 0,
+          "precision": null,
+          "recall_tpr": null,
+          "sample_warnings": [
+            "No positive samples; recall_tpr, fnr, and f1 are undefined.",
+            "Low negative sample count (n=5 < 10); wide CI."
+          ],
+          "specificity_tnr": 1.0
+        },
+        "overall": {
+          "balanced_accuracy": 1.0,
+          "confidence_intervals_95": {
+            "fpr": {
+              "ci95_high": 0.2281,
+              "ci95_low": 0.0,
+              "low_sample_warning": false,
+              "n": 13,
+              "point_estimate": 0.0
+            },
+            "precision": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.6756,
+              "low_sample_warning": true,
+              "n": 8,
+              "point_estimate": 1.0
+            },
+            "recall_tpr": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.6756,
+              "low_sample_warning": true,
+              "n": 8,
+              "point_estimate": 1.0
+            },
+            "specificity_tnr": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.7719,
+              "low_sample_warning": false,
+              "n": 13,
+              "point_estimate": 1.0
+            }
+          },
+          "confusion_matrix": {
+            "fn": 0,
+            "fp": 0,
+            "tn": 13,
+            "tp": 8
+          },
+          "f1": 1.0,
+          "fnr": 0.0,
+          "fpr": 0.0,
+          "negatives": 13,
+          "positives": 8,
+          "precision": 1.0,
+          "recall_tpr": 1.0,
+          "sample_warnings": [
+            "Low positive sample count (n=8 < 10); wide CI."
+          ],
+          "specificity_tnr": 1.0
+        },
+        "trust_score_impact": -0.08
+      },
+      "jpeg_dqt_ghost": {
+        "hard_negative_only": {
+          "balanced_accuracy": null,
+          "confidence_intervals_95": {
+            "fpr": {
+              "ci95_high": 0.4345,
+              "ci95_low": 0.0,
+              "low_sample_warning": true,
+              "n": 5,
+              "point_estimate": 0.0
+            },
+            "precision": null,
+            "recall_tpr": null,
+            "specificity_tnr": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.5655,
+              "low_sample_warning": true,
+              "n": 5,
+              "point_estimate": 1.0
+            }
+          },
+          "confusion_matrix": {
+            "fn": 0,
+            "fp": 0,
+            "tn": 5,
+            "tp": 0
+          },
+          "f1": null,
+          "fnr": null,
+          "fpr": 0.0,
+          "negatives": 5,
+          "positives": 0,
+          "precision": null,
+          "recall_tpr": null,
+          "sample_warnings": [
+            "No positive samples; recall_tpr, fnr, and f1 are undefined.",
+            "Low negative sample count (n=5 < 10); wide CI."
+          ],
+          "specificity_tnr": 1.0
+        },
+        "overall": {
+          "balanced_accuracy": 0.5,
+          "confidence_intervals_95": {
+            "fpr": {
+              "ci95_high": 0.2281,
+              "ci95_low": 0.0,
+              "low_sample_warning": false,
+              "n": 13,
+              "point_estimate": 0.0
+            },
+            "precision": null,
+            "recall_tpr": {
+              "ci95_high": 0.3244,
+              "ci95_low": 0.0,
+              "low_sample_warning": true,
+              "n": 8,
+              "point_estimate": 0.0
+            },
+            "specificity_tnr": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.7719,
+              "low_sample_warning": false,
+              "n": 13,
+              "point_estimate": 1.0
+            }
+          },
+          "confusion_matrix": {
+            "fn": 8,
+            "fp": 0,
+            "tn": 13,
+            "tp": 0
+          },
+          "f1": 0.0,
+          "fnr": 1.0,
+          "fpr": 0.0,
+          "negatives": 13,
+          "positives": 8,
+          "precision": null,
+          "recall_tpr": 0.0,
+          "sample_warnings": [
+            "Low positive sample count (n=8 < 10); wide CI."
+          ],
+          "specificity_tnr": 1.0
+        },
+        "trust_score_impact": 0.0
+      },
+      "noise_residual": {
+        "hard_negative_only": {
+          "balanced_accuracy": null,
+          "confidence_intervals_95": {
+            "fpr": {
+              "ci95_high": 0.4345,
+              "ci95_low": 0.0,
+              "low_sample_warning": true,
+              "n": 5,
+              "point_estimate": 0.0
+            },
+            "precision": null,
+            "recall_tpr": null,
+            "specificity_tnr": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.5655,
+              "low_sample_warning": true,
+              "n": 5,
+              "point_estimate": 1.0
+            }
+          },
+          "confusion_matrix": {
+            "fn": 0,
+            "fp": 0,
+            "tn": 5,
+            "tp": 0
+          },
+          "f1": null,
+          "fnr": null,
+          "fpr": 0.0,
+          "negatives": 5,
+          "positives": 0,
+          "precision": null,
+          "recall_tpr": null,
+          "sample_warnings": [
+            "No positive samples; recall_tpr, fnr, and f1 are undefined.",
+            "Low negative sample count (n=5 < 10); wide CI."
+          ],
+          "specificity_tnr": 1.0
+        },
+        "overall": {
+          "balanced_accuracy": 1.0,
+          "confidence_intervals_95": {
+            "fpr": {
+              "ci95_high": 0.2281,
+              "ci95_low": 0.0,
+              "low_sample_warning": false,
+              "n": 13,
+              "point_estimate": 0.0
+            },
+            "precision": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.6756,
+              "low_sample_warning": true,
+              "n": 8,
+              "point_estimate": 1.0
+            },
+            "recall_tpr": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.6756,
+              "low_sample_warning": true,
+              "n": 8,
+              "point_estimate": 1.0
+            },
+            "specificity_tnr": {
+              "ci95_high": 1.0,
+              "ci95_low": 0.7719,
+              "low_sample_warning": false,
+              "n": 13,
+              "point_estimate": 1.0
+            }
+          },
+          "confusion_matrix": {
+            "fn": 0,
+            "fp": 0,
+            "tn": 13,
+            "tp": 8
+          },
+          "f1": 1.0,
+          "fnr": 0.0,
+          "fpr": 0.0,
+          "negatives": 13,
+          "positives": 8,
+          "precision": 1.0,
+          "recall_tpr": 1.0,
+          "sample_warnings": [
+            "Low positive sample count (n=8 < 10); wide CI."
+          ],
+          "specificity_tnr": 1.0
+        },
+        "trust_score_impact": 0.0
+      }
+    }
+  }
+}

@@ -90,6 +90,32 @@ jobs:
           VERISHADE_S3_TEST_SECRET_KEY: minioadmin
         run: python -m unittest discover -s tests -v
 
+      - name: Run Stage 9.5 CI calibration drift gate
+        working-directory: backend
+        env:
+          VERISHADE_ENV: testing
+        run: |
+          python benchmarks/statistical_benchmark.py --output /tmp/stage9_1_candidate.json > /dev/null
+          python benchmarks/validation_registry.py --check-drift benchmarks/baselines/stage9_1_synthetic_baseline.json /tmp/stage9_1_candidate.json
+          python - <<'PY'
+          import copy, json, subprocess, sys
+          with open("/tmp/stage9_1_candidate.json", "r", encoding="utf-8") as fh:
+              reg = json.load(fh)
+          reg["splits"]["evaluation"]["noise_residual"]["overall"]["fpr"] = 0.25
+          with open("/tmp/stage9_1_regressed.json", "w", encoding="utf-8") as fh:
+              json.dump(reg, fh)
+          proc = subprocess.run(
+              [sys.executable, "benchmarks/validation_registry.py", "--check-drift", "benchmarks/baselines/stage9_1_synthetic_baseline.json", "/tmp/stage9_1_regressed.json"],
+              capture_output=True,
+              text=True,
+          )
+          if proc.returncode != 2:
+              print(f"Expected exit code 2 for simulated FPR regression, got {proc.returncode}", file=sys.stderr)
+              print(proc.stdout, proc.stderr, file=sys.stderr)
+              sys.exit(1)
+          print("Simulated FPR regression correctly rejected with exit code 2.")
+          PY
+
       - name: Stop temporary MinIO S3 service
         if: always()
         run: docker rm -f verishade-ci-minio || true

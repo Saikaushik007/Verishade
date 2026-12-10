@@ -159,3 +159,37 @@ PYTHONPATH=backend python backend/benchmarks/robustness_benchmark.py --compare b
 - **Copy-move recompression instability:** `copy_move` FPR escalates from `0.30` on originals to `0.80` (`8/10`) under `repeated_jpeg_85_70`, further confirming that `VERISHADE_ANALYZER_COPY_MOVE_ENABLED` must remain `false` by default and all experimental analyzers must remain at `score_impact = 0.0`.
 - **pHash geometric sensitivity:** `crop_10pct` shifts median Hamming distance from `0.0` to `13.0` and drops indexed TPR from `1.0` to `0.3`.
 - **Synthetic vs real-world boundary:** `screenshot_like_png` is a synthetic rescale/PNG/metadata-strip approximation and does **not** represent genuine OS/browser screenshots or real social-media transcoding pipelines. Real-world generalization requires an independently sourced, properly licensed external evaluation corpus.
+
+---
+
+## 6. Stage 9.3 — Independent Evaluation Corpus Governance & Controlled Ingestion
+
+> **Status Disclosure:** Stage 9.3 implements the governance schema, offline ingestion validator, and fail-closed benchmark eligibility pathway. **No actual external real-world corpus has been acquired or bundled.** All production benchmark numbers in this document remain `exploratory_synthetic` (`independent_external_samples = 0`). Automated metadata checks are a **technical fail-closed gate, not legal verification** — human legal and compliance review is still required before relying on any external license or authorization reference.
+
+### Corpus Registration & Licensing Rules (`backend/benchmarks/corpus_governance.py`)
+Every external corpus submitted for evaluation must supply an auditable `CorpusRegistration` record including:
+- Stable `dataset_id`, `dataset_version`, `dataset_name`, `source_organization`, `source_reference`, `acquisition_date` (`YYYY-MM-DD`), `maintainer`, `description`, `intended_evaluation_scope`, and `registered_at`.
+- Explicit `license_id` and `license_reference`. Missing, ambiguous, or disallowed values (`unknown`, `unlicensed`, `publicly-accessible`, `scraped`, `all-rights-reserved`, etc.) fail closed.
+- Explicit `permitted_uses` (`research`, `evaluation`, `modification`, `redistribution`):
+  - `evaluation` must be explicitly present; research availability alone does **not** authorize evaluation or redistribution.
+  - `redistribution_allowed = true` requires `redistribution` in `permitted_uses`.
+- Required `attribution_text` when `attribution_required = true`, and `consent_evidence_reference` when `consent_required = true`.
+- Expiration enforcement (`access_expires_at`) and automated secret/credential pattern rejection.
+
+### Controlled Offline Ingestion & Rejection Behavior
+- Operates strictly offline on caller-supplied `CorpusSampleRecord` inputs or local JSON manifests (`load_corpus_from_manifest_file`); remote URLs and path traversal (`..`) are rejected.
+- Reuses Stage 9.2 image safety validation (`MAX_INPUT_BYTES`, `MAX_IMAGE_PIXELS`, `SUPPORTED_INPUT_FORMATS`) and lineage/leakage guards (`detect_lineage_leakage`).
+- Computes SHA-256 hashes (verifying optional `expected_sha256`), tracks `parent_sample_id` and `root_original_id`, and rejects cross-split derivative leakage, duplicate content across different IDs, cycles, orphans, and invalid splits.
+- Explicitly accounts for **eligible**, **rejected** (with per-sample failure reasons), and **excluded** (with explicit upstream exclusion reason) samples; invalid records are never silently dropped.
+
+### Benchmark Eligibility Derivation (Fail-Closed)
+`run_governed_robustness_benchmark()` derives `evaluation_status` strictly from verified governance and manifest evidence:
+- `exploratory_synthetic` — assigned to any synthetic corpus (even if all metadata fields are valid; synthetic datasets can never become externally validated).
+- `external_corpus_pending_validation` — assigned when an external corpus fails governance/licensing, has unresolved rejected samples, fails lineage/leakage checks, or has zero eligible evaluation samples; **no external generalization metrics are computed**.
+- `external_evaluation_eligible` — assigned only when governance passes, `leakage_free = True`, `rejected = 0`, and eligible `evaluation`-split samples exist.
+
+### Reproducible Offline Usage (Test Fixtures Only)
+```bash
+PYTHONPATH=backend python -m pytest backend/tests/test_stage9_3_corpus_governance.py -v
+PYTHONPATH=backend python backend/benchmarks/robustness_benchmark.py --corpus-manifest path/to/local_fixture_manifest.json
+```

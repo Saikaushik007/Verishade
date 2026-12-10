@@ -827,6 +827,204 @@ def run_robustness_benchmark(
     }
 
 
+def _evaluate_corpus_phash_by_condition(
+    eval_originals: list[tuple[LineageDatasetEntry, bytes]],
+    *,
+    conditions: dict[str, list[TransformStep]],
+) -> dict[str, Any]:
+    """Evaluate query-level pHash candidate retrieval vs classification on governed corpus originals."""
+    gallery_size = len(eval_originals)
+    gallery_hashes: list[str] = []
+    band_index: dict[str, set[int]] = defaultdict(set)
+
+    for idx, (_, raw) in enumerate(eval_originals):
+        with Image.open(BytesIO(raw)) as im:
+            h = perceptual_hash_from_image(im)
+        gallery_hashes.append(h)
+        for band in compute_phash_bands(h):
+            band_index[band].add(idx)
+
+    per_condition: dict[str, Any] = {}
+    for cond_name, steps in conditions.items():
+        pos_distances: list[int] = []
+        pos_records: list[dict[str, Any]] = []
+        excluded_queries: list[dict[str, str]] = []
+        cand_counts: list[int] = []
+        cls_tp = cls_fn = ref_tp = ref_fn = 0
+
+        for idx, (entry, raw) in enumerate(eval_originals):
+            try:
+                transformed = apply_transform_chain(raw, steps, source_id=entry.sample_id)
+                with Image.open(BytesIO(transformed.output_bytes)) as qim:
+                    qh = perceptual_hash_from_image(qim)
+            except Exception as exc:  # pragma: no cover - defensive disclosure
+                excluded_queries.append({"query_id": entry.sample_id, "reason": str(exc)})
+                continue
+
+            cands: set[int] = set()
+            for b in compute_phash_bands(qh):
+                cands.update(band_index.get(b, set()))
+            cand_counts.append(len(cands))
+
+            true_d = hamming_distance(qh, gallery_hashes[idx])
+            pos_distances.append(true_d)
+            pos_records.append(
+                {
+                    "true_distance": true_d,
+                    "target_in_candidates": idx in cands,
+                    "candidate_count": len(cands),
+                }
+            )
+
+            ref_hit = any(hamming_distance(qh, gh) <= SIMILARITY_HAMMING_THRESHOLD for gh in gallery_hashes)
+            idx_hit = any(hamming_distance(qh, gallery_hashes[c]) <= SIMILARITY_HAMMING_THRESHOLD for c in cands)
+            if ref_hit:
+                ref_tp += 1
+            else:
+                ref_fn += 1
+            if idx_hit:
+                cls_tp += 1
+            else:
+                cls_fn += 1
+
+        per_condition[cond_name] = {
+            "measurement_unit": "query_level",
+            "positive_hamming_distance": {
+                "n": len(pos_distances),
+                "min": int(min(pos_distances)) if pos_distances else None,
+                "median": round(float(np.median(pos_distances)), 2) if pos_distances else None,
+                "mean": round(float(np.mean(pos_distances)), 2) if pos_distances else None,
+                "max": int(max(pos_distances)) if pos_distances else None,
+            },
+            "candidate_generation": compute_phash_retrieval_metrics(
+                pos_records,
+                gallery_size=gallery_size,
+                all_candidate_counts=cand_counts,
+                excluded_queries=excluded_queries,
+            ),
+            "indexed_classification_metrics": compute_binary_metrics(cls_tp, 0, 0, cls_fn),
+            "exhaustive_reference_metrics": compute_binary_metrics(ref_tp, 0, 0, ref_fn),
+        }
+
+    return {
+        "gallery_size": gallery_size,
+        "threshold_d": SIMILARITY_HAMMING_THRESHOLD,
+        "by_condition": per_condition,
+    }
+
+
+def run_governed_robustness_benchmark(
+    registration: Any,
+    records: list[Any],
+    *,
+    seed: int = DEFAULT_SEED,
+    conditions: dict[str, list[TransformStep]] | None = None,
+    as_of_date: Any = None,
+) -> dict[str, Any]:
+    """Execute Stage 9.2/9.3 robustness evaluation over an explicitly governed, caller-supplied corpus.
+
+    Derives `evaluation_status` strictly from validated governance and manifest evidence:
+      - `exploratory_synthetic`
+      - `external_corpus_pending_validation`
+      - `external_evaluation_eligible`
+    Fails closed (does not compute misleading external metrics) when `external_corpus_pending_validation`.
+    """
+    from benchmarks.corpus_governance import (
+        ELIGIBILITY_EXTERNAL_PENDING,
+        ingest_governed_corpus,
+    )
+
+    active_conditions = dict(conditions) if conditions is not None else default_robustness_conditions()
+    if "original" not in active_conditions:
+        active_conditions = {"original": [], **active_conditions}
+
+    ingestion = ingest_governed_corpus(registration, records, as_of_date=as_of_date)
+    eval_status = ingestion["benchmark_eligibility_status"]
+    manifest_sha = ingestion["manifest_sha256"] or hashlib.sha256(b"empty-ineligible-manifest").hexdigest()
+    dataset_id = ingestion["dataset_id"] or "unregistered-corpus"
+    dataset_version = ingestion["dataset_version"] or "0.0.0"
+
+    exp_id = "exp93_" + hashlib.sha256(
+        f"{ROBUSTNESS_SCHEMA_VERSION}|{dataset_id}|{dataset_version}|{manifest_sha}|{eval_status}".encode("utf-8")
+    ).hexdigest()[:16]
+
+    robustness_by_condition: dict[str, Any] = {}
+    phash_robustness: dict[str, Any] = {"gallery_size": 0, "threshold_d": SIMILARITY_HAMMING_THRESHOLD, "by_condition": {}}
+
+    eligible_eval_originals = [
+        (entry, raw)
+        for entry, raw in ingestion["eligible_items"]
+        if entry.split == "evaluation" and entry.parent_sample_id is None
+    ]
+
+    if eval_status != ELIGIBILITY_EXTERNAL_PENDING and eligible_eval_originals:
+        condition_samples: dict[str, list[tuple[LineageDatasetEntry, bytes]]] = {}
+        for cond_name, steps in active_conditions.items():
+            condition_samples[cond_name] = _materialize_condition_samples(eligible_eval_originals, cond_name, steps)
+
+        original_analyzers = _evaluate_condition_analyzers(condition_samples["original"])
+        for cond_name, items in condition_samples.items():
+            analyzers_res = original_analyzers if cond_name == "original" else _evaluate_condition_analyzers(items)
+            degradation: dict[str, Any] = {}
+            for name, a_data in analyzers_res.items():
+                base_ov = original_analyzers[name]["overall"]
+                cond_ov = a_data["overall"]
+                degradation[name] = {
+                    "delta_recall_tpr": _delta_opt(base_ov["recall_tpr"], cond_ov["recall_tpr"]),
+                    "delta_fpr": _delta_opt(base_ov["fpr"], cond_ov["fpr"]),
+                    "delta_f1": _delta_opt(base_ov["f1"], cond_ov["f1"]),
+                }
+            robustness_by_condition[cond_name] = {
+                "measurement_unit": "sample_level",
+                "sample_count": len(items),
+                "independent_originals": len({e.root_original_id for e, _ in items}),
+                "content_alteration_classes": sorted({e.content_alteration_class for e, _ in items}),
+                "output_formats": sorted({e.image_format for e, _ in items}),
+                "analyzers": analyzers_res,
+                "degradation_vs_original": degradation,
+            }
+
+        phash_robustness = _evaluate_corpus_phash_by_condition(
+            eligible_eval_originals,
+            conditions=active_conditions,
+        )
+
+    limitations = list(STAGE92_LIMITATIONS)
+    if eval_status == ELIGIBILITY_EXTERNAL_PENDING:
+        limitations.insert(
+            0,
+            "External corpus failed governance, license, or integrity validation (`external_corpus_pending_validation`); no external generalization metrics were computed.",
+        )
+
+    return {
+        "experiment_metadata": {
+            "experiment_id": exp_id,
+            "schema_version": ROBUSTNESS_SCHEMA_VERSION,
+            "evaluation_status": eval_status,
+            "dataset_id": dataset_id,
+            "dataset_version": dataset_version,
+            "manifest_sha256": manifest_sha,
+            "seed": seed,
+            "python_version": platform.python_version(),
+        },
+        "corpus_governance": {
+            "provenance_summary": ingestion["corpus_provenance_summary"],
+            "governance_decision": ingestion["governance_decision"],
+            "benchmark_eligibility_status": eval_status,
+            "eligibility_reasons": ingestion["eligibility_reasons"],
+            "counts": ingestion["counts"],
+            "split_distribution": ingestion["split_distribution"],
+            "rejected_samples": ingestion["rejected_samples"],
+            "excluded_samples": ingestion["excluded_samples"],
+            "leakage_check": ingestion["leakage_check"],
+        },
+        "dataset_governance": ingestion["manifest"],
+        "robustness_by_condition": robustness_by_condition,
+        "phash_robustness_by_condition": phash_robustness,
+        "limitations": limitations,
+    }
+
+
 def format_markdown(report: dict[str, Any]) -> str:
     meta = report["experiment_metadata"]
     gov = report["dataset_governance"]
@@ -897,6 +1095,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--markdown", action="store_true")
     parser.add_argument("--output", type=str, default=None, help="Write JSON report to path.")
+    parser.add_argument("--corpus-manifest", type=str, default=None, help="Path to offline governed corpus JSON manifest.")
     parser.add_argument("--compare", nargs=2, metavar=("BASELINE_JSON", "CANDIDATE_JSON"))
     args = parser.parse_args(argv)
 
@@ -912,7 +1111,17 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(diff, indent=2))
         return 0
 
-    report = run_robustness_benchmark(seed=args.seed)
+    if args.corpus_manifest:
+        from benchmarks.corpus_governance import load_corpus_from_manifest_file
+
+        try:
+            reg, recs = load_corpus_from_manifest_file(args.corpus_manifest)
+            report = run_governed_robustness_benchmark(reg, recs, seed=args.seed)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            print(f"Error loading governed corpus manifest: {exc}", file=sys.stderr)
+            return 1
+    else:
+        report = run_robustness_benchmark(seed=args.seed)
     if args.output:
         with open(args.output, "w", encoding="utf-8") as fh:
             json.dump(report, fh, indent=2, sort_keys=True)

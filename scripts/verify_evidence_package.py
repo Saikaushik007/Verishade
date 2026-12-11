@@ -47,6 +47,36 @@ STREAM_CHUNK_BYTES = 64 * 1024
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_SINGLE_SPKI_PEM_RE = re.compile(
+    r"-----BEGIN PUBLIC KEY-----\r?\n([A-Za-z0-9+/=\r\n]+?)\r?\n-----END PUBLIC KEY-----"
+)
+_EXPECTED_MANIFEST_SIG_META_KEYS = frozenset(
+    {"algorithm", "key_id", "public_key_sha256", "signature_file"}
+)
+_EXPECTED_SIG_ENVELOPE_KEYS = frozenset(
+    {"algorithm", "key_id", "manifest_sha256", "public_key_sha256", "signature_b64", "signed_file"}
+)
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON object key: {key!r}")
+        obj[key] = val
+    return obj
+
+
+def _reject_invalid_json_constant(const: str) -> Any:
+    raise ValueError(f"Invalid non-standard JSON constant: {const!r}")
+
+
+def _loads_strict_json(raw_text: str) -> Any:
+    return json.loads(
+        raw_text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_invalid_json_constant,
+    )
 
 # RFC 8032 Section 5.1 Ed25519 constants (standard-library integer verification).
 # Provenance: Derived directly from IETF RFC 8032 Sections 5.1 & 5.1.3-5.1.7; RFC 8410 Section 4.
@@ -210,6 +240,8 @@ def _ed25519_point_equal(p1: tuple[int, int, int, int], p2: tuple[int, int, int,
     p = _ED25519_P
     x1, y1, z1, _ = p1
     x2, y2, z2, _ = p2
+    if z1 % p == 0 or z2 % p == 0:
+        return False
     return ((x1 * z2 - x2 * z1) % p == 0) and ((y1 * z2 - y2 * z1) % p == 0)
 
 
@@ -220,7 +252,17 @@ def _ed25519_is_small_order(point: tuple[int, int, int, int]) -> bool:
 
 
 def ed25519_verify(public_key_raw: bytes, message: bytes, signature: bytes) -> bool:
-    """Verify an Ed25519 signature strictly per RFC 8032 Section 5.1.7 using stdlib only."""
+    """Verify an Ed25519 signature strictly per RFC 8032 Section 5.1.7 using stdlib only.
+
+    Acceptance policy:
+      - Enforces the non-cofactored RFC 8032 Section 5.1.7 equation `[S]B == R + [h]A`.
+      - Enforces strict canonical encodings (`y < p`, `x=0 && sign=1` rejected, on-curve check,
+        and `0 <= S < L`).
+      - Hardened beyond minimal RFC 8032 (aligned with `libsodium` / `ed25519-dalek::verify_strict`):
+        rejects small-order / identity points (`[8]P == O`) for BOTH the public key `A` and the
+        signature commitment `R`, preventing mixed-order `A` + small-order `R` cofactor games.
+      - Verification operates exclusively on public inputs (`public_key_raw`, `message`, `signature`).
+    """
     if not isinstance(public_key_raw, (bytes, bytearray)) or len(public_key_raw) != 32:
         return False
     if not isinstance(signature, (bytes, bytearray)) or len(signature) != 64:
@@ -241,6 +283,8 @@ def ed25519_verify(public_key_raw: bytes, message: bytes, signature: bytes) -> b
         if _ed25519_is_small_order(point_a):
             return False
         point_r = _ed25519_point_decompress(r_bytes)
+        if _ed25519_is_small_order(point_r):
+            return False
     except ValueError:
         return False
 
@@ -260,18 +304,18 @@ def load_ed25519_public_key_pem(public_key_path: str | os.PathLike[str]) -> byte
     with open(public_key_path, "r", encoding="utf-8") as fh:
         pem_text = fh.read()
 
-    match = re.search(
-        r"-----BEGIN PUBLIC KEY-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END PUBLIC KEY-----",
-        pem_text,
-    )
+    match = _SINGLE_SPKI_PEM_RE.fullmatch(pem_text.strip())
     if not match:
-        raise ValueError("Public key file is not a valid PEM SubjectPublicKeyInfo block.")
+        raise ValueError("Public key file must contain a single valid PEM SubjectPublicKeyInfo block.")
 
-    b64_body = re.sub(r"\s+", "", match.group(1))
+    b64_body = match.group(1).replace("\r", "").replace("\n", "")
     try:
         der = base64.b64decode(b64_body, validate=True)
     except ValueError as exc:
         raise ValueError("Public key PEM base64 encoding is invalid.") from exc
+
+    if base64.b64encode(der).decode("ascii") != b64_body:
+        raise ValueError("Public key PEM base64 encoding is non-canonical.")
 
     if len(der) != len(_ED25519_SPKI_PREFIX) + 32 or not der.startswith(_ED25519_SPKI_PREFIX):
         raise ValueError("Public key is not a valid RFC 8410 Ed25519 public key.")
@@ -457,8 +501,8 @@ def verify_evidence_package(
         result["manifest_sha256"] = hashlib.sha256(manifest_raw).hexdigest()
 
         try:
-            manifest = json.loads(manifest_raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            manifest = _loads_strict_json(manifest_raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             result["schema_errors"].append(f"manifest.json is not valid UTF-8 JSON ({type(exc).__name__}).")
             result["summary"] = "FAILED: Malformed manifest.json."
             return result
@@ -483,12 +527,19 @@ def verify_evidence_package(
             result["schema_errors"].append(f"Unsupported manifest schema_version: {schema_ver!r}.")
         if integrity_level not in SUPPORTED_INTEGRITY_LEVELS:
             result["schema_errors"].append(f"Unsupported integrity_level: {integrity_level!r}.")
-        if integrity_level == "level_2_ed25519":
+        if integrity_level == "level_1_sha256":
+            if manifest.get("signature") is not None:
+                result["schema_errors"].append("Level 1 manifest must have signature=null.")
+        elif integrity_level == "level_2_ed25519":
             result["limitations"] = list(LEVEL2_LIMITATIONS)
             sig_meta = manifest.get("signature")
             if not isinstance(sig_meta, dict):
                 result["schema_errors"].append("Level 2 manifest requires a 'signature' metadata object.")
             else:
+                if set(sig_meta.keys()) != _EXPECTED_MANIFEST_SIG_META_KEYS:
+                    result["schema_errors"].append(
+                        "Level 2 manifest signature metadata contains missing or unexpected fields."
+                    )
                 if sig_meta.get("algorithm") != "Ed25519":
                     result["schema_errors"].append("Level 2 manifest signature.algorithm must be 'Ed25519'.")
                 if not isinstance(sig_meta.get("key_id"), str) or not sig_meta["key_id"].strip():
@@ -620,9 +671,15 @@ def verify_evidence_package(
         # Separate cryptographic signature verification check (Level 1 vs Level 2)
         sig_ver = result["signature_verification"]
         if integrity_level == "level_1_sha256":
-            if require_signature:
+            if require_signature or public_key_path is not None:
                 sig_ver["status"] = "unsigned_package"
-                sig_ver["error"] = "Package is Level 1 unsigned while --require-signature was requested."
+                if require_signature:
+                    sig_ver["error"] = "Package is Level 1 unsigned while --require-signature was requested."
+                else:
+                    sig_ver["error"] = (
+                        "Package is Level 1 unsigned while --public-key was supplied "
+                        "(failing closed against signature-stripping downgrade)."
+                    )
                 sig_ok = False
             else:
                 sig_ver["status"] = "unsigned_level_1"
@@ -657,8 +714,8 @@ def verify_evidence_package(
                         sig_ver["error"] = "Detached signature stream exceeded maximum allowed size."
                     else:
                         try:
-                            sig_doc = json.loads(sig_file_raw.decode("utf-8"))
-                        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                            sig_doc = _loads_strict_json(sig_file_raw.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                             sig_ver["status"] = "malformed_signature"
                             sig_ver["error"] = f"'{SIGNATURE_FILENAME}' is not valid UTF-8 JSON ({type(exc).__name__})."
                             sig_doc = None
@@ -666,7 +723,8 @@ def verify_evidence_package(
                         if isinstance(sig_doc, dict):
                             sig_b64 = sig_doc.get("signature_b64")
                             envelope_ok = (
-                                sig_doc.get("algorithm") == "Ed25519"
+                                set(sig_doc.keys()) == _EXPECTED_SIG_ENVELOPE_KEYS
+                                and sig_doc.get("algorithm") == "Ed25519"
                                 and sig_doc.get("signed_file") == MANIFEST_FILENAME
                                 and sig_doc.get("key_id") == sig_meta["key_id"]
                                 and sig_doc.get("public_key_sha256") == sig_meta["public_key_sha256"]
@@ -681,9 +739,9 @@ def verify_evidence_package(
                                     sig_raw = base64.b64decode(sig_b64, validate=True)
                                 except ValueError:
                                     sig_raw = b""
-                                if len(sig_raw) != 64:
+                                if len(sig_raw) != 64 or base64.b64encode(sig_raw).decode("ascii") != sig_b64:
                                     sig_ver["status"] = "malformed_signature"
-                                    sig_ver["error"] = "Ed25519 signature bytes must decode to exactly 64 bytes."
+                                    sig_ver["error"] = "Ed25519 signature bytes must be canonical base64 for 64 bytes."
                                 elif public_key_path is None:
                                     sig_ver["status"] = "unverified_no_public_key"
                                     sig_ver["error"] = (

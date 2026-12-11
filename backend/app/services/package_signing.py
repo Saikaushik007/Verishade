@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -31,6 +32,10 @@ from app.core.config import get_settings
 PACKAGE_SIGNING_ALGORITHM = "Ed25519"
 SIGNATURE_FILENAME = "manifest.sig"
 _MAX_KEY_FILE_BYTES = 64 * 1024  # 64 KiB generous bound for a single Ed25519 PEM file
+_KEY_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,64}$")
+_PRIVATE_PEM_RE = re.compile(
+    r"-----BEGIN PRIVATE KEY-----\r?\n[A-Za-z0-9+/=\r\n]+?\r?\n-----END PRIVATE KEY-----"
+)
 
 
 class PackageSigningConfigError(RuntimeError):
@@ -67,8 +72,13 @@ def load_configured_signing_context() -> PackageSigningContext | None:
     cfg = get_settings()
     pem_inline = cfg.VERISHADE_PACKAGE_SIGNING_PRIVATE_KEY_PEM.get_secret_value().strip()
     pem_file = cfg.VERISHADE_PACKAGE_SIGNING_PRIVATE_KEY_FILE.strip()
+    custom_key_id = cfg.VERISHADE_PACKAGE_SIGNING_KEY_ID.strip()
 
     if not pem_inline and not pem_file:
+        if custom_key_id:
+            raise PackageSigningConfigError(
+                "VERISHADE_PACKAGE_SIGNING_KEY_ID is configured without a signing private key."
+            )
         return None
 
     if pem_inline and pem_file:
@@ -104,6 +114,18 @@ def load_configured_signing_context() -> PackageSigningContext | None:
             ) from exc
 
     try:
+        pem_text = pem_bytes.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise PackageSigningConfigError(
+            "Configured package signing key is not valid UTF-8 PEM."
+        ) from exc
+
+    if not _PRIVATE_PEM_RE.fullmatch(pem_text):
+        raise PackageSigningConfigError(
+            "Configured package signing key must be a single unencrypted PKCS#8 PEM block."
+        )
+
+    try:
         loaded_key = load_pem_private_key(pem_bytes, password=None)
     except (ValueError, TypeError, Exception) as exc:
         raise PackageSigningConfigError(
@@ -123,9 +145,8 @@ def load_configured_signing_context() -> PackageSigningContext | None:
         raise PackageSigningConfigError("Derived Ed25519 public key length is invalid.")
 
     pub_sha256 = hashlib.sha256(pub_raw).hexdigest()
-    custom_key_id = cfg.VERISHADE_PACKAGE_SIGNING_KEY_ID.strip()
     if custom_key_id:
-        if any(ord(ch) < 32 for ch in custom_key_id) or len(custom_key_id) > 64:
+        if not _KEY_ID_RE.fullmatch(custom_key_id):
             raise PackageSigningConfigError(
                 "Configured VERISHADE_PACKAGE_SIGNING_KEY_ID is invalid."
             )

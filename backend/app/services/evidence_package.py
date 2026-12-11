@@ -228,7 +228,7 @@ def _build_verification_readme(
             "---------------------\n"
             "1. Level 1 verification checks internal SHA-256 consistency between packaged\n"
             "   files and manifest.json only.\n"
-            "2. Level 1 packages are unsigned (Level 2 Ed25519 signing is deferred). Compare\n"
+            "2. Level 1 packages are unsigned (opt-in Level 2 Ed25519 signing was not enabled for this export). Compare\n"
             "   the manifest_sha256 header/value against an independent record to detect\n"
             "   coordinated modification of both files and manifest.json.\n"
             "3. Package consistency does NOT prove media authenticity, authorship, or\n"

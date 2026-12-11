@@ -54,6 +54,13 @@ x-backend-common: &backend-common
     VERISHADE_ANALYZER_NOISE_RESIDUAL_ENABLED: ${VERISHADE_ANALYZER_NOISE_RESIDUAL_ENABLED:-true}
     VERISHADE_ANALYZER_JPEG_GHOST_ENABLED: ${VERISHADE_ANALYZER_JPEG_GHOST_ENABLED:-true}
     VERISHADE_ANALYZER_COPY_MOVE_ENABLED: ${VERISHADE_ANALYZER_COPY_MOVE_ENABLED:-false}
+    # Opt-in Level 2 Ed25519 package signing (empty defaults preserve Level 1 unsigned export).
+    # Prefer mounting a host/secret PEM file read-only on `backend` (never bake keys into images
+    # or expose them to `frontend`); VERISHADE_PACKAGE_SIGNING_PRIVATE_KEY_FILE must be the
+    # container-visible path (e.g., /run/secrets/package_signing_ed25519.pem).
+    VERISHADE_PACKAGE_SIGNING_PRIVATE_KEY_PEM: ${VERISHADE_PACKAGE_SIGNING_PRIVATE_KEY_PEM:-}
+    VERISHADE_PACKAGE_SIGNING_PRIVATE_KEY_FILE: ${VERISHADE_PACKAGE_SIGNING_PRIVATE_KEY_FILE:-}
+    VERISHADE_PACKAGE_SIGNING_KEY_ID: ${VERISHADE_PACKAGE_SIGNING_KEY_ID:-}
   volumes:
     - vault_data:/app/data/evidence_vault
     - model_cache:/home/verishade/.cache/huggingface

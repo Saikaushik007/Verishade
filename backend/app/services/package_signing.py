@@ -18,7 +18,9 @@ import hashlib
 import json
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import (
@@ -180,3 +182,116 @@ def sign_manifest_bytes(ctx: PackageSigningContext, manifest_bytes: bytes) -> by
         "signed_file": "manifest.json",
     }
     return (json.dumps(envelope, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+_LEVEL1_STATUS_LIMITATIONS: list[str] = [
+    "Level 1 verification checks internal SHA-256 consistency between packaged files and manifest.json only.",
+    "Opt-in Level 2 Ed25519 detached signing is currently disabled on this server.",
+    "Package consistency confirms files have not changed since export; it does NOT establish authorship, original media authenticity, or legal chain of custody.",
+]
+
+_LEVEL2_STATUS_LIMITATIONS: list[str] = [
+    "Level 2 verification checks both SHA-256 file consistency and the detached Ed25519 signature over manifest.json.",
+    "Verify the downloaded public key's provenance and SHA-256 fingerprint out of band before relying on it.",
+    "An Ed25519 signature attests only to manifest integrity since export; it does NOT prove original media authenticity, authorship, key rotation history, or legal chain of custody.",
+]
+
+_MISCONFIGURED_STATUS_LIMITATIONS: list[str] = [
+    "Server Level 2 Ed25519 signing configuration is invalid or unreadable; package exports will fail closed until corrected.",
+    "Private key details and filesystem paths are withheld for security.",
+]
+
+_SAFE_FILENAME_CHAR_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+class PackageSigningStatusResponse(BaseModel):
+    """Read-only status summary of portable evidence package signing configuration."""
+
+    status: Literal["disabled", "enabled", "misconfigured"]
+    enabled: bool
+    integrity_level: Literal["level_1_sha256", "level_2_ed25519", "unavailable"]
+    algorithm: Literal["Ed25519"] | None = None
+    key_id: str | None = None
+    public_key_sha256: str | None = None
+    public_key_pem_available: bool
+    diagnostic: str | None = None
+    limitations: list[str] = Field(default_factory=list)
+
+
+def sanitize_key_id_for_filename(key_id: str) -> str:
+    """Sanitize a signing key identifier independently for safe HTTP attachment filenames."""
+    raw = str(key_id or "")
+    cleaned = _SAFE_FILENAME_CHAR_RE.sub("-", raw)
+    cleaned = re.sub(r"-{2,}", "-", cleaned)
+    cleaned = cleaned.strip(".-")[:48].rstrip(".-")
+    return cleaned or "key"
+
+
+def sanitize_header_value(value: str) -> str:
+    """Validate an ASCII single-line HTTP header value to block CR/LF or control-char injection."""
+    text = str(value or "").strip()
+    if not text or any(ord(ch) < 32 or ord(ch) >= 127 for ch in text):
+        raise PackageSigningConfigError("Signing key identifier contains unsafe HTTP header characters.")
+    return text
+
+
+def export_public_key_spki_pem(ctx: PackageSigningContext) -> bytes:
+    """Derive RFC 8410 Ed25519 SubjectPublicKeyInfo PEM bytes from a validated signing context."""
+    return ctx.private_key.public_key().public_bytes(
+        encoding=Encoding.PEM,
+        format=PublicFormat.SubjectPublicKeyInfo,
+    )
+
+
+def get_package_signing_status() -> PackageSigningStatusResponse:
+    """Return consistent status metadata derived from a single signing-configuration snapshot."""
+    try:
+        ctx = load_configured_signing_context()
+    except PackageSigningConfigError:
+        return PackageSigningStatusResponse(
+            status="misconfigured",
+            enabled=False,
+            integrity_level="unavailable",
+            algorithm=None,
+            key_id=None,
+            public_key_sha256=None,
+            public_key_pem_available=False,
+            diagnostic="Evidence package signing key configuration is invalid or unreadable; exports will fail closed.",
+            limitations=list(_MISCONFIGURED_STATUS_LIMITATIONS),
+        )
+
+    if ctx is None:
+        return PackageSigningStatusResponse(
+            status="disabled",
+            enabled=False,
+            integrity_level="level_1_sha256",
+            algorithm=None,
+            key_id=None,
+            public_key_sha256=None,
+            public_key_pem_available=False,
+            diagnostic=None,
+            limitations=list(_LEVEL1_STATUS_LIMITATIONS),
+        )
+
+    return PackageSigningStatusResponse(
+        status="enabled",
+        enabled=True,
+        integrity_level="level_2_ed25519",
+        algorithm=PACKAGE_SIGNING_ALGORITHM,
+        key_id=ctx.key_id,
+        public_key_sha256=ctx.public_key_sha256,
+        public_key_pem_available=True,
+        diagnostic=None,
+        limitations=list(_LEVEL2_STATUS_LIMITATIONS),
+    )
+
+
+def get_active_public_key_download() -> tuple[bytes, str, str, str] | None:
+    """Return `(pem_bytes, safe_filename, safe_key_id, public_key_sha256)` from one snapshot, or None if disabled."""
+    ctx = load_configured_signing_context()
+    if ctx is None:
+        return None
+    pem_bytes = export_public_key_spki_pem(ctx)
+    safe_key_id = sanitize_header_value(ctx.key_id)
+    safe_filename = f"verishade-signing-pubkey-{sanitize_key_id_for_filename(ctx.key_id)}.pem"
+    return pem_bytes, safe_filename, safe_key_id, ctx.public_key_sha256

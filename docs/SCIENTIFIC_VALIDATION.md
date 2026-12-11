@@ -214,3 +214,16 @@ PYTHONPATH=backend python backend/benchmarks/validation_registry.py --check-drif
 - Authenticated via `get_current_user` (unauthenticated requests return `401`).
 - Performs zero runtime benchmark execution, zero local filesystem reads, and zero trust-score modifications.
 - Surfaced directly in the investigator workspace via the **Validation & limits** drawer (`frontend/src/components/ValidationSummaryDrawer.jsx`), distinguishing `Core` vs `Experimental`, `Enabled` vs `Disabled`, `Evaluated (measured_synthetic)` vs `Not evaluated / unavailable`, synthetic vs external evidence (`independent_external_samples = 0`), and documented failure modes.
+
+---
+
+## 8. Stage 9.5 — Offline Export Transparency & CI Calibration Drift Protection
+
+### Offline Artifact Disclosures
+- **PDF Forensic Reports (`backend/app/services/report.py`)**: Every exported PDF includes a **Scientific Validation & Signal Limitations** section sourced from `get_forensic_validation_summary()`, displaying `overall_evaluation_status`, `independent_external_samples`, per-analyzer tier/runtime/score-impact, and documented failure modes (with XML escaping and explicit unavailable fallback). Trust scores, verdicts, and evidence chains are unchanged.
+- **Portable Evidence Packages (`backend/app/services/evidence_package.py`)**: Every exported ZIP includes `validation_disclosure.json` (`role = "validation_disclosure"`, `content_type = "application/json"`) registered in `manifest.json` with exact SHA-256 digest and byte size. Offline verification via `scripts/verify_evidence_package.py` remains standard-library-only and detects any tampering or deletion of `validation_disclosure.json`.
+
+### Automated CI Calibration Drift Gate (`.github/workflows/ci.yml`)
+- **Committed Baseline**: `backend/benchmarks/baselines/stage9_1_synthetic_baseline.json` stores the versioned Stage 9.1 `exploratory_synthetic` baseline (`seed = 2026091`, `independent_external_samples = 0`).
+- **CI Execution**: On every push and PR, the Backend CI job generates a fresh Stage 9.1 candidate report, runs `validation_registry.py --check-drift` against the committed baseline (failing on incompatible metadata/manifests, missing/non-finite metrics, or FPR/TPR regressions), and verifies that a controlled simulated FPR regression exits with code `2`.
+- **Scientific Limitation**: Passing the CI synthetic drift gate guards against code regressions on controlled synthetic controls; it does **not** establish real-world external generalization.

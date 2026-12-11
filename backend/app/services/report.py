@@ -4,6 +4,7 @@ from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image
 from io import BytesIO
 from app.models.analysis import AnalysisResult
+from app.services.validation_summary import get_forensic_validation_summary
 from datetime import datetime
 from xml.sax.saxutils import escape
 from urllib.parse import urlsplit
@@ -288,6 +289,71 @@ def create_pdf_report(result: AnalysisResult) -> bytes:
             ('TEXTCOLOR', (0, 0), (0, -1), colors.HexColor("#64748b")),
         ]))
         content.append(meta_table)
+
+    # 6. Scientific Validation & Signal Limitations (Stage 9.5)
+    content.append(Spacer(1, 14))
+    content.append(Paragraph("Scientific Validation &amp; Signal Limitations", header_style))
+    try:
+        val_summary = get_forensic_validation_summary()
+    except Exception:
+        val_summary = None
+
+    if val_summary is None:
+        content.append(
+            Paragraph(
+                "Scientific validation disclosure is currently unavailable. Do not assume analyzers are externally validated.",
+                styles['Italic'],
+            )
+        )
+    else:
+        content.append(
+            Paragraph(
+                escape(
+                    f"Evaluation Status: {val_summary.overall_evaluation_status} | "
+                    f"External Evaluation Eligibility: {val_summary.external_evaluation_eligibility} | "
+                    f"Independent External Samples: {val_summary.independent_external_samples}"
+                ),
+                styles['Normal'],
+            )
+        )
+        content.append(Spacer(1, 6))
+
+        analyzer_rows = [
+            [
+                Paragraph("<b>Analyzer</b>", styles['Normal']),
+                Paragraph("<b>Tier</b>", styles['Normal']),
+                Paragraph("<b>Runtime</b>", styles['Normal']),
+                Paragraph("<b>Score Impact</b>", styles['Normal']),
+            ]
+        ]
+        for card in val_summary.analyzers:
+            rt = card.runtime_configuration
+            analyzer_rows.append([
+                Paragraph(escape(card.display_name), styles['Normal']),
+                Paragraph(escape(rt.tier), styles['Normal']),
+                Paragraph(escape("enabled" if rt.enabled else "disabled"), styles['Normal']),
+                Paragraph(escape(f"{rt.trust_score_impact:+.2f}"), styles['Normal']),
+            ])
+        val_table = Table(analyzer_rows, colWidths=[220, 90, 90, 100])
+        val_table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor("#f1f5f9")),
+            ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#e2e8f0")),
+            ('FONTSIZE', (0, 0), (-1, -1), 8),
+            ('PADDING', (0, 0), (-1, -1), 5),
+        ]))
+        content.append(val_table)
+        content.append(Spacer(1, 6))
+
+        for disclosure in val_summary.scientific_disclosures:
+            content.append(Paragraph(escape(f"• {disclosure}"), styles['Italic']))
+        for card in val_summary.analyzers:
+            if card.documented_limitations:
+                content.append(
+                    Paragraph(
+                        escape(f"• {card.display_name}: {card.documented_limitations[0]}"),
+                        styles['Italic'],
+                    )
+                )
 
     # Footer
     content.append(Spacer(1, 40))

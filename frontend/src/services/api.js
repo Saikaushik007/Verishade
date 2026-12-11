@@ -284,7 +284,15 @@ export async function exportCasePackage(caseId) {
   const disposition = response.headers?.['content-disposition'] || '';
   const match = /filename="?([^";]+)"?/i.exec(disposition);
   const safeBase = String(caseId || 'case').replace(/[^a-zA-Z0-9._-]/g, '_');
-  const filename = match?.[1] || `verishade-case-${safeBase}-evidence-package.zip`;
+  const rawName = match?.[1] ? String(match[1]).replace(/^.*[/\\]/, '') : '';
+  const filename = rawName || `verishade-case-${safeBase}-evidence-package.zip`;
+
+  const rawIntegrityLevel = response.headers?.['x-verishade-integrity-level'];
+  const integrityLevel = (
+    rawIntegrityLevel === 'level_1_sha256' || rawIntegrityLevel === 'level_2_ed25519'
+  )
+    ? rawIntegrityLevel
+    : 'unknown';
 
   const blobUrl = window.URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -299,6 +307,40 @@ export async function exportCasePackage(caseId) {
     filename,
     packageId: response.headers?.['x-verishade-package-id'] || null,
     manifestSha256: response.headers?.['x-verishade-manifest-sha256'] || null,
+    integrityLevel,
+    signingKeySha256: response.headers?.['x-verishade-signing-key-sha256'] || null,
+    sizeBytes: blob.size,
+  };
+}
+
+export async function getPackageSigningStatus() {
+  return (await api.get('/forensics/package-signing')).data;
+}
+
+export async function downloadPackageSigningPublicKey() {
+  const response = await api.get('/forensics/package-signing/public-key', {
+    responseType: 'blob',
+    timeout: 30000,
+  });
+  const blob = new Blob([response.data], { type: 'application/x-pem-file' });
+  const disposition = response.headers?.['content-disposition'] || '';
+  const match = /filename="?([^";]+)"?/i.exec(disposition);
+  const rawName = match?.[1] ? String(match[1]).replace(/^.*[/\\]/, '') : '';
+  const filename = rawName || 'verishade-signing-pubkey.pem';
+
+  const blobUrl = window.URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = blobUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => window.URL.revokeObjectURL(blobUrl), 1500);
+
+  return {
+    filename,
+    keyId: response.headers?.['x-verishade-signing-key-id'] || null,
+    signingKeySha256: response.headers?.['x-verishade-signing-key-sha256'] || null,
     sizeBytes: blob.size,
   };
 }
@@ -431,3 +473,5 @@ export function resultSize(result) {
 export function resultMime(result) {
   return result?.file_type || result?.metadata?.mime_type || result?.mime_type || 'Unknown format';
 }
+
+export default api;

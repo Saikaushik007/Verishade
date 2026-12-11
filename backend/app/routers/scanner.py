@@ -27,6 +27,12 @@ from app.services.forensic_pipeline import (
     run_forensic_pipeline,
     sanitize_upload_filename,
 )
+from app.services.package_signing import (
+    PackageSigningConfigError,
+    PackageSigningStatusResponse,
+    get_active_public_key_download,
+    get_package_signing_status,
+)
 from app.services.pagination import (
     apply_keyset_filter,
     build_descending_keyset_clause,
@@ -535,3 +541,46 @@ async def get_validation_summary(
     """Return the read-only forensic validation status, runtime flags, and documented limitations."""
     _ = user  # Enforces authenticated session via get_current_user
     return get_forensic_validation_summary()
+
+
+@router.get("/forensics/package-signing", response_model=PackageSigningStatusResponse)
+async def get_package_signing_configuration_status(
+    user: UserPublic = Depends(get_current_user),
+):
+    """Return read-only Level 1/Level 2 package signing status without exposing secret key material."""
+    _ = user  # Enforces authenticated session via get_current_user
+    return get_package_signing_status()
+
+
+@router.get("/forensics/package-signing/public-key")
+async def download_package_signing_public_key(
+    user: UserPublic = Depends(get_current_user),
+):
+    """Download the active RFC 8410 Ed25519 SPKI public key PEM when Level 2 signing is enabled."""
+    _ = user  # Enforces authenticated session via get_current_user
+    try:
+        key_payload = get_active_public_key_download()
+    except PackageSigningConfigError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="Evidence package signing key configuration is invalid.",
+        ) from exc
+
+    if key_payload is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Level 2 Ed25519 package signing is not enabled.",
+        )
+
+    pem_bytes, safe_filename, safe_key_id, pub_sha256 = key_payload
+    return Response(
+        content=pem_bytes,
+        media_type="application/x-pem-file; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_filename}"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-VeriShade-Signing-Key-Id": safe_key_id,
+            "X-VeriShade-Signing-Key-SHA256": pub_sha256,
+        },
+    )

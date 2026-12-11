@@ -19,6 +19,8 @@ vi.mock('../services/api', async (importOriginal) => {
     getCaseTimeline: vi.fn(),
     compareCaseEvidence: vi.fn(),
     exportCasePackage: vi.fn(),
+    getPackageSigningStatus: vi.fn(),
+    downloadPackageSigningPublicKey: vi.fn(),
   };
 });
 
@@ -204,20 +206,33 @@ describe('Stage 8.6 Investigator Case Workspace', () => {
   });
 
   it('exports portable evidence package and surfaces Level 1 SHA-256 and error boundaries', async () => {
+    api.getPackageSigningStatus.mockResolvedValue({
+      status: 'disabled',
+      enabled: false,
+      integrity_level: 'level_1_sha256',
+      algorithm: null,
+      key_id: null,
+      public_key_sha256: null,
+      public_key_pem_available: false,
+      limitations: ['Level 1 consistency only.'],
+    });
     api.exportCasePackage
       .mockResolvedValueOnce({
         filename: 'verishade-case-case-1-evidence-package.zip',
         packageId: 'pkg-001',
         manifestSha256: 'f'.repeat(64),
+        integrityLevel: 'level_1_sha256',
+        signingKeySha256: null,
         sizeBytes: 8192,
       })
       .mockRejectedValueOnce({ response: { status: 500, data: { detail: 'Stored evidence artifact failed SHA-256 integrity verification.' } } });
 
     render(<CasePackageExportPanel caseId="case-1" caseTitle="Case One" caseStatus="open" investigationCount={2} />);
+    await waitFor(() => expect(screen.getByText(/Level 1 SHA-256 Unsigned/i)).toBeInTheDocument());
     fireEvent.click(screen.getByRole('button', { name: /Export ZIP package/i }));
 
     await waitFor(() => expect(screen.getByText('f'.repeat(64))).toBeInTheDocument());
-    expect(screen.getByText(/Level 2 Ed25519 detached digital signing is deferred/i)).toBeInTheDocument();
+    expect(screen.getByText(/Opt-in Level 2 Ed25519 signing is currently disabled on this server/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Export ZIP package/i }));
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/failed SHA-256 integrity/i));

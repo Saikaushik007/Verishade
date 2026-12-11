@@ -169,6 +169,11 @@ class Settings(BaseSettings):
     VERISHADE_ANALYZER_JPEG_GHOST_ENABLED: bool = True
     VERISHADE_ANALYZER_COPY_MOVE_ENABLED: bool = False
 
+    # Phase 9 (Stage 9.6) — Opt-in Level 2 Ed25519 detached signing for Portable Evidence Packages
+    VERISHADE_PACKAGE_SIGNING_PRIVATE_KEY_PEM: SecretStr = Field(default=SecretStr(""))
+    VERISHADE_PACKAGE_SIGNING_PRIVATE_KEY_FILE: str = ""
+    VERISHADE_PACKAGE_SIGNING_KEY_ID: str = ""
+
     @field_validator("VERISHADE_ENV", "VERISHADE_LOG_FORMAT", "VERISHADE_VAULT_BACKEND", mode="before")
     @classmethod
     def _normalize_env(cls, value: object) -> object:

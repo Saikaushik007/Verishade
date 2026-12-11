@@ -32,6 +32,14 @@ from app.services.artifact_vault import (
 )
 from app.services.audit_logger import record_audit_event
 from app.services.evidence_graph import ACTIVE_GRAPH_CASE_STATUSES, validate_case_id
+from app.services.package_signing import (
+    PACKAGE_SIGNING_ALGORITHM,
+    SIGNATURE_FILENAME,
+    PackageSigningConfigError,
+    PackageSigningContext,
+    load_configured_signing_context,
+    sign_manifest_bytes,
+)
 from app.services.validation_summary import get_forensic_validation_summary
 from app.services.retention_hold import case_has_active_hold
 
@@ -39,7 +47,9 @@ logger = logging.getLogger(__name__)
 
 PACKAGE_FORMAT_ID = "verishade.evidence_package"
 PACKAGE_SCHEMA_VERSION = "1.0"
-PACKAGE_INTEGRITY_LEVEL = "level_1_sha256"
+PACKAGE_INTEGRITY_LEVEL_L1 = "level_1_sha256"
+PACKAGE_INTEGRITY_LEVEL = PACKAGE_INTEGRITY_LEVEL_L1
+PACKAGE_INTEGRITY_LEVEL_L2 = "level_2_ed25519"
 MANIFEST_FILENAME = "manifest.json"
 README_FILENAME = "README_VERIFICATION.txt"
 VALIDATION_DISCLOSURE_FILENAME = "validation_disclosure.json"
@@ -73,6 +83,12 @@ _PACKAGE_LIMITATIONS: list[str] = [
     "Package consistency confirms files have not changed since export; it does NOT prove media authenticity, authorship, or chain-of-custody validity.",
 ]
 
+_PACKAGE_LIMITATIONS_L2: list[str] = [
+    "Level 2 verification checks both SHA-256 file consistency and the detached Ed25519 signature over manifest.json.",
+    "An Ed25519 signature attests only to manifest integrity since signing by the holder of the signing key.",
+    "Package signatures do NOT establish media authenticity, authorship, source identity, or legal chain-of-custody.",
+]
+
 
 @dataclass(frozen=True)
 class ExportedPackageResult:
@@ -85,6 +101,8 @@ class ExportedPackageResult:
     investigation_count: int
     file_count: int
     total_uncompressed_bytes: int
+    integrity_level: str = PACKAGE_INTEGRITY_LEVEL_L1
+    signing_key_sha256: str | None = None
 
 
 def cleanup_temp_file(path: str | None) -> None:
@@ -181,34 +199,71 @@ def _sanitize_analysis_for_export(
     }
 
 
-def _build_verification_readme(case_id: str, package_id: str) -> bytes:
+def _build_verification_readme(
+    case_id: str,
+    package_id: str,
+    *,
+    signing_ctx: PackageSigningContext | None = None,
+) -> bytes:
+    if signing_ctx is None:
+        text = (
+            "VeriShade AI — Portable Forensic Evidence Package (Level 1)\n"
+            "============================================================\n\n"
+            f"Package ID:      {package_id}\n"
+            f"Case ID:         {case_id}\n"
+            f"Format:          {PACKAGE_FORMAT_ID}\n"
+            f"Schema Version:  {PACKAGE_SCHEMA_VERSION}\n"
+            f"Integrity Level: {PACKAGE_INTEGRITY_LEVEL_L1}\n\n"
+            "OFFLINE VERIFICATION INSTRUCTIONS\n"
+            "---------------------------------\n"
+            "This package can be verified offline using only Python 3 standard library\n"
+            "with no network access and no VeriShade server required:\n\n"
+            "    python scripts/verify_evidence_package.py <package.zip>\n"
+            "    python scripts/verify_evidence_package.py <package.zip> --json\n\n"
+            "The verifier checks archive safety (no traversal, symlinks, duplicate paths,\n"
+            "or ZIP bombs), validates manifest.json schema, recomputes SHA-256 digests and\n"
+            "exact byte sizes for every listed file, and detects missing, modified, or\n"
+            "unexpected files without extracting the archive to disk.\n\n"
+            "IMPORTANT LIMITATIONS\n"
+            "---------------------\n"
+            "1. Level 1 verification checks internal SHA-256 consistency between packaged\n"
+            "   files and manifest.json only.\n"
+            "2. Level 1 packages are unsigned (Level 2 Ed25519 signing is deferred). Compare\n"
+            "   the manifest_sha256 header/value against an independent record to detect\n"
+            "   coordinated modification of both files and manifest.json.\n"
+            "3. Package consistency does NOT prove media authenticity, authorship, or\n"
+            "   chain-of-custody validity.\n"
+        )
+        return text.encode("utf-8")
+
     text = (
-        "VeriShade AI — Portable Forensic Evidence Package (Level 1)\n"
-        "============================================================\n\n"
-        f"Package ID:      {package_id}\n"
-        f"Case ID:         {case_id}\n"
-        f"Format:          {PACKAGE_FORMAT_ID}\n"
-        f"Schema Version:  {PACKAGE_SCHEMA_VERSION}\n"
-        f"Integrity Level: {PACKAGE_INTEGRITY_LEVEL}\n\n"
+        "VeriShade AI — Portable Forensic Evidence Package (Level 2 Signed)\n"
+        "===================================================================\n\n"
+        f"Package ID:         {package_id}\n"
+        f"Case ID:            {case_id}\n"
+        f"Format:             {PACKAGE_FORMAT_ID}\n"
+        f"Schema Version:     {PACKAGE_SCHEMA_VERSION}\n"
+        f"Integrity Level:    {PACKAGE_INTEGRITY_LEVEL_L2}\n"
+        f"Signature File:     {SIGNATURE_FILENAME}\n"
+        f"Signing Key ID:     {signing_ctx.key_id}\n"
+        f"Public Key SHA-256: {signing_ctx.public_key_sha256}\n\n"
         "OFFLINE VERIFICATION INSTRUCTIONS\n"
         "---------------------------------\n"
         "This package can be verified offline using only Python 3 standard library\n"
         "with no network access and no VeriShade server required:\n\n"
-        "    python scripts/verify_evidence_package.py <package.zip>\n"
-        "    python scripts/verify_evidence_package.py <package.zip> --json\n\n"
-        "The verifier checks archive safety (no traversal, symlinks, duplicate paths,\n"
-        "or ZIP bombs), validates manifest.json schema, recomputes SHA-256 digests and\n"
-        "exact byte sizes for every listed file, and detects missing, modified, or\n"
-        "unexpected files without extracting the archive to disk.\n\n"
+        "    python scripts/verify_evidence_package.py <package.zip> --public-key <pubkey.pem>\n"
+        "    python scripts/verify_evidence_package.py <package.zip> --public-key <pubkey.pem> --require-signature --json\n\n"
+        "The verifier checks archive safety, validates manifest.json schema, verifies the\n"
+        "SHA-256 digest and size of every packaged file, and verifies the Ed25519 signature\n"
+        "in manifest.sig over the exact canonical bytes of manifest.json.\n\n"
         "IMPORTANT LIMITATIONS\n"
         "---------------------\n"
-        "1. Level 1 verification checks internal SHA-256 consistency between packaged\n"
-        "   files and manifest.json only.\n"
-        "2. Level 1 packages are unsigned (Level 2 Ed25519 signing is deferred). Compare\n"
-        "   the manifest_sha256 header/value against an independent record to detect\n"
-        "   coordinated modification of both files and manifest.json.\n"
-        "3. Package consistency does NOT prove media authenticity, authorship, or\n"
-        "   chain-of-custody validity.\n"
+        "1. An Ed25519 signature attests ONLY to manifest integrity since signing by the\n"
+        "   holder of the corresponding signing key.\n"
+        "2. Level 2 signature verification checks cryptographic validity against the pinned\n"
+        "   public key; verify key provenance out of band before trusting a public key.\n"
+        "3. Signature verification does NOT prove original media authenticity, authorship,\n"
+        "   source identity, or legal chain-of-custody.\n"
     )
     return text.encode("utf-8")
 
@@ -281,6 +336,16 @@ async def export_case_evidence_package(
             ),
         )
 
+    # Fail closed before touching disk if Level 2 signing configuration is malformed.
+    try:
+        signing_ctx = load_configured_signing_context()
+    except PackageSigningConfigError as exc:
+        logger.error("Portable evidence package signing configuration error: %s", exc)
+        raise HTTPException(
+            status_code=500,
+            detail="Evidence package export failed due to invalid signing key configuration.",
+        ) from exc
+
     pkg_id = package_id or str(uuid.uuid4())
     export_ts = exported_at or utc_now()
     if export_ts.tzinfo is None:
@@ -293,6 +358,7 @@ async def export_case_evidence_package(
     used_paths: set[str] = set()
     total_bytes = 0
     entry_count = 0
+    reserved_trailer_entries = 2 if signing_ctx is not None else 1
 
     def _register_and_write(
         zf: zipfile.ZipFile,
@@ -304,7 +370,7 @@ async def export_case_evidence_package(
         investigation_id: str | None = None,
     ) -> dict[str, Any]:
         nonlocal total_bytes, entry_count
-        if arcname in used_paths or arcname == MANIFEST_FILENAME:
+        if arcname in used_paths or arcname in {MANIFEST_FILENAME, SIGNATURE_FILENAME}:
             raise HTTPException(status_code=500, detail="Export aborted due to duplicate internal archive path.")
         size = len(data)
         if size > MAX_EXPORT_SINGLE_FILE_BYTES:
@@ -312,8 +378,8 @@ async def export_case_evidence_package(
                 status_code=413,
                 detail=f"Artifact '{arcname}' exceeds single-file export limit ({MAX_EXPORT_SINGLE_FILE_BYTES} bytes).",
             )
-        # Reserve 1 slot for manifest.json
-        if entry_count + 2 > max_entries:
+        # Reserve slot(s) for manifest.json (and manifest.sig when Level 2 signed)
+        if entry_count + 1 + reserved_trailer_entries > max_entries:
             raise HTTPException(
                 status_code=413,
                 detail=f"Case export exceeds maximum archive entry limit ({max_entries}).",
@@ -347,7 +413,7 @@ async def export_case_evidence_package(
             _register_and_write(
                 zf,
                 arcname=README_FILENAME,
-                data=_build_verification_readme(clean_case_id, pkg_id),
+                data=_build_verification_readme(clean_case_id, pkg_id, signing_ctx=signing_ctx),
                 role="verification_instructions",
                 content_type="text/plain; charset=utf-8",
             )
@@ -425,11 +491,22 @@ async def export_case_evidence_package(
 
             # 4. Canonical manifest.json (sorted by path for deterministic serialization)
             manifest_entries.sort(key=lambda item: item["path"])
+            integrity_level = PACKAGE_INTEGRITY_LEVEL_L2 if signing_ctx is not None else PACKAGE_INTEGRITY_LEVEL_L1
+            signature_meta: dict[str, Any] | None = (
+                {
+                    "algorithm": PACKAGE_SIGNING_ALGORITHM,
+                    "key_id": signing_ctx.key_id,
+                    "public_key_sha256": signing_ctx.public_key_sha256,
+                    "signature_file": SIGNATURE_FILENAME,
+                }
+                if signing_ctx is not None
+                else None
+            )
             manifest_doc: dict[str, Any] = {
                 "format": PACKAGE_FORMAT_ID,
                 "schema_version": PACKAGE_SCHEMA_VERSION,
-                "integrity_level": PACKAGE_INTEGRITY_LEVEL,
-                "signature": None,  # Reserved for deferred Level 2 Ed25519 detached signature metadata
+                "integrity_level": integrity_level,
+                "signature": signature_meta,
                 "package_id": pkg_id,
                 "exported_at": export_ts.isoformat(),
                 "case": {
@@ -444,11 +521,26 @@ async def export_case_evidence_package(
                     "total_uncompressed_bytes": total_bytes,
                 },
                 "files": manifest_entries,
-                "limitations": list(_PACKAGE_LIMITATIONS),
+                "limitations": list(_PACKAGE_LIMITATIONS_L2 if signing_ctx is not None else _PACKAGE_LIMITATIONS),
             }
             manifest_bytes = _canonical_json_bytes(manifest_doc)
             manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
             _write_deterministic_zip_entry(zf, MANIFEST_FILENAME, manifest_bytes)
+            if signing_ctx is not None:
+                sig_bytes = sign_manifest_bytes(signing_ctx, manifest_bytes)
+                _write_deterministic_zip_entry(zf, SIGNATURE_FILENAME, sig_bytes)
+
+        audit_details: dict[str, Any] = {
+            "package_id": pkg_id,
+            "integrity_level": integrity_level,
+            "manifest_sha256": manifest_sha256,
+            "investigation_count": len(analyses),
+            "file_count": len(manifest_entries),
+            "total_uncompressed_bytes": total_bytes,
+        }
+        if signing_ctx is not None:
+            audit_details["signing_key_id"] = signing_ctx.key_id
+            audit_details["signing_key_sha256"] = signing_ctx.public_key_sha256
 
         await record_audit_event(
             action="case.export_package",
@@ -456,13 +548,7 @@ async def export_case_evidence_package(
             resource_id=clean_case_id,
             actor=user,
             request=request,
-            details={
-                "package_id": pkg_id,
-                "manifest_sha256": manifest_sha256,
-                "investigation_count": len(analyses),
-                "file_count": len(manifest_entries),
-                "total_uncompressed_bytes": total_bytes,
-            },
+            details=audit_details,
         )
 
         safe_case_fname = _safe_segment(clean_case_id, fallback="case")
@@ -474,6 +560,8 @@ async def export_case_evidence_package(
             investigation_count=len(analyses),
             file_count=len(manifest_entries),
             total_uncompressed_bytes=total_bytes,
+            integrity_level=integrity_level,
+            signing_key_sha256=signing_ctx.public_key_sha256 if signing_ctx is not None else None,
         )
     except Exception:
         cleanup_temp_file(temp_path)

@@ -761,18 +761,22 @@ async def export_case_package(
     request: Request,
     user: UserPublic = Depends(get_current_user),
 ):
-    """Export an active, owned case and its vault-verified evidence as a portable Level 1 ZIP package."""
+    """Export an active, owned case and its vault-verified evidence as a portable Level 1 or Level 2 ZIP package."""
     db = await mongodb.require_db()
     exported = await export_case_evidence_package(db, case_id, user=user, request=request)
+    headers = {
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "X-VeriShade-Package-Id": exported.package_id,
+        "X-VeriShade-Manifest-SHA256": exported.manifest_sha256,
+        "X-VeriShade-Integrity-Level": exported.integrity_level,
+    }
+    if exported.signing_key_sha256:
+        headers["X-VeriShade-Signing-Key-SHA256"] = exported.signing_key_sha256
     return FileResponse(
         path=exported.temp_path,
         media_type="application/zip",
         filename=exported.download_filename,
-        headers={
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
-            "X-VeriShade-Package-Id": exported.package_id,
-            "X-VeriShade-Manifest-SHA256": exported.manifest_sha256,
-        },
+        headers=headers,
         background=BackgroundTask(cleanup_temp_file, exported.temp_path),
     )

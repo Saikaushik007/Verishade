@@ -227,3 +227,23 @@ PYTHONPATH=backend python backend/benchmarks/validation_registry.py --check-drif
 - **Committed Baseline**: `backend/benchmarks/baselines/stage9_1_synthetic_baseline.json` stores the versioned Stage 9.1 `exploratory_synthetic` baseline (`seed = 2026091`, `independent_external_samples = 0`).
 - **CI Execution**: On every push and PR, the Backend CI job generates a fresh Stage 9.1 candidate report, runs `validation_registry.py --check-drift` against the committed baseline (failing on incompatible metadata/manifests, missing/non-finite metrics, or FPR/TPR regressions), and verifies that a controlled simulated FPR regression exits with code `2`.
 - **Scientific Limitation**: Passing the CI synthetic drift gate guards against code regressions on controlled synthetic controls; it does **not** establish real-world external generalization.
+
+---
+
+## 9. Stage 9.6 — Level 2 Ed25519 Portable Evidence Package Signing & Offline Verification
+
+### Opt-In Signing & Key Hygiene (`backend/app/services/package_signing.py`)
+- **Default Level 1 Preservation**: When neither `VERISHADE_PACKAGE_SIGNING_PRIVATE_KEY_PEM` (`SecretStr`) nor `VERISHADE_PACKAGE_SIGNING_PRIVATE_KEY_FILE` is set, exports preserve exact Level 1 behavior (`integrity_level = "level_1_sha256"`, `signature = None`).
+- **Level 2 Mode (`integrity_level = "level_2_ed25519"`)**: When a PKCS#8 Ed25519 private key is configured, export signs the exact canonical UTF-8 bytes of `manifest.json` using RFC 8032 Ed25519 and writes a detached `manifest.sig` envelope alongside `manifest.json` (plus `X-VeriShade-Integrity-Level` and `X-VeriShade-Signing-Key-SHA256` response headers).
+- **Fail-Closed Key Handling**: Malformed, encrypted, conflicting, or non-Ed25519 configured keys abort export with HTTP `500` without leaking key bytes/paths and never silently downgrade to unsigned Level 1.
+
+### Standard-Library-Only Offline Verification (`scripts/verify_evidence_package.py`)
+- Implements canonical pure-Python RFC 8032 Section 5.1 / Section 5.1.3–5.1.7 Ed25519 signature verification and RFC 8410 Ed25519 SPKI PEM parsing using **only the Python standard library** (`hashlib.sha512`, modular integer arithmetic, zero third-party or network dependencies), verified against official RFC 8032 Section 7.1 test vectors.
+- Keeps `sha256_integrity_valid` and `signature_verification` strictly separated and fails closed when a Level 2 package is missing `--public-key` (`unverified_no_public_key`), when public keys mismatch (`public_key_mismatch`), or when `--require-signature` is passed on an unsigned Level 1 package (`unsigned_package`).
+
+```bash
+python scripts/verify_evidence_package.py package.zip --public-key exporter_public.pem --require-signature --json
+```
+
+### Non-Authenticity Disclosure
+An Ed25519 package signature attests **solely** that `manifest.json` has not changed since signing by the holder of the corresponding private key; verify key ownership out of band. It does **not** prove original media authenticity, authorship, source identity, or legal chain-of-custody.

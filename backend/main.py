@@ -76,6 +76,7 @@ def create_app() -> FastAPI:
             "X-VeriShade-Integrity-Level",
             "X-VeriShade-Signing-Key-SHA256",
             "X-VeriShade-Signing-Key-Id",
+            "X-VeriShade-Report-SHA256",
         ],
     )
     application.add_middleware(ObservabilityAndSecurityMiddleware)

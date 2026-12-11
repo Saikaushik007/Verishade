@@ -345,6 +345,44 @@ export async function downloadPackageSigningPublicKey() {
   };
 }
 
+// --- Stage 9.8: Case-Level Forensic Dossier PDF ---
+
+export async function downloadCaseReport(caseId, caseTitle = '') {
+  const response = await api.get(`/cases/${encodeURIComponent(caseId)}/report`, {
+    responseType: 'blob',
+    timeout: 60000,
+  });
+  const blob = new Blob([response.data], { type: 'application/pdf' });
+  const disposition = response.headers?.['content-disposition'] || '';
+  const match = /filename="?([^";]+)"?/i.exec(disposition);
+  const rawName = match?.[1] ? String(match[1]).replace(/^.*[/\\]/, '') : '';
+  const cleanHeaderName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const safeBase = String(caseTitle || caseId || 'case')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 48) || 'case';
+  const fallbackName = `verishade-case-${safeBase}-dossier.pdf`;
+  const filename = (cleanHeaderName && cleanHeaderName.toLowerCase().endsWith('.pdf'))
+    ? cleanHeaderName
+    : fallbackName;
+
+  const blobUrl = window.URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = blobUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => window.URL.revokeObjectURL(blobUrl), 1500);
+
+  return {
+    filename,
+    reportSha256: response.headers?.['x-verishade-report-sha256'] || null,
+    sizeBytes: blob.size,
+  };
+}
+
 // --- Stage 8.4: Case-Level Forensic Timeline ---
 
 export async function getCaseTimeline(caseId, { authority = null } = {}) {

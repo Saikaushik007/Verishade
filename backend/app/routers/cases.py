@@ -26,6 +26,7 @@ from app.models.security import UserPublic
 from app.routers.auth import get_current_user
 from app.services.audit_logger import record_audit_event
 from app.services.batch_service import list_case_batches
+from app.services.case_report import build_case_dossier_pdf
 from app.services.case_timeline import build_case_timeline
 from app.services.evidence_comparison import compare_case_evidence_pair
 from app.services.evidence_graph import build_case_evidence_graph
@@ -779,4 +780,25 @@ async def export_case_package(
         filename=exported.download_filename,
         headers=headers,
         background=BackgroundTask(cleanup_temp_file, exported.temp_path),
+    )
+
+
+@router.get("/{case_id}/report")
+async def download_case_dossier_report(
+    case_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Generate and download a bounded Case-Level Forensic Dossier PDF for an active owned case."""
+    db = await mongodb.require_db()
+    dossier = await build_case_dossier_pdf(db, case_id, user=user, request=request)
+    return Response(
+        content=dossier.pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{dossier.filename}"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-VeriShade-Report-SHA256": dossier.report_sha256,
+        },
     )

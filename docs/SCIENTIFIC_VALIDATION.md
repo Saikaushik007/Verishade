@@ -248,3 +248,11 @@ python scripts/verify_evidence_package.py package.zip --public-key exporter_publ
 
 ### Non-Authenticity Disclosure
 An Ed25519 package signature attests **solely** that `manifest.json` has not changed since signing by the holder of the corresponding private key; verify key ownership out of band. It does **not** prove original media authenticity, authorship, source identity, or legal chain-of-custody.
+
+---
+
+## 10. Stage 9.8 — Case-Level Forensic Dossier PDF (`backend/app/services/case_report.py`)
+
+- **Authenticated Owner-Scoped Endpoint (`GET /api/v1/cases/{case_id}/report`)**: Generates a bounded ReportLab PDF dossier for active (`open`, `in_review`, `closed`) owned cases while returning `404` + `case.access_denied` audit logs for foreign-owner access and `400` for archived cases.
+- **Bounded Reuse & Safe Rendering**: Consolidates case metadata, active retention-hold state, deterministically bounded evidence inventory (`MAX_DOSSIER_INVESTIGATIONS`), Stage 8.2 Evidence Graph summary, Stage 8.4 Forensic Timeline authority breakdown & chronology cues, Stage 9.4–9.5 scientific calibration disclosures, and public Stage 9.6–9.7 package-signing status (never accessing or embedding private keys). Strips ASCII control characters, escapes XML before `Paragraph(...)` rendering, discloses section truncation (`Showing top M of N`), returns `X-VeriShade-Report-SHA256`, and records a fail-closed `case.download_report` audit event.
+- **Forensic Boundary**: Read-only with zero `trust_score` mutation. Summarizes investigative signals and correlations only; does not establish original media authenticity, creator identity, or legal chain of custody.

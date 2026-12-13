@@ -1,5 +1,5 @@
 import { createElement, useCallback, useEffect, useMemo, useState } from 'react';
-import { Archive, ArrowLeft, ArrowUpRight, Clock3, Download, Files, FolderKanban, FolderPlus, GitBranch, GitCompareArrows, Link2, LoaderCircle, LockKeyhole, PackageCheck, ShieldAlert, ShieldCheck, Trash2, Unlink } from 'lucide-react';
+import { Archive, ArrowLeft, ArrowUpRight, Clock3, Download, FileText, Files, FolderKanban, FolderPlus, GitBranch, GitCompareArrows, Link2, LoaderCircle, LockKeyhole, PackageCheck, ShieldAlert, ShieldCheck, Trash2, Unlink } from 'lucide-react';
 import CaseBatchWorkspace from '../components/CaseBatchWorkspace';
 import CaseComparisonPanel from '../components/CaseComparisonPanel';
 import CaseEvidenceGraphPanel from '../components/CaseEvidenceGraphPanel';
@@ -11,7 +11,9 @@ import {
   createCase,
   deleteCase,
   detachScanFromCase,
+  downloadCaseReport,
   downloadReport,
+  formatApiError,
   getCase,
   listCases,
   listScans,
@@ -42,6 +44,9 @@ export default function CasesView({ onOpenInvestigation, user }) {
   const [holdSuccess, setHoldSuccess] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [downloadingDossier, setDownloadingDossier] = useState(false);
+  const [dossierResult, setDossierResult] = useState(null);
+  const [dossierError, setDossierError] = useState('');
 
   const loadCases = useCallback(async () => {
     setLoading(true);
@@ -83,6 +88,8 @@ export default function CasesView({ onOpenInvestigation, user }) {
       setAttachId('');
       setHoldReason('');
       setHoldSuccess('');
+      setDossierResult(null);
+      setDossierError('');
     } catch (cause) {
       setError(cause?.response?.data?.detail || 'Could not open selected case.');
     } finally {
@@ -255,8 +262,25 @@ export default function CasesView({ onOpenInvestigation, user }) {
     }
   };
 
+  const handleDownloadDossier = async () => {
+    if (!activeCase || downloadingDossier || activeCase.status === 'archived') return;
+    const caseId = activeCase.id || activeCase._id;
+    setDownloadingDossier(true);
+    setDossierError('');
+    setDossierResult(null);
+    try {
+      const result = await downloadCaseReport(caseId, activeCase.title);
+      setDossierResult(result);
+    } catch (cause) {
+      setDossierError(formatApiError(cause, 'Case forensic dossier PDF export failed.'));
+    } finally {
+      setDownloadingDossier(false);
+    }
+  };
+
   if (activeCase) {
     const caseId = activeCase.id || activeCase._id;
+    const isArchived = activeCase.status === 'archived';
     return (
       <div className="page-wrap cases-page">
         <button className="back-link" onClick={() => setActiveCase(null)}>
@@ -269,6 +293,17 @@ export default function CasesView({ onOpenInvestigation, user }) {
             <p className="lead">{activeCase.description || 'No description recorded for this case yet.'}</p>
           </div>
           <div className="case-status-bar">
+            <button
+              type="button"
+              className="button-secondary"
+              disabled={downloadingDossier || isArchived}
+              title={isArchived ? 'Reopen archived case to export dossier PDF' : 'Download consolidated Case Forensic Dossier PDF'}
+              onClick={handleDownloadDossier}
+            >
+              {downloadingDossier
+                ? <><LoaderCircle size={15} className="spin"/> Generating dossier…</>
+                : <><FileText size={15}/> Download Case Dossier (PDF)</>}
+            </button>
             {Object.entries(STATUS_LABELS).map(([key, label]) => (
               <button
                 key={key}
@@ -283,6 +318,20 @@ export default function CasesView({ onOpenInvestigation, user }) {
           </div>
         </div>
 
+        {isArchived && (
+          <div className="field-hint">Reopen archived case to export dossier PDF.</div>
+        )}
+        {dossierError && <div className="error-banner" role="alert"><ShieldAlert size={16}/><span>{dossierError}</span></div>}
+        {dossierResult && (
+          <div className="intel-subcard intel-subcard-ok" role="status">
+            <b>Downloaded <code>{dossierResult.filename}</code></b>
+            {dossierResult.reportSha256 && (
+              <div className="field-hint">
+                Report SHA-256: <code>{dossierResult.reportSha256}</code>
+              </div>
+            )}
+          </div>
+        )}
         {error && <div className="error-banner"><ShieldAlert size={16}/><span>{error}</span></div>}
 
         <div className="case-workspace-tabs" role="tablist" aria-label="Case intelligence workspace tabs">

@@ -162,18 +162,19 @@ export async function cancelJob(jobId) {
   return (await api.post(`/jobs/${encodeURIComponent(jobId)}/cancel`, {})).data;
 }
 
-export async function getScan(id) {
-  return (await api.get(`/scan/${encodeURIComponent(id)}`)).data;
+export async function getScan(id, { caseId = null } = {}) {
+  const config = caseId ? { params: { case_id: caseId } } : undefined;
+  return (await api.get(`/scan/${encodeURIComponent(id)}`, config)).data;
 }
 
 export async function deleteScan(id) {
   return (await api.delete(`/scan/${encodeURIComponent(id)}`)).data;
 }
 
-export async function downloadReport(id, originalFilename = 'evidence') {
-  const response = await api.get(`/scan/${encodeURIComponent(id)}/report`, {
-    responseType: 'blob',
-  });
+export async function downloadReport(id, originalFilename = 'evidence', { caseId = null } = {}) {
+  const config = { responseType: 'blob' };
+  if (caseId) config.params = { case_id: caseId };
+  const response = await api.get(`/scan/${encodeURIComponent(id)}/report`, config);
   const blob = new Blob([response.data], { type: 'application/pdf' });
   const blobUrl = window.URL.createObjectURL(blob);
   const safeBase = String(originalFilename || id).replace(/[^a-zA-Z0-9._-]/g, '_');

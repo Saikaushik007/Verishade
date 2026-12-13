@@ -287,6 +287,15 @@ export default function CasesView({ onOpenInvestigation, user }) {
     const caseId = activeCase.id || activeCase._id;
     const isArchived = activeCase.status === 'archived';
     const isCaseOwner = !activeCase.access_role || activeCase.access_role === 'case_owner';
+    const caseDrilldownContext = {
+      caseId,
+      caseTitle: activeCase.title || '',
+      accessRole: activeCase.access_role || 'case_owner',
+    };
+    const handleOpenCaseInvestigation = (item) => {
+      if (!item || !onOpenInvestigation) return;
+      onOpenInvestigation(item, caseDrilldownContext);
+    };
     return (
       <div className="page-wrap cases-page">
         <button className="back-link" onClick={() => setActiveCase(null)}>
@@ -377,7 +386,7 @@ export default function CasesView({ onOpenInvestigation, user }) {
             caseStatus={activeCase.status}
             currentUserId={user?.id || null}
             investigations={activeCase.investigations || []}
-            onOpenInvestigation={onOpenInvestigation}
+            onOpenInvestigation={handleOpenCaseInvestigation}
             onNavigateTab={setWorkspaceTab}
             onCaseUpdated={() => refreshActiveCase(caseId)}
           />
@@ -404,7 +413,7 @@ export default function CasesView({ onOpenInvestigation, user }) {
           <CaseEvidenceGraphPanel
             caseId={caseId}
             caseStatus={activeCase.status}
-            onOpenInvestigation={onOpenInvestigation}
+            onOpenInvestigation={handleOpenCaseInvestigation}
           />
         )}
 
@@ -412,7 +421,7 @@ export default function CasesView({ onOpenInvestigation, user }) {
           <CaseTimelinePanel
             caseId={caseId}
             caseStatus={activeCase.status}
-            onOpenInvestigation={onOpenInvestigation}
+            onOpenInvestigation={handleOpenCaseInvestigation}
           />
         )}
 
@@ -470,7 +479,7 @@ export default function CasesView({ onOpenInvestigation, user }) {
                   const sid = item.id || item._id;
                   return (
                     <div className="case-inv-row" key={sid}>
-                      <button type="button" className="archive-file" onClick={() => onOpenInvestigation?.(item)}>
+                      <button type="button" className="archive-file" onClick={() => handleOpenCaseInvestigation(item)}>
                         <span><b>{item.filename}</b><small>{item.file_type} · {new Date(item.upload_timestamp).toLocaleString()}</small></span>
                         <ArrowUpRight size={14}/>
                       </button>
@@ -482,7 +491,13 @@ export default function CasesView({ onOpenInvestigation, user }) {
                           type="button"
                           className="download-icon"
                           title="Download PDF report"
-                          onClick={() => downloadReport(sid, item.filename).catch((e) => setError(e?.response?.data?.detail || 'Report download failed.'))}
+                          onClick={() => downloadReport(sid, item.filename, { caseId }).catch((e) => {
+                            if (e?.response?.status === 404) {
+                              setError('Access to this evidence report is no longer available. Your collaborator permission may have been revoked.');
+                            } else {
+                              setError(e?.response?.data?.detail || 'Report download failed.');
+                            }
+                          })}
                         >
                           <Download size={15}/>
                         </button>

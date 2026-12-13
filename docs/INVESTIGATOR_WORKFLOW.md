@@ -91,7 +91,20 @@ Stage 10.3 extends read-only forensic intelligence access to authorized case col
 - **Cross-case comparison protection:** `POST /api/v1/cases/{case_id}/compare` verifies that both `left_investigation_id` and `right_investigation_id` belong to the authorized `case_id` and its `owner_id`; mixed-case or unrelated identifiers fail with `404` and an audited `case.comparison_denied` event.
 - **Revocation & archival:** Revoking a collaborator immediately blocks all intelligence endpoints (`404`) on active sessions. Archived cases return `400` across graph, timeline, comparison, and dossier endpoints.
 - **Audit trail:** Pairwise comparisons (`case.compare_evidence`) and fail-closed dossier downloads (`case.download_report`, `require_acknowledged=True`) record `actor`, `target_user_id` (case owner), and `actor_case_role`.
-- **Known limitations:** Individual standalone investigation endpoints (`/api/v1/scan/{id}`), portable package export/signing, and batch administration remain owner-only. Access to case intelligence does **not** establish media authenticity, authorship, or legal chain of custody.
+- **Known limitations:** Portable package export/signing, batch administration, evidence deletion, and external web discovery remain owner-only. Access to case intelligence does **not** establish media authenticity, authorship, or legal chain of custody.
+
+## Stage 10.4 Case-Scoped Individual Evidence Access & Forensic Drill-Down
+
+Stage 10.4 enables authorized case collaborators (`case_viewer` and `case_investigator`) to drill down from a shared case into individual forensic investigations and PDF reports strictly belonging to that case:
+
+- **Newly authorized read-only endpoints (case-scoped):**
+  - `GET /api/v1/scan/{scan_id}` (optional `?case_id=<case_id>`)
+  - `GET /api/v1/scan/{scan_id}/report` (optional `?case_id=<case_id>`, fail-closed `report.download` audit with `case_id`, `target_user_id`, `actor_case_role`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`)
+  - `GET /api/v1/scan/{scan_id}/visualizations`, `/artifacts`, `/artifacts/{artifact_kind}` (optional `?case_id=<case_id>`, SHA-256 vault integrity verification preserved, internal storage keys/paths stripped)
+- **Strict membership & isolation guarantees:**
+  - Collaborator access requires BOTH an active `case_collaborators` record AND an authoritative persisted `case_id` + `owner_id` link matching an existing case in `db.cases`.
+  - Standalone scans (missing `case_id`), legacy unowned scans, scans in other unshared cases, dangling `case_id`s, mismatched `?case_id` parameters, and revoked collaborators all fail closed with `404 Investigation not found.`.
+- **Explicitly retained owner-only boundaries:** `DELETE /api/v1/scan/{scan_id}`, new uploads/scans, external web discovery mutations, portable package export/signing, batch administration, collaborator management, and retention-hold administration remain owner-only.
 
 ## Scientific Limitations
 

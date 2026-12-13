@@ -11,10 +11,14 @@ const safeText = (value, fallback = '') => (typeof value === 'string' && value.t
 const asEvidenceList = (value) => (Array.isArray(value) ? value.filter((item) => item && typeof item === 'object') : []);
 const EMPTY_METADATA = {};
 
-export default function ResultsView({ data, user, assetPreview = '', onReset, onDeleted }) {
+export default function ResultsView({ data, user, caseContext = null, assetPreview = '', onReset, onDeleted }) {
   const [copied, setCopied] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState('');
+  const isCollaboratorView = Boolean(caseContext?.accessRole && caseContext.accessRole !== 'case_owner');
+  const collaboratorRoleLabel = caseContext?.accessRole === 'case_investigator'
+    ? 'Collaborator · Investigator'
+    : 'Collaborator · Viewer';
 
   const evidence = resultEvidence(data);
   const id = resultId(data) || 'unavailable';
@@ -73,9 +77,13 @@ export default function ResultsView({ data, user, assetPreview = '', onReset, on
     setActionBusy(true);
     setActionError('');
     try {
-      await downloadReport(id, data.filename);
+      await downloadReport(id, data.filename, { caseId: caseContext?.caseId || null });
     } catch (cause) {
-      setActionError(cause?.response?.data?.detail || 'Could not download PDF report.');
+      if (cause?.response?.status === 404) {
+        setActionError('Access to this evidence report is no longer available. Your collaborator permission may have been revoked.');
+      } else {
+        setActionError(cause?.response?.data?.detail || 'Could not download PDF report.');
+      }
     } finally {
       setActionBusy(false);
     }
@@ -103,13 +111,24 @@ export default function ResultsView({ data, user, assetPreview = '', onReset, on
           <button type="button" className="button-primary report-button" onClick={handleDownloadPdf} disabled={actionBusy || id === 'unavailable'}>
             {actionBusy ? <LoaderCircle size={15} className="spin"/> : <Download size={16}/>} Download PDF report
           </button>
-          <button type="button" className="text-button danger-text" onClick={handleDeleteRecord} disabled={actionBusy || id === 'unavailable'}>
-            <Trash2 size={14}/> Delete record
-          </button>
+          {!isCollaboratorView && (
+            <button type="button" className="text-button danger-text" onClick={handleDeleteRecord} disabled={actionBusy || id === 'unavailable'}>
+              <Trash2 size={14}/> Delete record
+            </button>
+          )}
         </div>
       </div>
 
-      {actionError && <div className="error-banner"><ShieldAlert size={16}/><span>{actionError}</span></div>}
+      {isCollaboratorView && (
+        <div className="intel-banner intel-banner-warn" role="status">
+          <Info size={15}/>
+          <span>
+            Read-only forensic drill-down from shared case <b>{caseContext?.caseTitle || caseContext?.caseId}</b> ({collaboratorRoleLabel}). Evidence deletion and external web discovery remain owner-only.
+          </span>
+        </div>
+      )}
+
+      {actionError && <div className="error-banner" role="alert"><ShieldAlert size={16}/><span>{actionError}</span></div>}
 
       <section className="result-hero panel">
         <div className="score-ring" style={{ '--score': `${score * 3.6}deg` }}>
@@ -248,7 +267,7 @@ export default function ResultsView({ data, user, assetPreview = '', onReset, on
         {provenance.limitations?.map((item, i) => <div className="provenance-caveat" key={i}><Info size={14}/><span>{item}</span></div>)}
       </section>
 
-      {isImageInvestigation && (
+      {isImageInvestigation && !isCollaboratorView && (
         <CrossSourceIntelligence
           key={id}
           investigationId={id}

@@ -148,12 +148,16 @@ export default function App() {
   const [sessionNotice, setSessionNotice] = useState('');
   const [activeTab, setActiveTab] = useState('dashboard');
   const [selected, setSelected] = useState(null);
+  const [selectedContext, setSelectedContext] = useState(null);
   const [recordLoading, setRecordLoading] = useState(false);
+  const [recordError, setRecordError] = useState('');
 
   useEffect(() => {
     setUnauthorizedHandler((reason) => {
       setSession(null);
       setSelected(null);
+      setSelectedContext(null);
+      setRecordError('');
       setSessionNotice(reason || 'Your session expired. Please sign in again.');
     });
     getMe()
@@ -162,12 +166,24 @@ export default function App() {
       .finally(() => setAuthChecking(false));
   }, []);
 
-  const openArchiveRecord = useCallback(async (row) => {
+  const openArchiveRecord = useCallback(async (row, caseContext = null) => {
+    const targetId = row?.id || row?._id || row?.scan_id;
+    if (!targetId) return;
     setRecordLoading(true);
+    setRecordError('');
     try {
-      setSelected(await getScan(row.id || row._id));
-    } catch {
-      setSelected(row);
+      const detail = await getScan(targetId, { caseId: caseContext?.caseId || null });
+      setSelected(detail);
+      setSelectedContext(caseContext || null);
+    } catch (err) {
+      // Never fall back to stale row data on 404/revoked case access.
+      setSelected(null);
+      setSelectedContext(null);
+      if (err?.response?.status === 404) {
+        setRecordError('This evidence record is no longer accessible. Your case collaborator permission may have been revoked or the record was unlinked.');
+      } else {
+        setRecordError(err?.response?.data?.detail || 'Could not load individual forensic investigation details.');
+      }
     } finally {
       setRecordLoading(false);
     }
@@ -181,6 +197,8 @@ export default function App() {
     }
     setSession(null);
     setSelected(null);
+    setSelectedContext(null);
+    setRecordError('');
     setSessionNotice('Signed out of VeriShade workspace.');
   };
 
@@ -217,12 +235,28 @@ export default function App() {
       <ResultsView
         data={selected}
         user={session.user}
-        onReset={() => setSelected(null)}
-        onDeleted={() => setSelected(null)}
+        caseContext={selectedContext}
+        onReset={() => {
+          setSelected(null);
+          setSelectedContext(null);
+          setRecordError('');
+        }}
+        onDeleted={() => {
+          setSelected(null);
+          setSelectedContext(null);
+          setRecordError('');
+        }}
       />
     </div>
   ) : activeTab === 'cases' ? (
-    <CasesView onOpenInvestigation={openArchiveRecord} user={session.user}/>
+    <>
+      {recordError && (
+        <div className="page-wrap">
+          <div className="error-banner" role="alert"><span>{recordError}</span></div>
+        </div>
+      )}
+      <CasesView onOpenInvestigation={openArchiveRecord} user={session.user}/>
+    </>
   ) : activeTab === 'logs' ? (
     <LogsView onSelect={openArchiveRecord} user={session.user}/>
   ) : activeTab === 'profile' ? (
@@ -242,6 +276,8 @@ export default function App() {
       activeTab={activeTab}
       onTabChange={(tab) => {
         setSelected(null);
+        setSelectedContext(null);
+        setRecordError('');
         setActiveTab(tab);
       }}
       user={session.user}

@@ -11,7 +11,10 @@ from app.models.analysis import AnalysisResult
 from app.models.security import UserPublic
 from app.routers.auth import get_current_user
 from app.routers.cases import make_case_action
-from app.services.access_control import fetch_authorized_investigation
+from app.services.access_control import (
+    fetch_authorized_investigation,
+    fetch_authorized_investigation_with_context,
+)
 from app.services.artifact_vault import (
     ALLOWED_ARTIFACT_KINDS,
     decode_data_uri,
@@ -133,16 +136,19 @@ async def scan_file(
 async def get_scan_result(
     scan_id: str,
     request: Request,
+    case_id: str | None = None,
     user: UserPublic = Depends(get_current_user),
 ):
-    doc = await fetch_authorized_investigation(
+    ctx = await fetch_authorized_investigation_with_context(
         scan_id,
         user=user,
         request=request,
         action="read",
+        allow_case_collaborator=True,
+        expected_case_id=case_id,
     )
-    hydrated_viz = await resolve_visualizations_for_doc(doc, request=request, actor=user)
-    sanitized = sanitize_analysis_doc_for_response(doc, hydrated_visualizations=hydrated_viz)
+    hydrated_viz = await resolve_visualizations_for_doc(ctx.doc, request=request, actor=user)
+    sanitized = sanitize_analysis_doc_for_response(ctx.doc, hydrated_visualizations=hydrated_viz)
     return AnalysisResult(**sanitized)
 
 
@@ -421,6 +427,7 @@ async def get_scan_similarity(
 async def get_scan_visualizations(
     scan_id: str,
     request: Request,
+    case_id: str | None = None,
     user: UserPublic = Depends(get_current_user),
 ):
     doc = await fetch_authorized_investigation(
@@ -428,6 +435,8 @@ async def get_scan_visualizations(
         user=user,
         request=request,
         action="visualizations",
+        allow_case_collaborator=True,
+        expected_case_id=case_id,
     )
     visualizations = await resolve_visualizations_for_doc(doc, request=request, actor=user)
     if not visualizations:
@@ -439,6 +448,7 @@ async def get_scan_visualizations(
 async def list_scan_artifacts(
     scan_id: str,
     request: Request,
+    case_id: str | None = None,
     user: UserPublic = Depends(get_current_user),
 ):
     doc = await fetch_authorized_investigation(
@@ -446,6 +456,8 @@ async def list_scan_artifacts(
         user=user,
         request=request,
         action="artifacts_list",
+        allow_case_collaborator=True,
+        expected_case_id=case_id,
     )
     return {
         "id": scan_id,
@@ -458,6 +470,7 @@ async def download_scan_artifact(
     scan_id: str,
     artifact_kind: str,
     request: Request,
+    case_id: str | None = None,
     user: UserPublic = Depends(get_current_user),
 ):
     normalized_kind = (artifact_kind or "").strip().lower()
@@ -473,6 +486,8 @@ async def download_scan_artifact(
         user=user,
         request=request,
         action=f"artifact_download.{normalized_kind}",
+        allow_case_collaborator=True,
+        expected_case_id=case_id,
     )
     raw_bytes, meta = await retrieve_verified_artifact(
         doc,
@@ -506,31 +521,46 @@ async def download_scan_artifact(
 async def generate_report(
     scan_id: str,
     request: Request,
+    case_id: str | None = None,
     user: UserPublic = Depends(get_current_user),
 ):
-    doc = await fetch_authorized_investigation(
+    ctx = await fetch_authorized_investigation_with_context(
         scan_id,
         user=user,
         request=request,
         action="report_download",
+        allow_case_collaborator=True,
+        expected_case_id=case_id,
     )
-    result = AnalysisResult(**doc)
+    sanitized = sanitize_analysis_doc_for_response(ctx.doc)
+    result = AnalysisResult(**sanitized)
 
     from app.services.report import create_pdf_report
     pdf_content = create_pdf_report(result)
 
+    safe_scan_id = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in str(scan_id))[:64] or "scan"
     await record_audit_event(
         action="report.download",
         resource_type="investigation",
         resource_id=scan_id,
         actor=user,
+        target_user_id=ctx.owner_id,
         request=request,
-        details={"filename": result.filename},
+        details={
+            "filename": result.filename,
+            "case_id": ctx.case_id,
+            "actor_case_role": ctx.access_role,
+        },
+        require_acknowledged=True,
     )
     return Response(
         content=pdf_content,
         media_type="application/pdf",
-        headers={"Content-Disposition": f"attachment; filename=report_{scan_id}.pdf"},
+        headers={
+            "Content-Disposition": f'attachment; filename="report_{safe_scan_id}.pdf"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 

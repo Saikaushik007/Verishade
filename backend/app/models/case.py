@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 CaseStatus = Literal["open", "in_review", "closed", "archived"]
 ReviewStatus = Literal["not_started", "in_progress", "awaiting_review", "reviewed", "completed"]
+CaseAccessRole = Literal["case_owner", "case_investigator", "case_viewer"]
+CaseCollaboratorRole = Literal["case_investigator", "case_viewer"]
 
 
 class CaseReviewState(BaseModel):
@@ -80,6 +82,8 @@ class CaseSummary(BaseModel):
     review_status: ReviewStatus = "not_started"
     review_state: CaseReviewState | None = None
     retention_hold: CaseRetentionHold | None = None
+    access_role: CaseAccessRole = "case_owner"
+    collaborator_count: int = 0
     investigation_count: int = 0
     created_at: datetime
     updated_at: datetime

@@ -24,20 +24,36 @@ from app.models.case import (
     RetentionHoldRequest,
 )
 from app.models.review import (
+    CaseCollaboratorGrantRequest,
+    CaseCollaboratorItem,
+    CaseCollaboratorsResponse,
+    CaseCollaboratorUpdateRequest,
     CaseNoteCreateRequest,
     CaseNoteItem,
     CaseNoteUpdateRequest,
     CaseReviewTransitionRequest,
     CaseReviewWorkspaceResponse,
     NoteCategory,
+    ReviewTaskAssignRequest,
+    ReviewTaskAssignmentResponse,
     ReviewTaskDecisionRequest,
 )
 from app.models.security import UserPublic
 from app.routers.auth import get_current_user
 from app.services.audit_logger import record_audit_event
 from app.services.batch_service import list_case_batches
+from app.services.case_collaboration import (
+    authorize_case_access,
+    count_active_collaborators_by_case_ids,
+    grant_case_collaborator,
+    list_case_collaborators,
+    list_shared_case_roles_for_user,
+    revoke_case_collaborator,
+    update_case_collaborator_role,
+)
 from app.services.case_report import build_case_dossier_pdf
 from app.services.case_review import (
+    assign_case_review_task,
     create_case_note,
     delete_case_note,
     get_case_review_workspace,
@@ -108,40 +124,38 @@ def make_case_action(actor: UserPublic, action: str, detail: str) -> dict[str, A
 
 async def _get_owned_case(case_id: str, user: UserPublic, request: Request) -> dict[str, Any]:
     db = await mongodb.require_db()
-    try:
-        case_doc = await db.cases.find_one({"_id": case_id})
-    except DB_EXCEPTIONS as exc:
-        raise_db_unavailable(exc)
-
-    if not case_doc or case_doc.get("owner_id") != user.id:
-        if case_doc:
-            await record_audit_event(
-                action="case.access_denied",
-                resource_type="case",
-                resource_id=case_id,
-                actor=user,
-                target_user_id=str(case_doc.get("owner_id") or ""),
-                outcome="denied",
-                request=request,
-            )
-        raise HTTPException(status_code=404, detail="Case not found.")
-    return case_doc
+    access = await authorize_case_access(
+        db,
+        case_id,
+        user=user,
+        request=request,
+        required_role="case_owner",
+        action="owner_admin",
+    )
+    return access.case_doc
 
 
 async def _count_investigations_by_case_ids(
     db: Any,
-    owner_id: str,
-    case_ids: list[str],
+    owner_by_case: dict[str, str],
 ) -> dict[str, int]:
-    """Count owned investigations per case in a single MongoDB $match+$group aggregation."""
-    if not case_ids:
+    """Count owner-scoped investigations per case across owned and shared cases."""
+    if not owner_by_case:
         return {}
-    pipeline = [
-        {"$match": {"owner_id": owner_id, "case_id": {"$in": case_ids}}},
-        {"$group": {"_id": "$case_id", "count": {"$sum": 1}}},
-    ]
-    rows = await db.analyses.aggregate(pipeline).to_list(length=len(case_ids))
-    return {str(row["_id"]): int(row.get("count", 0)) for row in rows if row.get("_id") is not None}
+    by_owner: dict[str, list[str]] = {}
+    for cid, oid in owner_by_case.items():
+        by_owner.setdefault(oid, []).append(cid)
+    counts: dict[str, int] = {}
+    for oid, cids in by_owner.items():
+        pipeline = [
+            {"$match": {"owner_id": oid, "case_id": {"$in": cids}}},
+            {"$group": {"_id": "$case_id", "count": {"$sum": 1}}},
+        ]
+        rows = await db.analyses.aggregate(pipeline).to_list(length=len(cids))
+        for row in rows:
+            if row.get("_id") is not None:
+                counts[str(row["_id"])] = int(row.get("count", 0))
+    return counts
 
 
 @router.post("", response_model=CaseDetail, status_code=status.HTTP_201_CREATED)
@@ -204,7 +218,18 @@ async def list_cases(
 ):
     db = await mongodb.require_db()
     limit = max(1, min(limit, 200))
-    base_query: dict[str, Any] = {"owner_id": user.id}
+    shared_roles = await list_shared_case_roles_for_user(db, user.id)
+    shared_case_ids = sorted(shared_roles.keys())
+
+    if shared_case_ids:
+        base_query: dict[str, Any] = {
+            "$or": [
+                {"owner_id": user.id},
+                {"_id": {"$in": shared_case_ids}},
+            ]
+        }
+    else:
+        base_query = {"owner_id": user.id}
     if not include_archived:
         base_query["status"] = {"$ne": "archived"}
 
@@ -231,8 +256,10 @@ async def list_cases(
         docs = await db_cursor.to_list(length=limit + 1)
         has_more = len(docs) > limit
         page_docs = docs[:limit]
-        case_ids = [str(doc["_id"]) for doc in page_docs]
-        counts_by_case = await _count_investigations_by_case_ids(db, user.id, case_ids)
+        owner_by_case = {str(doc["_id"]): str(doc.get("owner_id") or "") for doc in page_docs}
+        case_ids = list(owner_by_case.keys())
+        counts_by_case = await _count_investigations_by_case_ids(db, owner_by_case)
+        collab_counts = await count_active_collaborators_by_case_ids(db, case_ids)
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
 
@@ -249,7 +276,16 @@ async def list_cases(
         set_next_cursor_header(response, next_cursor)
 
     return [
-        CaseSummary(**doc, investigation_count=counts_by_case.get(str(doc["_id"]), 0))
+        CaseSummary(
+            **doc,
+            access_role=(
+                "case_owner"
+                if doc.get("owner_id") == user.id
+                else shared_roles.get(str(doc["_id"]), "case_viewer")
+            ),
+            collaborator_count=collab_counts.get(str(doc["_id"]), 0),
+            investigation_count=counts_by_case.get(str(doc["_id"]), 0),
+        )
         for doc in page_docs
     ]
 
@@ -260,23 +296,34 @@ async def get_case(
     request: Request,
     user: UserPublic = Depends(get_current_user),
 ):
-    case_doc = await _get_owned_case(case_id, user, request)
     db = await mongodb.require_db()
+    access = await authorize_case_access(
+        db,
+        case_id,
+        user=user,
+        request=request,
+        required_role="case_viewer",
+        action="get_case",
+    )
+    case_doc = access.case_doc
     try:
         cursor = (
             db.analyses.find(
-                {"owner_id": user.id, "case_id": case_id},
+                {"owner_id": access.owner_id, "case_id": access.case_id},
                 _SCAN_SUMMARY_PROJECTION,
             )
             .sort([("upload_timestamp", -1), ("_id", -1)])
             .limit(200)
         )
         investigations = await cursor.to_list(length=200)
+        collab_counts = await count_active_collaborators_by_case_ids(db, [access.case_id])
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
 
     return CaseDetail(
         **case_doc,
+        access_role=access.role,
+        collaborator_count=collab_counts.get(access.case_id, 0),
         investigation_count=len(investigations),
         investigations=investigations,
     )
@@ -719,7 +766,7 @@ async def delete_case(
                 {"owner_id": user.id, "case_id": case_id},
                 {"$set": {"case_id": None}},
             )
-        for aux_name in ("case_notes", "case_review_tasks"):
+        for aux_name in ("case_notes", "case_review_tasks", "case_collaborators"):
             aux_col = getattr(db, aux_name, None)
             if aux_col is not None and callable(getattr(aux_col, "delete_many", None)):
                 await aux_col.delete_many({"owner_id": user.id, "case_id": case_id})
@@ -922,6 +969,67 @@ async def remove_case_note(
     """Delete an investigator note unless the case is archived or under an active retention hold."""
     db = await mongodb.require_db()
     return await delete_case_note(db, case_id, note_id, user=user, request=request)
+
+
+@router.get("/{case_id}/collaborators", response_model=CaseCollaboratorsResponse)
+async def get_case_collaborators(
+    case_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """List case owner and active collaborators for any authorized member of the case."""
+    db = await mongodb.require_db()
+    return await list_case_collaborators(db, case_id, user=user, request=request)
+
+
+@router.post("/{case_id}/collaborators", response_model=CaseCollaboratorItem, status_code=status.HTTP_201_CREATED)
+async def add_case_collaborator(
+    case_id: str,
+    payload: CaseCollaboratorGrantRequest,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Authorize an existing active registered user as a case collaborator (owner-only)."""
+    db = await mongodb.require_db()
+    return await grant_case_collaborator(db, case_id, payload, user=user, request=request)
+
+
+@router.patch("/{case_id}/collaborators/{target_user_id}", response_model=CaseCollaboratorItem)
+async def patch_case_collaborator(
+    case_id: str,
+    target_user_id: str,
+    payload: CaseCollaboratorUpdateRequest,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Update an active collaborator's case role (owner-only)."""
+    db = await mongodb.require_db()
+    return await update_case_collaborator_role(db, case_id, target_user_id, payload, user=user, request=request)
+
+
+@router.delete("/{case_id}/collaborators/{target_user_id}")
+async def remove_case_collaborator(
+    case_id: str,
+    target_user_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Revoke a collaborator's access immediately and unassign their tasks on this case (owner-only)."""
+    db = await mongodb.require_db()
+    return await revoke_case_collaborator(db, case_id, target_user_id, user=user, request=request)
+
+
+@router.patch("/{case_id}/review/tasks/{task_key:path}/assignment", response_model=ReviewTaskAssignmentResponse)
+async def patch_case_review_task_assignment(
+    case_id: str,
+    task_key: str,
+    payload: ReviewTaskAssignRequest,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Assign, reassign, or unassign a derived review task to an authorized case member (owner-only)."""
+    db = await mongodb.require_db()
+    return await assign_case_review_task(db, case_id, task_key, payload, user=user, request=request)
 
 
 @router.post("/{case_id}/review/tasks/{task_key:path}")

@@ -282,6 +282,7 @@ export default function CasesView({ onOpenInvestigation, user }) {
   if (activeCase) {
     const caseId = activeCase.id || activeCase._id;
     const isArchived = activeCase.status === 'archived';
+    const isCaseOwner = !activeCase.access_role || activeCase.access_role === 'case_owner';
     return (
       <div className="page-wrap cases-page">
         <button className="back-link" onClick={() => setActiveCase(null)}>
@@ -289,23 +290,28 @@ export default function CasesView({ onOpenInvestigation, user }) {
         </button>
         <div className="archive-title">
           <div>
-            <div className="eyebrow"><span className="eyebrow-dot"/> CASE WORKSPACE · {caseId.slice(0, 8)}</div>
+            <div className="eyebrow">
+              <span className="eyebrow-dot"/> CASE WORKSPACE · {caseId.slice(0, 8)}
+              {!isCaseOwner && ` · SHARED (${activeCase.access_role === 'case_investigator' ? 'INVESTIGATOR' : 'VIEWER'})`}
+            </div>
             <h1>{activeCase.title}</h1>
             <p className="lead">{activeCase.description || 'No description recorded for this case yet.'}</p>
           </div>
           <div className="case-status-bar">
-            <button
-              type="button"
-              className="button-secondary"
-              disabled={downloadingDossier || isArchived}
-              title={isArchived ? 'Reopen archived case to export dossier PDF' : 'Download consolidated Case Forensic Dossier PDF'}
-              onClick={handleDownloadDossier}
-            >
-              {downloadingDossier
-                ? <><LoaderCircle size={15} className="spin"/> Generating dossier…</>
-                : <><FileText size={15}/> Download Case Dossier (PDF)</>}
-            </button>
-            {Object.entries(STATUS_LABELS).map(([key, label]) => (
+            {isCaseOwner && (
+              <button
+                type="button"
+                className="button-secondary"
+                disabled={downloadingDossier || isArchived}
+                title={isArchived ? 'Reopen archived case to export dossier PDF' : 'Download consolidated Case Forensic Dossier PDF'}
+                onClick={handleDownloadDossier}
+              >
+                {downloadingDossier
+                  ? <><LoaderCircle size={15} className="spin"/> Generating dossier…</>
+                  : <><FileText size={15}/> Download Case Dossier (PDF)</>}
+              </button>
+            )}
+            {isCaseOwner && Object.entries(STATUS_LABELS).map(([key, label]) => (
               <button
                 key={key}
                 type="button"
@@ -316,6 +322,11 @@ export default function CasesView({ onOpenInvestigation, user }) {
                 {label}
               </button>
             ))}
+            {!isCaseOwner && (
+              <span className="count-chip">
+                {activeCase.access_role === 'case_investigator' ? 'Collaborator · Investigator' : 'Collaborator · Viewer'}
+              </span>
+            )}
           </div>
         </div>
 
@@ -362,6 +373,7 @@ export default function CasesView({ onOpenInvestigation, user }) {
           <CaseReviewWorkspace
             caseId={caseId}
             caseStatus={activeCase.status}
+            currentUserId={user?.id || null}
             investigations={activeCase.investigations || []}
             onOpenInvestigation={onOpenInvestigation}
             onNavigateTab={setWorkspaceTab}
@@ -419,7 +431,7 @@ export default function CasesView({ onOpenInvestigation, user }) {
               <span className="count-chip">{activeCase.investigations?.length || 0} files</span>
             </div>
 
-            {activeCase.status !== 'archived' && (
+            {isCaseOwner && activeCase.status !== 'archived' && (
               <div className="case-attach-bar">
                 <select value={attachId} onChange={(e) => setAttachId(e.target.value)} disabled={busy || !unlinkedScans.length}>
                   <option value="">{unlinkedScans.length ? 'Select an existing investigation to attach…' : 'No unlinked investigations available'}</option>
@@ -456,14 +468,16 @@ export default function CasesView({ onOpenInvestigation, user }) {
                         >
                           <Download size={15}/>
                         </button>
-                        <button
-                          type="button"
-                          className="download-icon danger-icon"
-                          title="Remove from case"
-                          onClick={() => handleDetach(sid)}
-                        >
-                          <Unlink size={15}/>
-                        </button>
+                        {isCaseOwner && (
+                          <button
+                            type="button"
+                            className="download-icon danger-icon"
+                            title="Remove from case"
+                            onClick={() => handleDetach(sid)}
+                          >
+                            <Unlink size={15}/>
+                          </button>
+                        )}
                       </div>
                     </div>
                   );
@@ -475,6 +489,7 @@ export default function CasesView({ onOpenInvestigation, user }) {
           </section>
 
           <aside className="case-side">
+            {isCaseOwner && (
             <form className="panel case-box" onSubmit={handleSaveMetadata}>
               <div className="eyebrow">CASE DETAILS</div>
               <h2>Update summary</h2>
@@ -493,6 +508,7 @@ export default function CasesView({ onOpenInvestigation, user }) {
                 </button>
               </div>
             </form>
+            )}
 
             <section className="panel case-box">
               <div className="section-heading">
@@ -613,6 +629,11 @@ export default function CasesView({ onOpenInvestigation, user }) {
                       <small>{item.description || 'No description'} · Updated {new Date(item.updated_at).toLocaleDateString()}</small>
                     </div>
                     <span className="count-chip">{item.investigation_count} file{item.investigation_count === 1 ? '' : 's'}</span>
+                    {item.access_role && item.access_role !== 'case_owner' && (
+                      <span className="count-chip">
+                        Shared · {item.access_role === 'case_investigator' ? 'Investigator' : 'Viewer'}
+                      </span>
+                    )}
                     {item.retention_hold?.active && (
                       <span className="verdict-chip flag"><LockKeyhole size={11}/> Hold</span>
                     )}

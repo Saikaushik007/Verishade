@@ -221,7 +221,24 @@ async def ensure_security_indexes(db: Any) -> bool:
                 name="uq_case_review_tasks_owner_case_key",
             )
 
-        logger.info("MongoDB Phase 5 + Stage 6.3B + Stage 6.3C + Stage 10.0 indexes verified.")
+        # Stage 10.2 additive case collaborator authorization indexes
+        case_collaborators = getattr(db, "case_collaborators", None)
+        if case_collaborators is not None and callable(getattr(case_collaborators, "create_index", None)):
+            await case_collaborators.create_index(
+                [("case_id", ASCENDING), ("user_id", ASCENDING)],
+                unique=True,
+                name="uq_case_collaborators_case_user",
+            )
+            await case_collaborators.create_index(
+                [("user_id", ASCENDING), ("status", ASCENDING), ("case_id", ASCENDING)],
+                name="ix_case_collaborators_user_status_case",
+            )
+            await case_collaborators.create_index(
+                [("owner_id", ASCENDING), ("case_id", ASCENDING), ("status", ASCENDING)],
+                name="ix_case_collaborators_owner_case_status",
+            )
+
+        logger.info("MongoDB Phase 5 + Stage 6.3B + Stage 6.3C + Stage 10.0 + Stage 10.2 indexes verified.")
         return True
     except Exception as exc:
         logger.warning("Could not ensure MongoDB indexes at startup (%s).", type(exc).__name__)

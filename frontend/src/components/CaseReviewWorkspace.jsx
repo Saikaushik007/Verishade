@@ -13,14 +13,22 @@ import {
   RotateCcw,
   ShieldAlert,
   Trash2,
+  UserCheck,
+  UserMinus,
+  UserPlus,
+  Users,
   XCircle,
 } from 'lucide-react';
 import {
+  addCaseCollaborator,
+  assignCaseReviewTask,
   createCaseNote,
   deleteCaseNote,
   formatApiError,
   getCaseReviewWorkspace,
   listCaseNotes,
+  revokeCaseCollaborator,
+  updateCaseCollaboratorRole,
   updateCaseNote,
   updateCaseReviewStatus,
   updateCaseReviewTask,
@@ -43,9 +51,21 @@ const NOTE_CATEGORY_LABELS = {
   limitation: 'Limitation',
 };
 
+const ACCESS_ROLE_LABELS = {
+  case_owner: 'Case owner',
+  case_investigator: 'Collaborator · Investigator',
+  case_viewer: 'Collaborator · Viewer',
+};
+
+const COLLABORATOR_ROLE_LABELS = {
+  case_investigator: 'Investigator',
+  case_viewer: 'Viewer',
+};
+
 export default function CaseReviewWorkspace({
   caseId,
   caseStatus,
+  currentUserId = null,
   investigations = [],
   onOpenInvestigation,
   onNavigateTab,
@@ -69,13 +89,30 @@ export default function CaseReviewWorkspace({
   const [editNoteContent, setEditNoteContent] = useState('');
   const [editNoteCategory, setEditNoteCategory] = useState('observation');
 
+  const [collabEmail, setCollabEmail] = useState('');
+  const [collabRole, setCollabRole] = useState('case_investigator');
+  const [collabBusy, setCollabBusy] = useState(false);
+
   const [taskBusyKey, setTaskBusyKey] = useState('');
+  const [assignBusyKey, setAssignBusyKey] = useState('');
   const [feedback, setFeedback] = useState('');
   const [error, setError] = useState('');
+  const [accessLost, setAccessLost] = useState(false);
+
+  const handleApiFailure = (err, fallback) => {
+    const status = err?.response?.status;
+    if (status === 404) {
+      setAccessLost(true);
+      setError('Access to this case is no longer available. Your collaborator permission may have been revoked or the case was removed.');
+      return;
+    }
+    setError(formatApiError(err, fallback));
+  };
 
   const loadWorkspace = useCallback(async () => {
     setLoading(true);
     setError('');
+    setAccessLost(false);
     try {
       const [wsData, notePage] = await Promise.all([
         getCaseReviewWorkspace(caseId),
@@ -85,7 +122,7 @@ export default function CaseReviewWorkspace({
       setNotes(notePage.items);
       setNotesCursor(notePage.nextCursor);
     } catch (err) {
-      setError(formatApiError(err, 'Could not load investigator review workspace.'));
+      handleApiFailure(err, 'Could not load investigator review workspace.');
     } finally {
       setLoading(false);
     }
@@ -96,6 +133,7 @@ export default function CaseReviewWorkspace({
     setLoading(true);
     setError('');
     setFeedback('');
+    setAccessLost(false);
     Promise.all([getCaseReviewWorkspace(caseId), listCaseNotes(caseId, { limit: 20 })])
       .then(([wsData, notePage]) => {
         if (!active) return;
@@ -105,7 +143,12 @@ export default function CaseReviewWorkspace({
       })
       .catch((err) => {
         if (!active) return;
-        setError(formatApiError(err, 'Could not load investigator review workspace.'));
+        if (err?.response?.status === 404) {
+          setAccessLost(true);
+          setError('Access to this case is no longer available. Your collaborator permission may have been revoked or the case was removed.');
+        } else {
+          setError(formatApiError(err, 'Could not load investigator review workspace.'));
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -115,12 +158,38 @@ export default function CaseReviewWorkspace({
     };
   }, [caseId]);
 
-  const isArchived = caseStatus === 'archived' || workspace?.read_only;
+  const accessRole = workspace?.access_role || 'case_owner';
+  const isOwner = accessRole === 'case_owner';
+  const isViewer = accessRole === 'case_viewer';
+  const isArchived = caseStatus === 'archived' || workspace?.case_status === 'archived';
+  const canWriteReview = workspace
+    ? Boolean(workspace.can_write_review ?? (!isArchived && !workspace.read_only && !isViewer))
+    : !isArchived;
+  const canManageCollaborators = workspace
+    ? Boolean(workspace.can_manage_collaborators ?? (isOwner && !isArchived))
+    : false;
+  const canAssignTasks = workspace
+    ? Boolean(workspace.can_assign_tasks ?? (isOwner && !isArchived))
+    : false;
   const holdActive = Boolean(workspace?.retention_hold_active);
   const reviewState = workspace?.review_state || { status: 'not_started', version: 0 };
+  const collaborators = workspace?.collaborators || [];
+
+  const assigneeOptions = [
+    ...(workspace?.case_owner_id
+      ? [{
+          id: workspace.case_owner_id,
+          label: `${workspace.case_owner_email || 'Case owner'} (Owner)`,
+        }]
+      : []),
+    ...collaborators.map((c) => ({
+      id: c.user_id,
+      label: `${c.user_email} (${COLLABORATOR_ROLE_LABELS[c.role] || c.role})`,
+    })),
+  ];
 
   const handleTransition = async (targetStatus) => {
-    if (transitionBusy || isArchived) return;
+    if (transitionBusy || !canWriteReview) return;
     setTransitionBusy(true);
     setError('');
     setFeedback('');
@@ -135,7 +204,7 @@ export default function CaseReviewWorkspace({
       await loadWorkspace();
       onCaseUpdated?.();
     } catch (err) {
-      setError(formatApiError(err, 'Could not update case review status.'));
+      handleApiFailure(err, 'Could not update case review status.');
     } finally {
       setTransitionBusy(false);
     }
@@ -143,7 +212,7 @@ export default function CaseReviewWorkspace({
 
   const handleCreateNote = async (event) => {
     event.preventDefault();
-    if (noteBusy || isArchived || noteContent.trim().length < 2) return;
+    if (noteBusy || !canWriteReview || noteContent.trim().length < 2) return;
     setNoteBusy(true);
     setError('');
     setFeedback('');
@@ -159,14 +228,14 @@ export default function CaseReviewWorkspace({
       setFeedback('Investigator note recorded.');
       await loadWorkspace();
     } catch (err) {
-      setError(formatApiError(err, 'Could not save investigator note.'));
+      handleApiFailure(err, 'Could not save investigator note.');
     } finally {
       setNoteBusy(false);
     }
   };
 
   const handleSaveEditNote = async (noteId) => {
-    if (noteBusy || isArchived || editNoteContent.trim().length < 2) return;
+    if (noteBusy || !canWriteReview || editNoteContent.trim().length < 2) return;
     setNoteBusy(true);
     setError('');
     setFeedback('');
@@ -179,14 +248,14 @@ export default function CaseReviewWorkspace({
       setFeedback('Investigator note updated.');
       await loadWorkspace();
     } catch (err) {
-      setError(formatApiError(err, 'Could not update investigator note.'));
+      handleApiFailure(err, 'Could not update investigator note.');
     } finally {
       setNoteBusy(false);
     }
   };
 
   const handleDeleteNote = async (noteId) => {
-    if (noteBusy || isArchived || holdActive) return;
+    if (noteBusy || !canWriteReview || holdActive) return;
     setNoteBusy(true);
     setError('');
     setFeedback('');
@@ -195,7 +264,7 @@ export default function CaseReviewWorkspace({
       setFeedback('Investigator note deleted.');
       await loadWorkspace();
     } catch (err) {
-      setError(formatApiError(err, 'Could not delete investigator note.'));
+      handleApiFailure(err, 'Could not delete investigator note.');
     } finally {
       setNoteBusy(false);
     }
@@ -214,14 +283,14 @@ export default function CaseReviewWorkspace({
       });
       setNotesCursor(nextPage.nextCursor);
     } catch (err) {
-      setError(formatApiError(err, 'Could not load additional notes.'));
+      handleApiFailure(err, 'Could not load additional notes.');
     } finally {
       setLoadingMoreNotes(false);
     }
   };
 
   const handleTaskDecision = async (taskKey, nextStatus) => {
-    if (taskBusyKey || isArchived) return;
+    if (taskBusyKey || !canWriteReview) return;
     setTaskBusyKey(taskKey);
     setError('');
     setFeedback('');
@@ -230,9 +299,88 @@ export default function CaseReviewWorkspace({
       setFeedback(`Review task marked as ${nextStatus}.`);
       await loadWorkspace();
     } catch (err) {
-      setError(formatApiError(err, 'Could not update review task decision.'));
+      handleApiFailure(err, 'Could not update review task decision.');
     } finally {
       setTaskBusyKey('');
+    }
+  };
+
+  const handleAssignTask = async (taskKey, targetUserId) => {
+    if (assignBusyKey || !canAssignTasks) return;
+    setAssignBusyKey(taskKey);
+    setError('');
+    setFeedback('');
+    try {
+      const updated = await assignCaseReviewTask(caseId, taskKey, {
+        assignedToId: targetUserId || null,
+      });
+      setFeedback(
+        updated.assigned_to_email
+          ? `Review task assigned to ${updated.assigned_to_email}.`
+          : 'Review task unassigned.',
+      );
+      await loadWorkspace();
+    } catch (err) {
+      handleApiFailure(err, 'Could not update review task assignment.');
+    } finally {
+      setAssignBusyKey('');
+    }
+  };
+
+  const handleGrantCollaborator = async (event) => {
+    event.preventDefault();
+    if (collabBusy || !canManageCollaborators || !collabEmail.trim()) return;
+    setCollabBusy(true);
+    setError('');
+    setFeedback('');
+    try {
+      const added = await addCaseCollaborator(caseId, {
+        email: collabEmail.trim(),
+        role: collabRole,
+      });
+      setCollabEmail('');
+      setCollabRole('case_investigator');
+      setFeedback(`Authorized ${added.user_email} as ${COLLABORATOR_ROLE_LABELS[added.role] || added.role}.`);
+      await loadWorkspace();
+      onCaseUpdated?.();
+    } catch (err) {
+      handleApiFailure(err, 'Could not authorize collaborator.');
+    } finally {
+      setCollabBusy(false);
+    }
+  };
+
+  const handleChangeCollaboratorRole = async (targetUserId, nextRole) => {
+    if (collabBusy || !canManageCollaborators) return;
+    setCollabBusy(true);
+    setError('');
+    setFeedback('');
+    try {
+      const updated = await updateCaseCollaboratorRole(caseId, targetUserId, { role: nextRole });
+      setFeedback(`Updated ${updated.user_email} to ${COLLABORATOR_ROLE_LABELS[updated.role] || updated.role}.`);
+      await loadWorkspace();
+      onCaseUpdated?.();
+    } catch (err) {
+      handleApiFailure(err, 'Could not update collaborator role.');
+    } finally {
+      setCollabBusy(false);
+    }
+  };
+
+  const handleRevokeCollaborator = async (targetUserId, targetEmail) => {
+    if (collabBusy || !canManageCollaborators) return;
+    setCollabBusy(true);
+    setError('');
+    setFeedback('');
+    try {
+      await revokeCaseCollaborator(caseId, targetUserId);
+      setFeedback(`Revoked case access for ${targetEmail}.`);
+      await loadWorkspace();
+      onCaseUpdated?.();
+    } catch (err) {
+      handleApiFailure(err, 'Could not revoke collaborator access.');
+    } finally {
+      setCollabBusy(false);
     }
   };
 
@@ -244,16 +392,27 @@ export default function CaseReviewWorkspace({
     );
   }
 
+  if (accessLost && !workspace) {
+    return (
+      <section className="panel intel-panel" aria-label="Investigator review workspace">
+        <div className="error-banner" role="alert">
+          <ShieldAlert size={16}/> <span>{error}</span>
+        </div>
+      </section>
+    );
+  }
+
   return (
     <section className="panel intel-panel" aria-label="Investigator review workspace">
       <div className="panel-head-row">
         <div>
           <h3><ClipboardCheck size={16}/> Investigator Review Lifecycle &amp; Case Notes</h3>
           <p className="field-hint">
-            Track investigative review progress separately from administrative case status, inspect derived review items, and record auditable human observations.
+            Track investigative review progress separately from administrative case status, coordinate authorized collaborators, assign derived review tasks, and record auditable human observations.
           </p>
         </div>
         <div className="case-status-bar">
+          <span className="count-chip">Role: {ACCESS_ROLE_LABELS[accessRole] || accessRole}</span>
           <span className="count-chip">Admin status: {workspace?.case_status || caseStatus}</span>
           <span className="verdict-chip mid">
             Review: {REVIEW_STATUS_LABELS[reviewState.status] || reviewState.status}
@@ -263,7 +422,13 @@ export default function CaseReviewWorkspace({
 
       {isArchived && (
         <div className="intel-banner intel-banner-warn" role="status">
-          <AlertTriangle size={15}/> This case is archived. Review state, notes, and task decisions are read-only until reopened.
+          <AlertTriangle size={15}/> This case is archived. Review state, collaborators, assignments, notes, and task decisions are read-only until reopened.
+        </div>
+      )}
+
+      {!isArchived && isViewer && (
+        <div className="intel-banner intel-banner-warn" role="status">
+          <LockKeyhole size={15}/> You have read-only viewer permission on this case. Ask the case owner to grant Investigator access to add notes or record review decisions.
         </div>
       )}
 
@@ -276,6 +441,92 @@ export default function CaseReviewWorkspace({
       {error && <div className="error-banner" role="alert"><ShieldAlert size={15}/> <span>{error}</span></div>}
       {feedback && <div className="intel-banner intel-banner-ok" role="status"><CheckCircle2 size={15}/> <span>{feedback}</span></div>}
 
+      {/* Collaborators & Access Management */}
+      <div className="intel-subcard" aria-label="Case collaborators">
+        <div className="panel-head-row">
+          <div>
+            <b><Users size={14}/> Case Collaborators &amp; Access ({collaborators.length + 1})</b>
+            <div className="field-hint">
+              Case owner: <code>{workspace?.case_owner_email || 'Owner'}</code>
+              {' · '}
+              Active collaborators: {collaborators.length}
+            </div>
+          </div>
+        </div>
+
+        {canManageCollaborators && (
+          <form className="hold-form" onSubmit={handleGrantCollaborator}>
+            <div className="case-attach-bar">
+              <input
+                type="email"
+                required
+                value={collabEmail}
+                onChange={(e) => setCollabEmail(e.target.value)}
+                placeholder="Authorize registered investigator by email…"
+                aria-label="Collaborator email"
+                disabled={collabBusy}
+              />
+              <select
+                value={collabRole}
+                onChange={(e) => setCollabRole(e.target.value)}
+                aria-label="Collaborator role"
+                disabled={collabBusy}
+              >
+                <option value="case_investigator">Investigator (notes &amp; review)</option>
+                <option value="case_viewer">Viewer (read-only)</option>
+              </select>
+              <button
+                type="submit"
+                className="button-secondary"
+                disabled={collabBusy || !collabEmail.trim()}
+              >
+                {collabBusy ? <LoaderCircle size={13} className="spin"/> : <UserPlus size={13}/>} Authorize
+              </button>
+            </div>
+          </form>
+        )}
+
+        {collaborators.length ? (
+          <div className="case-inv-list">
+            {collaborators.map((collab) => (
+              <div className="panel-head-row" key={collab.user_id}>
+                <div>
+                  <b>{collab.user_email}</b>
+                  {collab.user_full_name ? ` (${collab.user_full_name})` : ''}
+                  <div className="field-hint">
+                    Permission: {COLLABORATOR_ROLE_LABELS[collab.role] || collab.role}
+                    {collab.granted_at ? ` · Authorized ${new Date(collab.granted_at).toLocaleDateString()}` : ''}
+                  </div>
+                </div>
+                {canManageCollaborators && (
+                  <div className="row-actions">
+                    <select
+                      aria-label={`Role for ${collab.user_email}`}
+                      value={collab.role}
+                      disabled={collabBusy}
+                      onChange={(e) => handleChangeCollaboratorRole(collab.user_id, e.target.value)}
+                    >
+                      <option value="case_investigator">Investigator</option>
+                      <option value="case_viewer">Viewer</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="button-secondary"
+                      disabled={collabBusy}
+                      onClick={() => handleRevokeCollaborator(collab.user_id, collab.user_email)}
+                    >
+                      <UserMinus size={13}/> Revoke
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="field-hint">No additional collaborators authorized on this case yet.</div>
+        )}
+      </div>
+
       {/* Review State Transition Controls */}
       <div className="intel-subcard">
         <b>Review Progress Controls (v{reviewState.version ?? 0})</b>
@@ -286,7 +537,7 @@ export default function CaseReviewWorkspace({
             {reviewState.summary ? ` — "${reviewState.summary}"` : ''}
           </div>
         )}
-        {!isArchived && (workspace?.allowed_transitions?.length > 0) && (
+        {canWriteReview && (workspace?.allowed_transitions?.length > 0) && (
           <div className="hold-form">
             <label className="form-field">
               <span>Optional transition rationale (recorded in audit trail)</span>
@@ -336,6 +587,14 @@ export default function CaseReviewWorkspace({
                 ? investigations.find((item) => (item.id || item._id) === task.investigation_id)
                 : null;
               const busyTask = taskBusyKey === task.task_key;
+              const busyAssign = assignBusyKey === task.task_key;
+              const assignedToOther = Boolean(
+                !isOwner
+                && task.assigned_to_id
+                && currentUserId
+                && task.assigned_to_id !== currentUserId,
+              );
+              const canDecideTask = canWriteReview && !assignedToOther;
               return (
                 <div className="intel-subcard" key={task.task_key}>
                   <div className="panel-head-row">
@@ -347,9 +606,34 @@ export default function CaseReviewWorkspace({
                         <span>Priority: {task.priority}</span>
                         {' · '}
                         <span>Status: {task.status}</span>
+                        {' · '}
+                        <span>
+                          <UserCheck size={12}/>{' '}
+                          {task.assigned_to_email ? `Assigned to ${task.assigned_to_email}` : 'Unassigned'}
+                        </span>
                       </div>
+                      {task.completed_by_email && (
+                        <div className="field-hint">
+                          Completed by {task.completed_by_email}
+                          {task.completed_at ? ` · ${new Date(task.completed_at).toLocaleString()}` : ''}
+                        </div>
+                      )}
                     </div>
                     <div className="row-actions">
+                      {canAssignTasks && assigneeOptions.length > 0 && (
+                        <select
+                          aria-label={`Assign ${task.title}`}
+                          value={task.assigned_to_id || ''}
+                          disabled={Boolean(assignBusyKey)}
+                          onChange={(e) => handleAssignTask(task.task_key, e.target.value)}
+                        >
+                          <option value="">Unassigned</option>
+                          {assigneeOptions.map((opt) => (
+                            <option key={opt.id} value={opt.id}>{opt.label}</option>
+                          ))}
+                        </select>
+                      )}
+                      {busyAssign && <LoaderCircle size={13} className="spin"/>}
                       {linkedInv && onOpenInvestigation && (
                         <button
                           type="button"
@@ -369,7 +653,7 @@ export default function CaseReviewWorkspace({
                           <Clock3 size={13}/> View timeline
                         </button>
                       )}
-                      {!isArchived && task.status === 'open' && (
+                      {canDecideTask && task.status === 'open' && (
                         <>
                           <button
                             type="button"
@@ -389,7 +673,7 @@ export default function CaseReviewWorkspace({
                           </button>
                         </>
                       )}
-                      {!isArchived && task.status !== 'open' && (
+                      {canDecideTask && task.status !== 'open' && (
                         <button
                           type="button"
                           className="button-secondary"
@@ -401,6 +685,9 @@ export default function CaseReviewWorkspace({
                       )}
                     </div>
                   </div>
+                  {assignedToOther && (
+                    <div className="field-hint">Assigned to {task.assigned_to_email}; only the assignee or case owner can record a decision.</div>
+                  )}
                   <p className="field-hint">{task.description}</p>
                   <small className="field-hint">Limitation: {task.limitation}</small>
                 </div>
@@ -415,7 +702,7 @@ export default function CaseReviewWorkspace({
       {/* Investigator Notes */}
       <div className="intel-subcard">
         <b><MessageSquarePlus size={14}/> Investigator Notes (Human-Entered Observations · {workspace?.note_count ?? notes.length})</b>
-        {!isArchived && (
+        {canWriteReview && (
           <form className="hold-form" onSubmit={handleCreateNote}>
             <div className="case-attach-bar">
               <select value={noteCategory} onChange={(e) => setNoteCategory(e.target.value)} disabled={noteBusy} aria-label="Note category">
@@ -455,18 +742,30 @@ export default function CaseReviewWorkspace({
             {notes.map((note) => {
               const nid = note.id || note._id;
               const isEditing = editingNoteId === nid;
+              const canModifyNote = canWriteReview && (isOwner || (currentUserId && note.author_id === currentUserId));
+              const roleBadge = note.author_case_role === 'case_investigator' ? 'Investigator' : 'Owner';
               return (
                 <div className="intel-subcard" key={nid}>
                   <div className="panel-head-row">
                     <div>
                       <b>{NOTE_CATEGORY_LABELS[note.category] || note.category}</b>
                       {' · '}
-                      <small>Human-entered note by {note.author_email} · {new Date(note.created_at).toLocaleString()}</small>
+                      <small>
+                        Human-entered note by {note.author_email} ({roleBadge}) · {new Date(note.created_at).toLocaleString()}
+                      </small>
+                      {note.updated_by_email && note.updated_at && note.updated_at !== note.created_at && (
+                        <div className="field-hint">
+                          Last edited by {note.updated_by_email} · {new Date(note.updated_at).toLocaleString()}
+                        </div>
+                      )}
                       {note.investigation_filename && (
-                        <div className="field-hint">Linked evidence: <code>{note.investigation_filename}</code></div>
+                        <div className="field-hint">
+                          Linked evidence: <code>{note.investigation_filename}</code>
+                          {note.assigned_investigator_email ? ` · Assigned reviewer: ${note.assigned_investigator_email}` : ''}
+                        </div>
                       )}
                     </div>
-                    {!isArchived && !isEditing && (
+                    {canModifyNote && !isEditing && (
                       <div className="row-actions">
                         <button
                           type="button"

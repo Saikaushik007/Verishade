@@ -14,6 +14,10 @@ vi.mock('../services/api', async (importOriginal) => {
     updateCaseNote: vi.fn(),
     deleteCaseNote: vi.fn(),
     updateCaseReviewTask: vi.fn(),
+    addCaseCollaborator: vi.fn(),
+    updateCaseCollaboratorRole: vi.fn(),
+    revokeCaseCollaborator: vi.fn(),
+    assignCaseReviewTask: vi.fn(),
   };
 });
 
@@ -162,5 +166,106 @@ describe('Stage 10.0 CaseReviewWorkspace UI', () => {
     api.listCaseNotes.mockRejectedValue({ response: { status: 503 } });
     render(<CaseReviewWorkspace caseId="case-err" caseStatus="open" investigations={[]} />);
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/temporarily unavailable/i));
+  });
+
+  it('supports owner collaborator management, task assignment, viewer read-only state, and revoked access state', async () => {
+    const ownerWorkspace = {
+      ...sampleWorkspace,
+      case_owner_id: 'u1',
+      case_owner_email: 'owner@verishade.test',
+      access_role: 'case_owner',
+      can_write_review: true,
+      can_manage_collaborators: true,
+      can_assign_tasks: true,
+      collaborators: [
+        {
+          id: 'col-1',
+          case_id: 'case-10',
+          owner_id: 'u1',
+          user_id: 'u2',
+          user_email: 'peer@verishade.test',
+          user_full_name: 'Peer Analyst',
+          role: 'case_investigator',
+          status: 'active',
+          granted_by_id: 'u1',
+          granted_by_email: 'owner@verishade.test',
+          granted_at: '2026-12-13T10:00:00Z',
+          updated_at: '2026-12-13T10:00:00Z',
+        },
+      ],
+    };
+    api.getCaseReviewWorkspace.mockResolvedValue(ownerWorkspace);
+    api.listCaseNotes.mockResolvedValue({ items: [sampleNote], nextCursor: null });
+    api.addCaseCollaborator.mockResolvedValue({ user_email: 'viewer@verishade.test', role: 'case_viewer' });
+    api.assignCaseReviewTask.mockResolvedValue({ assigned_to_email: 'peer@verishade.test' });
+    api.revokeCaseCollaborator.mockResolvedValue({ status: 'revoked' });
+
+    render(
+      <CaseReviewWorkspace
+        caseId="case-10"
+        caseStatus="open"
+        currentUserId="u1"
+        investigations={[{ id: 'inv-1', filename: 'photo.jpg' }]}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByText(/Role: Case owner/i)).toBeInTheDocument());
+    expect(screen.getAllByText(/peer@verishade\.test/i).length).toBeGreaterThanOrEqual(2);
+
+    // Authorize new collaborator
+    fireEvent.change(screen.getByLabelText(/Collaborator email/i), {
+      target: { value: 'viewer@verishade.test' },
+    });
+    fireEvent.change(screen.getByLabelText(/Collaborator role/i), {
+      target: { value: 'case_viewer' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Authorize/i }));
+    await waitFor(() =>
+      expect(api.addCaseCollaborator).toHaveBeenCalledWith('case-10', {
+        email: 'viewer@verishade.test',
+        role: 'case_viewer',
+      }),
+    );
+
+    // Assign task to collaborator
+    fireEvent.change(screen.getByLabelText(/Assign Review 1 flagged forensic signal/i), {
+      target: { value: 'u2' },
+    });
+    await waitFor(() =>
+      expect(api.assignCaseReviewTask).toHaveBeenCalledWith('case-10', 'unresolved_concerns:inv-1', {
+        assignedToId: 'u2',
+      }),
+    );
+
+    // Revoke collaborator
+    fireEvent.click(screen.getByRole('button', { name: /Revoke/i }));
+    await waitFor(() => expect(api.revokeCaseCollaborator).toHaveBeenCalledWith('case-10', 'u2'));
+
+    // Read-only viewer state hides write controls
+    cleanup();
+    vi.clearAllMocks();
+    api.getCaseReviewWorkspace.mockResolvedValue({
+      ...ownerWorkspace,
+      access_role: 'case_viewer',
+      read_only: true,
+      can_write_review: false,
+      can_manage_collaborators: false,
+      can_assign_tasks: false,
+      allowed_transitions: [],
+    });
+    api.listCaseNotes.mockResolvedValue({ items: [sampleNote], nextCursor: null });
+
+    render(<CaseReviewWorkspace caseId="case-10" caseStatus="open" currentUserId="u3" investigations={[]} />);
+    await waitFor(() => expect(screen.getByText(/read-only viewer permission/i)).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: /Add investigator note/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Authorize/i })).not.toBeInTheDocument();
+
+    // Revoked-access 404 state
+    cleanup();
+    vi.clearAllMocks();
+    api.getCaseReviewWorkspace.mockRejectedValue({ response: { status: 404, data: { detail: 'Case not found.' } } });
+    api.listCaseNotes.mockResolvedValue({ items: [], nextCursor: null });
+    render(<CaseReviewWorkspace caseId="case-revoked" caseStatus="open" currentUserId="u2" investigations={[]} />);
+    await waitFor(() => expect(screen.getByText(/Access to this case is no longer available/i)).toBeInTheDocument());
   });
 });

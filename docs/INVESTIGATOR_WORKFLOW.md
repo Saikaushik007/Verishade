@@ -106,6 +106,18 @@ Stage 10.4 enables authorized case collaborators (`case_viewer` and `case_invest
   - Standalone scans (missing `case_id`), legacy unowned scans, scans in other unshared cases, dangling `case_id`s, mismatched `?case_id` parameters, and revoked collaborators all fail closed with `404 Investigation not found.`.
 - **Explicitly retained owner-only boundaries:** `DELETE /api/v1/scan/{scan_id}`, new uploads/scans, external web discovery mutations, portable package export/signing, batch administration, collaborator management, and retention-hold administration remain owner-only.
 
+## Stage 10.5 Case-Scoped Secondary Forensic Intelligence & Provenance Access
+
+Stage 10.5 completes read-only case-scoped collaborator access across the secondary individual evidence, similarity, and offline C2PA provenance routes:
+
+- **Newly authorized read-only endpoints (case-scoped, optional `?case_id=<case_id>`):**
+  - `GET /api/v1/scan/{scan_id}/status`
+  - `GET /api/v1/scan/{scan_id}/evidence`
+  - `GET /api/v1/scan/{scan_id}/similarity` (optional `limit`, capped at 50)
+  - `GET /api/v1/provenance/{scan_id}`, `/manifest`, `/timeline`, `/validation`
+- **Similarity side-channel isolation:** For collaborators (and whenever `?case_id` is supplied), stored `similarity_matches` are filtered in a single batched query against `db.analyses` (`owner_id`, `case_id`) on both `/scan/{id}/similarity` and `/scan/{id}` so cross-case and standalone owner scans are never disclosed.
+- **Offline C2PA provenance boundaries:** All provenance endpoints operate strictly on persisted offline C2PA data and preserve existing forensic limitations; external web discovery (`/api/v1/discovery/*`) remains strictly owner-only.
+
 ## Scientific Limitations
 
 - Machine-generated signals and derived tasks are investigative aids, not investigator conclusions.

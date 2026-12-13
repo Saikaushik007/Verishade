@@ -277,6 +277,44 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
         />
       )}
 
+      {isImageInvestigation && isCollaboratorView && (
+        <section className="panel intel-panel" aria-label="Case-scoped perceptual similarity">
+          <div className="panel-head-row">
+            <div>
+              <div className="eyebrow">CASE-SCOPED SIMILARITY (READ-ONLY)</div>
+              <h2>Same-case perceptual matches</h2>
+            </div>
+            <span className="count-chip">
+              {Array.isArray(forensics.similarity_matches) ? forensics.similarity_matches.length : 0} match{(forensics.similarity_matches?.length || 0) === 1 ? '' : 'es'}
+            </span>
+          </div>
+          {Array.isArray(forensics.similarity_matches) && forensics.similarity_matches.length > 0 ? (
+            <div className="case-inv-list">
+              {forensics.similarity_matches.map((match, idx) => (
+                <div className="intel-subcard" key={`${match.investigation_id || idx}-${idx}`}>
+                  <b>{match.filename || match.investigation_id || 'Matched case evidence'}</b>
+                  <div className="field-hint">
+                    Type: {match.match_type === 'exact' ? 'Exact SHA-256 match' : 'Perceptually similar (DCT pHash)'}
+                    {' · '}
+                    Hamming distance: {match.hamming_distance ?? '—'}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="empty-recent">
+              No perceptually similar images were found within this shared case. External web discovery remains owner-only.
+            </div>
+          )}
+          <div className="limitation-note">
+            <Info size={15}/>
+            <span>
+              Similarity results are strictly filtered to evidence attached to this shared case and never expose scans from other cases or users. Perceptual similarity is an investigative indicator, not proof of common origin or tampering.
+            </span>
+          </div>
+        </section>
+      )}
+
       {forensics.width && (
         <section className="panel similarity-panel">
           <div className="section-heading">

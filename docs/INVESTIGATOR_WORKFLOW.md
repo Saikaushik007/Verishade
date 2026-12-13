@@ -48,7 +48,9 @@ All endpoints require authenticated session cookies (`Depends(get_current_user)`
 
 ## Audit & Failure Policy
 
-Every workflow mutation (`case.review_status_update`, `case.note_create`, `case.note_update`, `case.note_delete`, `case.review_task_update`) writes a `require_acknowledged=True` audit event. If audit persistence fails (`503`), the service performs a best-effort compensating rollback and never reports success.
+Every workflow mutation (`case.review_status_update`, `case.note_create`, `case.note_update`, `case.note_delete`, `case.review_task_update`) writes a `require_acknowledged=True` audit event. If audit persistence fails (`503`), the service performs a version-guarded compensating rollback (restoring exact pre-mutation document shape, including `$unset` of newly added `review_state`/`review_status` fields on legacy case documents) without overwriting newer concurrent updates, and never reports success.
+
+Review task decisions (`case_review_tasks`) use atomic single-document MongoDB upserts (`$set` + `$setOnInsert`) with bounded `DuplicateKeyError` retry handling so concurrent first-time updates for the same `(owner_id, case_id, task_key)` converge cleanly without creating duplicate records or spurious `503` errors.
 
 ## Scientific Limitations
 

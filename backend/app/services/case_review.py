@@ -18,12 +18,15 @@ Design & security invariants:
 
 from __future__ import annotations
 
+import copy
 from datetime import datetime
+import logging
 import re
 from typing import Any
 import uuid
 
 from fastapi import HTTPException, Request
+from pymongo.errors import DuplicateKeyError
 
 from app.core.security import utc_now
 from app.db.mongodb import DB_EXCEPTIONS, raise_db_unavailable
@@ -65,6 +68,8 @@ from app.services.pagination import (
     format_sort_spec,
 )
 from app.services.retention_hold import case_has_active_hold, ensure_case_not_under_hold
+
+logger = logging.getLogger(__name__)
 
 MAX_REVIEW_ANALYSES = MAX_GRAPH_NODES  # 100
 MAX_REVIEW_TASKS_RETURNED = 100
@@ -556,8 +561,15 @@ async def transition_case_review_status(
             + (f": {cleaned_summary}" if cleaned_summary else ".")
         )[:500],
     }
+    had_review_state = "review_state" in case_doc
+    had_review_status = "review_status" in case_doc
+    had_history = "history" in case_doc
+    had_updated_at = "updated_at" in case_doc
+    prev_review_state = copy.deepcopy(case_doc.get("review_state"))
+    prev_review_status = case_doc.get("review_status")
+    prev_updated_at = case_doc.get("updated_at")
     history = list(case_doc.get("history") or [])
-    prev_history = list(history)
+    prev_history = copy.deepcopy(history)
     history.append(action_entry)
 
     # Atomic optimistic-concurrency filter matching either current version or legacy missing review_state
@@ -604,18 +616,54 @@ async def transition_case_review_status(
             require_acknowledged=True,
         )
     except Exception:
-        # Best-effort compensating rollback on audit failure so state never silently diverges
+        # Compensating rollback restoring exact pre-mutation document shape (including $unset on legacy docs)
+        # while guarding against overwriting any newer concurrent review transition.
+        rollback_set: dict[str, Any] = {}
+        rollback_unset: dict[str, str] = {}
+        if had_review_state:
+            rollback_set["review_state"] = prev_review_state
+        else:
+            rollback_unset["review_state"] = ""
+        if had_review_status:
+            rollback_set["review_status"] = prev_review_status
+        else:
+            rollback_unset["review_status"] = ""
+        if had_history:
+            rollback_set["history"] = prev_history[-200:]
+        else:
+            rollback_unset["history"] = ""
+        if had_updated_at:
+            rollback_set["updated_at"] = prev_updated_at
+        else:
+            rollback_unset["updated_at"] = ""
+
+        rollback_ops: dict[str, Any] = {}
+        if rollback_set:
+            rollback_ops["$set"] = rollback_set
+        if rollback_unset:
+            rollback_ops["$unset"] = rollback_unset
+
+        rollback_filter = {
+            "_id": clean_case_id,
+            "owner_id": user.id,
+            "review_state.version": next_version,
+            "review_state.updated_at": now,
+        }
         try:
-            rollback_set: dict[str, Any] = {
-                "review_status": current_state.status,
-                "history": prev_history[-200:],
-                "updated_at": case_doc.get("updated_at") or now,
-            }
-            if case_doc.get("review_state") is not None:
-                rollback_set["review_state"] = case_doc["review_state"]
-            await db.cases.update_one({"_id": clean_case_id, "owner_id": user.id}, {"$set": rollback_set})
-        except Exception:
-            pass
+            rb_res = await db.cases.update_one(rollback_filter, rollback_ops)
+            if rb_res is not None and getattr(rb_res, "matched_count", 1) == 0:
+                logger.warning(
+                    "Skipped review-state audit rollback because a newer concurrent update occurred (case_id=%s, version=%d)",
+                    clean_case_id,
+                    next_version,
+                )
+        except Exception as rb_exc:
+            logger.error(
+                "Failed compensating rollback for case review transition (case_id=%s, version=%d, error=%s)",
+                clean_case_id,
+                next_version,
+                type(rb_exc).__name__,
+            )
         raise
 
     return CaseReviewState(**next_state_doc)
@@ -911,22 +959,37 @@ async def update_case_review_task(
 
     now = utc_now()
     query = {"owner_id": user.id, "case_id": clean_case_id, "task_key": clean_task_key}
+    update_doc = {
+        "owner_id": user.id,
+        "case_id": clean_case_id,
+        "task_key": clean_task_key,
+        "status": payload.status,
+        "resolution_note": cleaned_note,
+        "updated_at": now,
+        "updated_by_id": user.id,
+        "updated_by_email": user.email,
+    }
+    upsert_ops = {
+        "$set": update_doc,
+        "$setOnInsert": {
+            "_id": str(uuid.uuid4()),
+            "created_at": now,
+        },
+    }
+
+    was_inserted = False
+    existing: dict[str, Any] | None = None
     try:
         existing = await db.case_review_tasks.find_one(query)
-        update_doc = {
-            "owner_id": user.id,
-            "case_id": clean_case_id,
-            "task_key": clean_task_key,
-            "status": payload.status,
-            "resolution_note": cleaned_note,
-            "updated_at": now,
-            "updated_by_id": user.id,
-            "updated_by_email": user.email,
-        }
-        if existing is None:
-            await db.case_review_tasks.insert_one({"_id": str(uuid.uuid4()), "created_at": now, **update_doc})
-        else:
-            await db.case_review_tasks.update_one(query, {"$set": update_doc})
+        try:
+            res = await db.case_review_tasks.update_one(query, upsert_ops, upsert=True)
+            was_inserted = getattr(res, "upserted_id", None) is not None
+        except DuplicateKeyError:
+            # Concurrent first-time upsert lost the unique-index insert race; document now exists.
+            # Re-read the winning snapshot and apply a single bounded non-upsert update.
+            existing = await db.case_review_tasks.find_one(query)
+            await db.case_review_tasks.update_one(query, {"$set": update_doc}, upsert=False)
+            was_inserted = False
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
 
@@ -946,13 +1009,33 @@ async def update_case_review_task(
             require_acknowledged=True,
         )
     except Exception:
+        # Guard compensating rollback with our exact `updated_at` so a newer concurrent decision is never clobbered.
+        guarded_query = {**query, "updated_at": now}
         try:
-            if existing is None:
-                await db.case_review_tasks.delete_one(query)
-            else:
-                await db.case_review_tasks.update_one(query, {"$set": existing})
-        except Exception:
-            pass
+            if was_inserted and existing is None:
+                rb_res = await db.case_review_tasks.delete_one(guarded_query)
+                if rb_res is not None and getattr(rb_res, "deleted_count", 1) == 0:
+                    logger.warning(
+                        "Skipped review-task insert rollback due to newer concurrent update (case_id=%s, task_key=%s)",
+                        clean_case_id,
+                        clean_task_key,
+                    )
+            elif existing is not None:
+                restore_fields = {k: v for k, v in existing.items() if k != "_id"}
+                rb_res = await db.case_review_tasks.update_one(guarded_query, {"$set": restore_fields})
+                if rb_res is not None and getattr(rb_res, "matched_count", 1) == 0:
+                    logger.warning(
+                        "Skipped review-task update rollback due to newer concurrent update (case_id=%s, task_key=%s)",
+                        clean_case_id,
+                        clean_task_key,
+                    )
+        except Exception as rb_exc:
+            logger.error(
+                "Failed compensating rollback for review task decision (case_id=%s, task_key=%s, error=%s)",
+                clean_case_id,
+                clean_task_key,
+                type(rb_exc).__name__,
+            )
         raise
 
     return {

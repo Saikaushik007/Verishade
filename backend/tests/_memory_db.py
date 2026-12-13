@@ -597,6 +597,7 @@ class MemoryDatabase:
         self.staging_cleanup_pending = MemoryCollection()
         self.case_notes = MemoryCollection()
         self.case_review_tasks = MemoryCollection()
+        self.case_collaborators = MemoryCollection()
 
     async def command(self, name: str) -> dict[str, float]:
         from pymongo.errors import ConnectionFailure

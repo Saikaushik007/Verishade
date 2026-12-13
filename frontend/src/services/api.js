@@ -442,6 +442,47 @@ export async function updateCaseReviewTask(caseId, taskKey, { status, resolution
   ).data;
 }
 
+// --- Stage 10.2: Multi-Investigator Case Collaboration & Task Assignment ---
+
+export async function listCaseCollaborators(caseId) {
+  return (await api.get(`/cases/${encodeURIComponent(caseId)}/collaborators`)).data;
+}
+
+export async function addCaseCollaborator(caseId, { email, role = 'case_investigator' }) {
+  return (
+    await api.post(`/cases/${encodeURIComponent(caseId)}/collaborators`, {
+      email: email.trim(),
+      role,
+    })
+  ).data;
+}
+
+export async function updateCaseCollaboratorRole(caseId, targetUserId, { role }) {
+  return (
+    await api.patch(
+      `/cases/${encodeURIComponent(caseId)}/collaborators/${encodeURIComponent(targetUserId)}`,
+      { role },
+    )
+  ).data;
+}
+
+export async function revokeCaseCollaborator(caseId, targetUserId) {
+  return (
+    await api.delete(
+      `/cases/${encodeURIComponent(caseId)}/collaborators/${encodeURIComponent(targetUserId)}`,
+    )
+  ).data;
+}
+
+export async function assignCaseReviewTask(caseId, taskKey, { assignedToId = null }) {
+  return (
+    await api.patch(
+      `/cases/${encodeURIComponent(caseId)}/review/tasks/${encodeURIComponent(taskKey)}/assignment`,
+      { assigned_to_id: assignedToId || null },
+    )
+  ).data;
+}
+
 // --- Stage 8.4: Case-Level Forensic Timeline ---
 
 export async function getCaseTimeline(caseId, { authority = null } = {}) {

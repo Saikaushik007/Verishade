@@ -7,7 +7,13 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.models.case import CaseReviewState, CaseStatus, ReviewStatus
+from app.models.case import (
+    CaseAccessRole,
+    CaseCollaboratorRole,
+    CaseReviewState,
+    CaseStatus,
+    ReviewStatus,
+)
 
 NoteCategory = Literal[
     "observation",
@@ -28,6 +34,69 @@ ReviewTaskType = Literal[
 
 ReviewTaskStatus = Literal["open", "completed", "dismissed"]
 ReviewTaskPriority = Literal["high", "medium", "info"]
+TaskAssignmentStatus = Literal["unassigned", "assigned"]
+
+
+class CaseCollaboratorGrantRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: str = Field(..., min_length=3, max_length=254)
+    role: CaseCollaboratorRole = "case_investigator"
+
+
+class CaseCollaboratorUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: CaseCollaboratorRole
+
+
+class CaseCollaboratorItem(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str = Field(..., alias="_id")
+    case_id: str
+    owner_id: str
+    user_id: str
+    user_email: str
+    user_full_name: str | None = None
+    role: CaseCollaboratorRole
+    status: Literal["active", "revoked"] = "active"
+    granted_by_id: str
+    granted_by_email: str
+    granted_at: datetime
+    updated_at: datetime
+    revoked_at: datetime | None = None
+    revoked_by_id: str | None = None
+    revoked_by_email: str | None = None
+
+
+class CaseCollaboratorsResponse(BaseModel):
+    case_id: str
+    owner_id: str
+    owner_email: str | None = None
+    owner_full_name: str | None = None
+    access_role: CaseAccessRole = "case_owner"
+    can_manage_collaborators: bool = False
+    collaborators: list[CaseCollaboratorItem] = Field(default_factory=list)
+
+
+class ReviewTaskAssignRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    assigned_to_id: str | None = Field(default=None, max_length=128)
+
+
+class ReviewTaskAssignmentResponse(BaseModel):
+    case_id: str
+    task_key: str
+    assignment_status: TaskAssignmentStatus = "unassigned"
+    assigned_to_id: str | None = None
+    assigned_to_email: str | None = None
+    assigned_to_name: str | None = None
+    assigned_by_id: str | None = None
+    assigned_by_email: str | None = None
+    assigned_at: datetime | None = None
+    updated_at: datetime
 
 
 class CaseReviewTransitionRequest(BaseModel):
@@ -65,7 +134,15 @@ class CaseNoteItem(BaseModel):
     content: str
     author_id: str
     author_email: str
+    author_full_name: str | None = None
     author_role: str = "analyst"
+    author_case_role: CaseAccessRole = "case_owner"
+    case_owner_id: str | None = None
+    case_owner_email: str | None = None
+    assigned_investigator_id: str | None = None
+    assigned_investigator_email: str | None = None
+    updated_by_id: str | None = None
+    updated_by_email: str | None = None
     entered_by_human: bool = True
     created_at: datetime
     updated_at: datetime
@@ -91,7 +168,18 @@ class DerivedReviewTask(BaseModel):
     filename: str | None = None
     target_tab: Literal["overview", "graph", "timeline"] = "overview"
     resolution_note: str | None = None
+    assigned_to_id: str | None = None
+    assigned_to_email: str | None = None
+    assigned_to_name: str | None = None
+    assigned_by_id: str | None = None
+    assigned_by_email: str | None = None
+    assigned_at: datetime | None = None
+    assignment_status: TaskAssignmentStatus = "unassigned"
+    completed_at: datetime | None = None
+    completed_by_id: str | None = None
+    completed_by_email: str | None = None
     updated_at: datetime | None = None
+    updated_by_id: str | None = None
     updated_by_email: str | None = None
 
 
@@ -106,6 +194,12 @@ class CaseReviewWorkspaceResponse(BaseModel):
     case_id: str
     case_title: str
     case_status: CaseStatus
+    case_owner_id: str | None = None
+    case_owner_email: str | None = None
+    access_role: CaseAccessRole = "case_owner"
+    can_write_review: bool = True
+    can_manage_collaborators: bool = True
+    can_assign_tasks: bool = True
     read_only: bool = False
     retention_hold_active: bool = False
     review_state: CaseReviewState
@@ -115,5 +209,6 @@ class CaseReviewWorkspaceResponse(BaseModel):
     recent_notes: list[CaseNoteItem] = Field(default_factory=list)
     tasks: list[DerivedReviewTask] = Field(default_factory=list)
     task_summary: ReviewTaskSummary
+    collaborators: list[CaseCollaboratorItem] = Field(default_factory=list)
     truncation_disclosure: str | None = None
     scientific_disclosures: list[str] = Field(default_factory=list)

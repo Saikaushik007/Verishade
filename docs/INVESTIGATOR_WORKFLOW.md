@@ -52,10 +52,31 @@ Every workflow mutation (`case.review_status_update`, `case.note_create`, `case.
 
 Review task decisions (`case_review_tasks`) use atomic single-document MongoDB upserts (`$set` + `$setOnInsert`) with bounded `DuplicateKeyError` retry handling so concurrent first-time updates for the same `(owner_id, case_id, task_key)` converge cleanly without creating duplicate records or spurious `503` errors.
 
+## Stage 10.2 Multi-Investigator Case Collaboration & Assignment
+
+- **Case-Level Permission Model (`case_collaborators` collection):**
+  - `case_owner`: Full case administration, collaborator authorization/revocation, task assignment/reassignment, archival, deletion, retention holds, and all review/note/task actions.
+  - `case_investigator`: Read shared case details, add attributed investigator notes, edit/delete their own notes (unless archived or under retention hold), transition investigative review status, and complete/dismiss/reopen unassigned tasks or tasks assigned to themselves.
+  - `case_viewer`: Read-only access to the shared case, review workspace, notes, and collaborator list.
+- **Authorization & Zero-Leakage Isolation:**
+  - Non-owners without an active collaborator grant receive `404 Case not found.` on all case, review, note, task, and collaborator endpoints (preventing case existence enumeration).
+  - Authorized collaborators attempting actions above their role receive `403` and an audited `case.permission_denied` event.
+  - Revocation updates `status="revoked"` immediately and automatically unassigns the revoked user's review tasks on that case; active sessions lose access on the very next request.
+- **Collaborator & Assignment Endpoints:**
+  - `GET /api/v1/cases/{case_id}/collaborators`
+  - `POST /api/v1/cases/{case_id}/collaborators` (owner-only, authorizes existing active registered accounts by email)
+  - `PATCH /api/v1/cases/{case_id}/collaborators/{target_user_id}` (owner-only role update)
+  - `DELETE /api/v1/cases/{case_id}/collaborators/{target_user_id}` (owner-only immediate revocation)
+  - `PATCH /api/v1/cases/{case_id}/review/tasks/{task_key}/assignment` (owner-only race-safe task assignment/unassignment with concurrent revocation guard)
+- **Standalone MongoDB Compatibility:**
+  - Additive indexes on `case_collaborators`: `uq_case_collaborators_case_user`, `ix_case_collaborators_user_status_case`, `ix_case_collaborators_owner_case_status`.
+  - All collaboration and assignment writes are single-document atomic operations with fail-closed audit logging (`require_acknowledged=True`) and compensating rollback on audit failure; no multi-document transactions are required.
+
 ## Scientific Limitations
 
 - Machine-generated signals and derived tasks are investigative aids, not investigator conclusions.
 - Investigator notes are human-entered observations, not independently verified facts.
 - Advancing or completing a review does **not** establish media authenticity, authorship, or legal chain of custody.
+- Collaboration roles, task assignments, and human notes never alter evidence hashes, trust scores, or automated forensic verdicts.
 - Missing provenance or EXIF metadata does **not** prove manipulation.
 - Review status, notes, and task decisions have **zero** impact on forensic `trust_score`, verdicts, or stored artifacts.

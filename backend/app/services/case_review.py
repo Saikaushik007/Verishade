@@ -39,11 +39,19 @@ from app.models.review import (
     CaseReviewWorkspaceResponse,
     DerivedReviewTask,
     NoteCategory,
+    ReviewTaskAssignRequest,
+    ReviewTaskAssignmentResponse,
     ReviewTaskDecisionRequest,
     ReviewTaskSummary,
 )
 from app.models.security import UserPublic
 from app.services.audit_logger import record_audit_event
+from app.services.case_collaboration import (
+    authorize_case_access,
+    get_active_collaborators_for_case,
+    is_authorized_case_member,
+    lookup_user_identity,
+)
 from app.services.case_timeline import (
     MAX_TIMELINE_BATCHES,
     MAX_TIMELINE_EVENTS,
@@ -156,34 +164,6 @@ def _validate_task_key(task_key: str) -> str:
     if cleaned != task_key or not _TASK_KEY_RE.match(cleaned):
         raise HTTPException(status_code=422, detail="Invalid review task key.")
     return cleaned
-
-
-async def _fetch_owned_case(
-    db: Any,
-    case_id: str,
-    *,
-    user: UserPublic,
-    request: Request,
-) -> tuple[str, dict[str, Any]]:
-    clean_case_id = validate_case_id(case_id)
-    try:
-        case_doc = await db.cases.find_one({"_id": clean_case_id})
-    except DB_EXCEPTIONS as exc:
-        raise_db_unavailable(exc)
-
-    if not case_doc or case_doc.get("owner_id") != user.id:
-        if case_doc:
-            await record_audit_event(
-                action="case.access_denied",
-                resource_type="case",
-                resource_id=clean_case_id,
-                actor=user,
-                target_user_id=str(case_doc.get("owner_id") or ""),
-                outcome="denied",
-                request=request,
-            )
-        raise HTTPException(status_code=404, detail="Case not found.")
-    return clean_case_id, case_doc
 
 
 def _ensure_active_case_for_mutation(case_doc: dict[str, Any], *, operation: str) -> None:
@@ -354,11 +334,28 @@ def _derive_review_tasks(
         seen_keys.add(task.task_key)
         decision = persisted_decisions.get(task.task_key)
         if decision is not None:
+            assigned_to_id = decision.get("assigned_to_id")
+            assignment_status = (
+                decision.get("assignment_status")
+                if decision.get("assignment_status") in {"unassigned", "assigned"}
+                else ("assigned" if assigned_to_id else "unassigned")
+            )
             task = task.model_copy(
                 update={
                     "status": decision.get("status", "open"),
                     "resolution_note": decision.get("resolution_note"),
+                    "assigned_to_id": assigned_to_id,
+                    "assigned_to_email": decision.get("assigned_to_email"),
+                    "assigned_to_name": decision.get("assigned_to_name"),
+                    "assigned_by_id": decision.get("assigned_by_id"),
+                    "assigned_by_email": decision.get("assigned_by_email"),
+                    "assigned_at": decision.get("assigned_at"),
+                    "assignment_status": assignment_status,
+                    "completed_at": decision.get("completed_at"),
+                    "completed_by_id": decision.get("completed_by_id"),
+                    "completed_by_email": decision.get("completed_by_email"),
                     "updated_at": decision.get("updated_at"),
+                    "updated_by_id": decision.get("updated_by_id"),
                     "updated_by_email": decision.get("updated_by_email"),
                 }
             )
@@ -384,9 +381,19 @@ async def get_case_review_workspace(
     user: UserPublic,
     request: Request,
 ) -> CaseReviewWorkspaceResponse:
-    """Return bounded investigator review workspace state, derived tasks, and recent notes."""
-    clean_case_id, case_doc = await _fetch_owned_case(db, case_id, user=user, request=request)
-    owner_case_query = {"owner_id": user.id, "case_id": clean_case_id}
+    """Return bounded investigator review workspace state, derived tasks, collaborators, and recent notes."""
+    access = await authorize_case_access(
+        db,
+        case_id,
+        user=user,
+        request=request,
+        required_role="case_viewer",
+        action="view_review_workspace",
+    )
+    clean_case_id = access.case_id
+    case_doc = access.case_doc
+    case_owner_id = access.owner_id
+    owner_case_query = {"owner_id": case_owner_id, "case_id": clean_case_id}
 
     try:
         analyses_cursor = (
@@ -443,6 +450,11 @@ async def get_case_review_workspace(
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
 
+    collaborators = await get_active_collaborators_for_case(db, clean_case_id, case_owner_id)
+    owner_email, _ = await lookup_user_identity(db, case_owner_id)
+    if not owner_email and access.is_owner:
+        owner_email = user.email
+
     analyses_truncated = len(raw_analyses) > MAX_REVIEW_ANALYSES
     selected_analyses = raw_analyses[:MAX_REVIEW_ANALYSES]
     filename_by_inv = {str(d["_id"]): str(d.get("filename") or "") for d in selected_analyses if d.get("_id")}
@@ -457,20 +469,36 @@ async def get_case_review_workspace(
         batches_truncated=len(batch_docs) > MAX_TIMELINE_BATCHES,
     )
 
+    assignee_by_inv: dict[str, tuple[str | None, str | None]] = {}
+    for task in tasks:
+        if task.investigation_id and task.assigned_to_id and task.investigation_id not in assignee_by_inv:
+            assignee_by_inv[task.investigation_id] = (task.assigned_to_id, task.assigned_to_email)
+
     review_state = normalize_review_state(case_doc)
     is_archived = case_doc.get("status") not in ACTIVE_GRAPH_CASE_STATUSES
-    allowed = [] if is_archived else list(ALLOWED_REVIEW_TRANSITIONS[review_state.status])
+    can_write_review = access.can_write_review and not is_archived
+    can_manage_collaborators = access.can_manage_collaborators and not is_archived
+    can_assign_tasks = access.can_assign_tasks and not is_archived
+    read_only = is_archived or not access.can_write_review
+    allowed = [] if read_only else list(ALLOWED_REVIEW_TRANSITIONS[review_state.status])
 
-    recent_notes = [
-        CaseNoteItem(
-            **{
-                **nd,
-                "investigation_filename": filename_by_inv.get(str(nd.get("investigation_id") or ""))
-                or nd.get("investigation_filename"),
-            }
+    recent_notes = []
+    for nd in recent_note_docs:
+        inv_id_str = str(nd.get("investigation_id") or "")
+        assigned_pair = assignee_by_inv.get(inv_id_str, (None, None))
+        recent_notes.append(
+            CaseNoteItem(
+                **{
+                    **nd,
+                    "case_owner_id": nd.get("case_owner_id") or case_owner_id,
+                    "case_owner_email": nd.get("case_owner_email") or owner_email,
+                    "assigned_investigator_id": nd.get("assigned_investigator_id") or assigned_pair[0],
+                    "assigned_investigator_email": nd.get("assigned_investigator_email") or assigned_pair[1],
+                    "investigation_filename": filename_by_inv.get(inv_id_str)
+                    or nd.get("investigation_filename"),
+                }
+            )
         )
-        for nd in recent_note_docs
-    ]
 
     summary = ReviewTaskSummary(
         total=len(tasks),
@@ -483,7 +511,13 @@ async def get_case_review_workspace(
         case_id=clean_case_id,
         case_title=str(case_doc.get("title") or ""),
         case_status=case_doc.get("status", "open"),
-        read_only=is_archived,
+        case_owner_id=case_owner_id,
+        case_owner_email=owner_email,
+        access_role=access.role,
+        can_write_review=can_write_review,
+        can_manage_collaborators=can_manage_collaborators,
+        can_assign_tasks=can_assign_tasks,
+        read_only=read_only,
         retention_hold_active=case_has_active_hold(case_doc),
         review_state=review_state,
         allowed_transitions=allowed,
@@ -492,6 +526,7 @@ async def get_case_review_workspace(
         recent_notes=recent_notes,
         tasks=tasks,
         task_summary=summary,
+        collaborators=collaborators,
         truncation_disclosure=truncation_disclosure,
         scientific_disclosures=list(WORKFLOW_SCIENTIFIC_DISCLOSURES),
     )
@@ -506,7 +541,17 @@ async def transition_case_review_status(
     request: Request,
 ) -> CaseReviewState:
     """Atomically transition a case's investigative review status with optimistic concurrency and fail-closed audit."""
-    clean_case_id, case_doc = await _fetch_owned_case(db, case_id, user=user, request=request)
+    access = await authorize_case_access(
+        db,
+        case_id,
+        user=user,
+        request=request,
+        required_role="case_investigator",
+        action="transition_review_status",
+    )
+    clean_case_id = access.case_id
+    case_doc = access.case_doc
+    case_owner_id = access.owner_id
     _ensure_active_case_for_mutation(case_doc, operation="update review progress")
 
     current_state = normalize_review_state(case_doc)
@@ -573,7 +618,7 @@ async def transition_case_review_status(
     history.append(action_entry)
 
     # Atomic optimistic-concurrency filter matching either current version or legacy missing review_state
-    update_filter: dict[str, Any] = {"_id": clean_case_id, "owner_id": user.id}
+    update_filter: dict[str, Any] = {"_id": clean_case_id, "owner_id": case_owner_id}
     if current_state.version == 0 and case_doc.get("review_state") is None:
         update_filter["review_state"] = {"$exists": False}
     else:
@@ -645,7 +690,7 @@ async def transition_case_review_status(
 
         rollback_filter = {
             "_id": clean_case_id,
-            "owner_id": user.id,
+            "owner_id": case_owner_id,
             "review_state.version": next_version,
             "review_state.updated_at": now,
         }
@@ -680,11 +725,20 @@ async def list_case_notes(
     investigation_id: str | None = None,
     category: NoteCategory | None = None,
 ) -> tuple[list[CaseNoteItem], str | None]:
-    """List owner-scoped investigator notes for a case using bounded signed keyset pagination."""
-    clean_case_id, _ = await _fetch_owned_case(db, case_id, user=user, request=request)
+    """List case-scoped investigator notes using bounded signed keyset pagination."""
+    access = await authorize_case_access(
+        db,
+        case_id,
+        user=user,
+        request=request,
+        required_role="case_viewer",
+        action="list_notes",
+    )
+    clean_case_id = access.case_id
+    case_owner_id = access.owner_id
     bounded_limit = max(1, min(int(limit), MAX_REVIEW_NOTES_PAGE_LIMIT))
 
-    base_query: dict[str, Any] = {"owner_id": user.id, "case_id": clean_case_id}
+    base_query: dict[str, Any] = {"owner_id": case_owner_id, "case_id": clean_case_id}
     clean_inv_id: str | None = None
     if investigation_id is not None and investigation_id.strip():
         clean_inv_id = _validate_identifier(investigation_id, label="investigation_id")
@@ -718,6 +772,10 @@ async def list_case_notes(
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
 
+    owner_email, _ = await lookup_user_identity(db, case_owner_id)
+    if not owner_email and access.is_owner:
+        owner_email = user.email
+
     has_more = len(docs) > bounded_limit
     page_docs = docs[:bounded_limit]
     next_cursor: str | None = None
@@ -732,7 +790,16 @@ async def list_case_notes(
             record_id=str(last_doc["_id"]),
         )
 
-    return [CaseNoteItem(**doc) for doc in page_docs], next_cursor
+    return [
+        CaseNoteItem(
+            **{
+                **doc,
+                "case_owner_id": doc.get("case_owner_id") or case_owner_id,
+                "case_owner_email": doc.get("case_owner_email") or owner_email,
+            }
+        )
+        for doc in page_docs
+    ], next_cursor
 
 
 async def create_case_note(
@@ -743,18 +810,30 @@ async def create_case_note(
     user: UserPublic,
     request: Request,
 ) -> CaseNoteItem:
-    """Create an owner-scoped, case-isolated investigator note with fail-closed audit logging."""
-    clean_case_id, case_doc = await _fetch_owned_case(db, case_id, user=user, request=request)
+    """Create a case-isolated investigator note with author attribution and fail-closed audit logging."""
+    access = await authorize_case_access(
+        db,
+        case_id,
+        user=user,
+        request=request,
+        required_role="case_investigator",
+        action="create_note",
+    )
+    clean_case_id = access.case_id
+    case_doc = access.case_doc
+    case_owner_id = access.owner_id
     _ensure_active_case_for_mutation(case_doc, operation="add investigator notes")
 
     cleaned_content = _clean_text_block(payload.content, min_len=2, max_len=2000, field_label="Note content")
     clean_inv_id: str | None = None
     inv_filename: str | None = None
+    assigned_inv_id: str | None = None
+    assigned_inv_email: str | None = None
     if payload.investigation_id is not None and payload.investigation_id.strip():
         clean_inv_id = _validate_identifier(payload.investigation_id, label="investigation_id")
         try:
             inv_doc = await db.analyses.find_one(
-                {"_id": clean_inv_id, "owner_id": user.id, "case_id": clean_case_id},
+                {"_id": clean_inv_id, "owner_id": case_owner_id, "case_id": clean_case_id},
                 {"_id": 1, "filename": 1},
             )
         except DB_EXCEPTIONS as exc:
@@ -765,20 +844,47 @@ async def create_case_note(
                 detail="Referenced investigation was not found in this case.",
             )
         inv_filename = str(inv_doc.get("filename") or "")
+        if getattr(db, "case_review_tasks", None) is not None:
+            try:
+                assigned_task = await db.case_review_tasks.find_one(
+                    {
+                        "owner_id": case_owner_id,
+                        "case_id": clean_case_id,
+                        "task_key": {"$in": [f"evidence_unreviewed:{clean_inv_id}", f"unresolved_concerns:{clean_inv_id}"]},
+                        "assigned_to_id": {"$ne": None},
+                    }
+                )
+                if assigned_task:
+                    assigned_inv_id = assigned_task.get("assigned_to_id")
+                    assigned_inv_email = assigned_task.get("assigned_to_email")
+            except DB_EXCEPTIONS:
+                pass
+
+    owner_email, _ = await lookup_user_identity(db, case_owner_id)
+    if not owner_email and access.is_owner:
+        owner_email = user.email
 
     now = utc_now()
     note_id = str(uuid.uuid4())
     note_doc: dict[str, Any] = {
         "_id": note_id,
         "case_id": clean_case_id,
-        "owner_id": user.id,
+        "owner_id": case_owner_id,
+        "case_owner_id": case_owner_id,
+        "case_owner_email": owner_email,
         "investigation_id": clean_inv_id,
         "investigation_filename": inv_filename,
+        "assigned_investigator_id": assigned_inv_id,
+        "assigned_investigator_email": assigned_inv_email,
         "category": payload.category,
         "content": cleaned_content,
         "author_id": user.id,
         "author_email": user.email,
+        "author_full_name": user.full_name,
         "author_role": user.role,
+        "author_case_role": access.role,
+        "updated_by_id": user.id,
+        "updated_by_email": user.email,
         "entered_by_human": True,
         "created_at": now,
         "updated_at": now,
@@ -797,17 +903,19 @@ async def create_case_note(
             resource_type="case_note",
             resource_id=note_id,
             actor=user,
+            target_user_id=case_owner_id,
             request=request,
             details={
                 "case_id": clean_case_id,
                 "category": payload.category,
                 "investigation_id": clean_inv_id,
+                "author_case_role": access.role,
             },
             require_acknowledged=True,
         )
     except Exception:
         try:
-            await db.case_notes.delete_one({"_id": note_id, "owner_id": user.id})
+            await db.case_notes.delete_one({"_id": note_id, "owner_id": case_owner_id})
         except Exception:
             pass
         raise
@@ -824,20 +932,46 @@ async def update_case_note(
     user: UserPublic,
     request: Request,
 ) -> CaseNoteItem:
-    """Update an investigator note's content or category with fail-closed audit logging."""
-    clean_case_id, case_doc = await _fetch_owned_case(db, case_id, user=user, request=request)
+    """Update an investigator note's content or category without altering original authorship."""
+    access = await authorize_case_access(
+        db,
+        case_id,
+        user=user,
+        request=request,
+        required_role="case_investigator",
+        action="update_note",
+    )
+    clean_case_id = access.case_id
+    case_doc = access.case_doc
+    case_owner_id = access.owner_id
     _ensure_active_case_for_mutation(case_doc, operation="update investigator notes")
     clean_note_id = _validate_identifier(note_id, label="note_id")
 
     try:
         existing = await db.case_notes.find_one(
-            {"_id": clean_note_id, "owner_id": user.id, "case_id": clean_case_id}
+            {"_id": clean_note_id, "owner_id": case_owner_id, "case_id": clean_case_id}
         )
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
 
     if not existing:
         raise HTTPException(status_code=404, detail="Investigator note not found.")
+
+    if not access.is_owner and existing.get("author_id") != user.id:
+        await record_audit_event(
+            action="case.permission_denied",
+            resource_type="case_note",
+            resource_id=clean_note_id,
+            actor=user,
+            target_user_id=str(existing.get("author_id") or case_owner_id),
+            outcome="denied",
+            request=request,
+            details={"attempted_action": "update_note", "case_id": clean_case_id},
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Collaborators can only edit their own investigator notes.",
+        )
 
     updates: dict[str, Any] = {}
     if payload.content is not None:
@@ -849,9 +983,11 @@ async def update_case_note(
 
     now = utc_now()
     updates["updated_at"] = now
+    updates["updated_by_id"] = user.id
+    updates["updated_by_email"] = user.email
     try:
         await db.case_notes.update_one(
-            {"_id": clean_note_id, "owner_id": user.id, "case_id": clean_case_id},
+            {"_id": clean_note_id, "owner_id": case_owner_id, "case_id": clean_case_id},
             {"$set": updates},
         )
     except DB_EXCEPTIONS as exc:
@@ -863,6 +999,7 @@ async def update_case_note(
             resource_type="case_note",
             resource_id=clean_note_id,
             actor=user,
+            target_user_id=str(existing.get("author_id") or case_owner_id),
             request=request,
             details={"case_id": clean_case_id, "updated_fields": sorted(updates.keys())},
             require_acknowledged=True,
@@ -870,12 +1007,14 @@ async def update_case_note(
     except Exception:
         try:
             await db.case_notes.update_one(
-                {"_id": clean_note_id, "owner_id": user.id, "case_id": clean_case_id},
+                {"_id": clean_note_id, "owner_id": case_owner_id, "case_id": clean_case_id},
                 {
                     "$set": {
                         "content": existing["content"],
                         "category": existing["category"],
                         "updated_at": existing["updated_at"],
+                        "updated_by_id": existing.get("updated_by_id"),
+                        "updated_by_email": existing.get("updated_by_email"),
                     }
                 },
             )
@@ -895,14 +1034,24 @@ async def delete_case_note(
     request: Request,
 ) -> dict[str, Any]:
     """Delete an investigator note unless the case is archived or under an active retention hold."""
-    clean_case_id, case_doc = await _fetch_owned_case(db, case_id, user=user, request=request)
+    access = await authorize_case_access(
+        db,
+        case_id,
+        user=user,
+        request=request,
+        required_role="case_investigator",
+        action="delete_note",
+    )
+    clean_case_id = access.case_id
+    case_doc = access.case_doc
+    case_owner_id = access.owner_id
     _ensure_active_case_for_mutation(case_doc, operation="delete investigator notes")
     await ensure_case_not_under_hold(case_doc, action="note_delete", actor=user, request=request)
     clean_note_id = _validate_identifier(note_id, label="note_id")
 
     try:
         existing = await db.case_notes.find_one(
-            {"_id": clean_note_id, "owner_id": user.id, "case_id": clean_case_id}
+            {"_id": clean_note_id, "owner_id": case_owner_id, "case_id": clean_case_id}
         )
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
@@ -910,9 +1059,25 @@ async def delete_case_note(
     if not existing:
         raise HTTPException(status_code=404, detail="Investigator note not found.")
 
+    if not access.is_owner and existing.get("author_id") != user.id:
+        await record_audit_event(
+            action="case.permission_denied",
+            resource_type="case_note",
+            resource_id=clean_note_id,
+            actor=user,
+            target_user_id=str(existing.get("author_id") or case_owner_id),
+            outcome="denied",
+            request=request,
+            details={"attempted_action": "delete_note", "case_id": clean_case_id},
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Collaborators can only delete their own investigator notes.",
+        )
+
     try:
         await db.case_notes.delete_one(
-            {"_id": clean_note_id, "owner_id": user.id, "case_id": clean_case_id}
+            {"_id": clean_note_id, "owner_id": case_owner_id, "case_id": clean_case_id}
         )
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
@@ -923,6 +1088,7 @@ async def delete_case_note(
             resource_type="case_note",
             resource_id=clean_note_id,
             actor=user,
+            target_user_id=str(existing.get("author_id") or case_owner_id),
             request=request,
             details={"case_id": clean_case_id, "category": existing.get("category")},
             require_acknowledged=True,
@@ -947,7 +1113,17 @@ async def update_case_review_task(
     request: Request,
 ) -> dict[str, Any]:
     """Record a durable investigator decision (completed/dismissed/open) for a derived review task."""
-    clean_case_id, case_doc = await _fetch_owned_case(db, case_id, user=user, request=request)
+    access = await authorize_case_access(
+        db,
+        case_id,
+        user=user,
+        request=request,
+        required_role="case_investigator",
+        action="update_review_task",
+    )
+    clean_case_id = access.case_id
+    case_doc = access.case_doc
+    case_owner_id = access.owner_id
     _ensure_active_case_for_mutation(case_doc, operation="update review task decisions")
     clean_task_key = _validate_task_key(task_key)
 
@@ -958,9 +1134,38 @@ async def update_case_review_task(
     )
 
     now = utc_now()
-    query = {"owner_id": user.id, "case_id": clean_case_id, "task_key": clean_task_key}
-    update_doc = {
-        "owner_id": user.id,
+    query = {"owner_id": case_owner_id, "case_id": clean_case_id, "task_key": clean_task_key}
+
+    was_inserted = False
+    existing: dict[str, Any] | None = None
+    try:
+        existing = await db.case_review_tasks.find_one(query)
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
+
+    if (
+        not access.is_owner
+        and existing is not None
+        and existing.get("assigned_to_id")
+        and existing.get("assigned_to_id") != user.id
+    ):
+        await record_audit_event(
+            action="case.permission_denied",
+            resource_type="case_review_task",
+            resource_id=f"{clean_case_id}:{clean_task_key}"[:120],
+            actor=user,
+            target_user_id=str(existing.get("assigned_to_id")),
+            outcome="denied",
+            request=request,
+            details={"attempted_action": "update_review_task", "case_id": clean_case_id},
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="This review task is assigned to another investigator.",
+        )
+
+    update_doc: dict[str, Any] = {
+        "owner_id": case_owner_id,
         "case_id": clean_case_id,
         "task_key": clean_task_key,
         "status": payload.status,
@@ -969,18 +1174,25 @@ async def update_case_review_task(
         "updated_by_id": user.id,
         "updated_by_email": user.email,
     }
+    if payload.status == "completed":
+        update_doc["completed_at"] = now
+        update_doc["completed_by_id"] = user.id
+        update_doc["completed_by_email"] = user.email
+    elif payload.status == "open":
+        update_doc["completed_at"] = None
+        update_doc["completed_by_id"] = None
+        update_doc["completed_by_email"] = None
+
     upsert_ops = {
         "$set": update_doc,
         "$setOnInsert": {
             "_id": str(uuid.uuid4()),
             "created_at": now,
+            "assignment_status": "unassigned",
         },
     }
 
-    was_inserted = False
-    existing: dict[str, Any] | None = None
     try:
-        existing = await db.case_review_tasks.find_one(query)
         try:
             res = await db.case_review_tasks.update_one(query, upsert_ops, upsert=True)
             was_inserted = getattr(res, "upserted_id", None) is not None
@@ -988,6 +1200,16 @@ async def update_case_review_task(
             # Concurrent first-time upsert lost the unique-index insert race; document now exists.
             # Re-read the winning snapshot and apply a single bounded non-upsert update.
             existing = await db.case_review_tasks.find_one(query)
+            if (
+                not access.is_owner
+                and existing is not None
+                and existing.get("assigned_to_id")
+                and existing.get("assigned_to_id") != user.id
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="This review task is assigned to another investigator.",
+                )
             await db.case_review_tasks.update_one(query, {"$set": update_doc}, upsert=False)
             was_inserted = False
     except DB_EXCEPTIONS as exc:
@@ -999,12 +1221,14 @@ async def update_case_review_task(
             resource_type="case_review_task",
             resource_id=f"{clean_case_id}:{clean_task_key}"[:120],
             actor=user,
+            target_user_id=case_owner_id,
             request=request,
             reason=cleaned_note,
             details={
                 "case_id": clean_case_id,
                 "task_key": clean_task_key,
                 "status": payload.status,
+                "actor_case_role": access.role,
             },
             require_acknowledged=True,
         )
@@ -1043,6 +1267,171 @@ async def update_case_review_task(
         "task_key": clean_task_key,
         "status": payload.status,
         "resolution_note": cleaned_note,
+        "completed_at": update_doc["completed_at"].isoformat() if update_doc.get("completed_at") else None,
+        "completed_by_email": update_doc.get("completed_by_email"),
         "updated_at": now.isoformat(),
         "updated_by_email": user.email,
     }
+
+
+async def assign_case_review_task(
+    db: Any,
+    case_id: str,
+    task_key: str,
+    payload: ReviewTaskAssignRequest,
+    *,
+    user: UserPublic,
+    request: Request,
+) -> ReviewTaskAssignmentResponse:
+    """Assign, reassign, or unassign a derived review task (owner-only, race-safe, audit-backed)."""
+    access = await authorize_case_access(
+        db,
+        case_id,
+        user=user,
+        request=request,
+        required_role="case_owner",
+        action="assign_review_task",
+    )
+    clean_case_id = access.case_id
+    case_doc = access.case_doc
+    case_owner_id = access.owner_id
+    _ensure_active_case_for_mutation(case_doc, operation="assign review tasks")
+    clean_task_key = _validate_task_key(task_key)
+
+    clean_assignee_id: str | None = None
+    assignee_email: str | None = None
+    assignee_name: str | None = None
+
+    if payload.assigned_to_id is not None and payload.assigned_to_id.strip():
+        clean_assignee_id = _validate_identifier(payload.assigned_to_id, label="assigned_to_id")
+        authorized, assignee_email, assignee_name = await is_authorized_case_member(
+            db,
+            case_id=clean_case_id,
+            owner_id=case_owner_id,
+            target_user_id=clean_assignee_id,
+        )
+        if not authorized:
+            await record_audit_event(
+                action="case.task_assign_denied",
+                resource_type="case_review_task",
+                resource_id=f"{clean_case_id}:{clean_task_key}"[:120],
+                actor=user,
+                target_user_id=clean_assignee_id,
+                outcome="denied",
+                request=request,
+                details={"case_id": clean_case_id, "reason": "target_not_authorized_collaborator"},
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="Task assignee must be the case owner or an active authorized collaborator.",
+            )
+        if not assignee_email and clean_assignee_id == user.id:
+            assignee_email = user.email
+            assignee_name = user.full_name
+
+    now = utc_now()
+    query = {"owner_id": case_owner_id, "case_id": clean_case_id, "task_key": clean_task_key}
+    assignment_status = "assigned" if clean_assignee_id else "unassigned"
+    update_doc: dict[str, Any] = {
+        "owner_id": case_owner_id,
+        "case_id": clean_case_id,
+        "task_key": clean_task_key,
+        "assigned_to_id": clean_assignee_id,
+        "assigned_to_email": assignee_email,
+        "assigned_to_name": assignee_name,
+        "assigned_by_id": user.id if clean_assignee_id else None,
+        "assigned_by_email": user.email if clean_assignee_id else None,
+        "assigned_at": now if clean_assignee_id else None,
+        "assignment_status": assignment_status,
+        "updated_at": now,
+        "updated_by_id": user.id,
+        "updated_by_email": user.email,
+    }
+    upsert_ops = {
+        "$set": update_doc,
+        "$setOnInsert": {
+            "_id": str(uuid.uuid4()),
+            "created_at": now,
+            "status": "open",
+            "resolution_note": None,
+        },
+    }
+
+    was_inserted = False
+    existing: dict[str, Any] | None = None
+    try:
+        existing = await db.case_review_tasks.find_one(query)
+        try:
+            res = await db.case_review_tasks.update_one(query, upsert_ops, upsert=True)
+            was_inserted = getattr(res, "upserted_id", None) is not None
+        except DuplicateKeyError:
+            existing = await db.case_review_tasks.find_one(query)
+            await db.case_review_tasks.update_one(query, {"$set": update_doc}, upsert=False)
+            was_inserted = False
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
+
+    async def _rollback_assignment() -> None:
+        guarded_query = {**query, "updated_at": now}
+        try:
+            if was_inserted and existing is None:
+                await db.case_review_tasks.delete_one(guarded_query)
+            elif existing is not None:
+                restore_fields = {k: v for k, v in existing.items() if k != "_id"}
+                await db.case_review_tasks.update_one(guarded_query, {"$set": restore_fields})
+        except Exception as rb_exc:
+            logger.error(
+                "Failed compensating rollback for review task assignment (case_id=%s, task_key=%s, error=%s)",
+                clean_case_id,
+                clean_task_key,
+                type(rb_exc).__name__,
+            )
+
+    # Concurrent revocation guard: re-verify non-owner assignee is still active after the write.
+    if clean_assignee_id and clean_assignee_id != case_owner_id:
+        still_active, _, _ = await is_authorized_case_member(
+            db,
+            case_id=clean_case_id,
+            owner_id=case_owner_id,
+            target_user_id=clean_assignee_id,
+        )
+        if not still_active:
+            await _rollback_assignment()
+            raise HTTPException(
+                status_code=409,
+                detail="Collaborator access was revoked concurrently; task assignment aborted.",
+            )
+
+    try:
+        await record_audit_event(
+            action="case.review_task_assign",
+            resource_type="case_review_task",
+            resource_id=f"{clean_case_id}:{clean_task_key}"[:120],
+            actor=user,
+            target_user_id=clean_assignee_id or case_owner_id,
+            request=request,
+            details={
+                "case_id": clean_case_id,
+                "task_key": clean_task_key,
+                "assignment_status": assignment_status,
+                "assigned_to_id": clean_assignee_id,
+                "assigned_to_email": assignee_email,
+            },
+            require_acknowledged=True,
+        )
+    except Exception:
+        await _rollback_assignment()
+        raise
+
+    return ReviewTaskAssignmentResponse(
+        case_id=clean_case_id,
+        task_key=clean_task_key,
+        assignment_status=assignment_status,
+        assigned_to_id=clean_assignee_id,
+        assigned_to_email=assignee_email,
+        assigned_to_name=assignee_name,
+        assigned_by_id=update_doc["assigned_by_id"],
+        assigned_by_email=update_doc["assigned_by_email"],
+        assigned_at=update_doc["assigned_at"],
+        updated_at=now,
+    )

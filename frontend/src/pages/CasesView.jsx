@@ -1,9 +1,10 @@
 import { createElement, useCallback, useEffect, useMemo, useState } from 'react';
-import { Archive, ArrowLeft, ArrowUpRight, Clock3, Download, FileText, Files, FolderKanban, FolderPlus, GitBranch, GitCompareArrows, Link2, LoaderCircle, LockKeyhole, PackageCheck, ShieldAlert, ShieldCheck, Trash2, Unlink } from 'lucide-react';
+import { Archive, ArrowLeft, ArrowUpRight, ClipboardCheck, Clock3, Download, FileText, Files, FolderKanban, FolderPlus, GitBranch, GitCompareArrows, Link2, LoaderCircle, LockKeyhole, PackageCheck, ShieldAlert, ShieldCheck, Trash2, Unlink } from 'lucide-react';
 import CaseBatchWorkspace from '../components/CaseBatchWorkspace';
 import CaseComparisonPanel from '../components/CaseComparisonPanel';
 import CaseEvidenceGraphPanel from '../components/CaseEvidenceGraphPanel';
 import CasePackageExportPanel from '../components/CasePackageExportPanel';
+import CaseReviewWorkspace from '../components/CaseReviewWorkspace';
 import CaseTimelinePanel from '../components/CaseTimelinePanel';
 import {
   applyCaseRetentionHold,
@@ -337,6 +338,7 @@ export default function CasesView({ onOpenInvestigation, user }) {
         <div className="case-workspace-tabs" role="tablist" aria-label="Case intelligence workspace tabs">
           {[
             { id: 'overview', label: 'Overview & evidence', icon: FolderKanban },
+            { id: 'review', label: 'Review & notes', icon: ClipboardCheck },
             { id: 'batch', label: 'Batch intake', icon: Files },
             { id: 'graph', label: 'Evidence graph', icon: GitBranch },
             { id: 'timeline', label: 'Forensic timeline', icon: Clock3 },
@@ -355,6 +357,17 @@ export default function CasesView({ onOpenInvestigation, user }) {
             </button>
           ))}
         </div>
+
+        {workspaceTab === 'review' && (
+          <CaseReviewWorkspace
+            caseId={caseId}
+            caseStatus={activeCase.status}
+            investigations={activeCase.investigations || []}
+            onOpenInvestigation={onOpenInvestigation}
+            onNavigateTab={setWorkspaceTab}
+            onCaseUpdated={() => refreshActiveCase(caseId)}
+          />
+        )}
 
         {workspaceTab === 'batch' && (
           <CaseBatchWorkspace

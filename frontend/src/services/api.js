@@ -383,6 +383,65 @@ export async function downloadCaseReport(caseId, caseTitle = '') {
   };
 }
 
+// --- Stage 10.0: Investigator Review Workflow, Notes & Derived Tasks ---
+
+export async function getCaseReviewWorkspace(caseId) {
+  return (await api.get(`/cases/${encodeURIComponent(caseId)}/review`)).data;
+}
+
+export async function updateCaseReviewStatus(caseId, { reviewStatus, expectedVersion = null, summary = null }) {
+  const payload = { review_status: reviewStatus };
+  if (expectedVersion !== null && expectedVersion !== undefined) {
+    payload.expected_version = expectedVersion;
+  }
+  if (summary && summary.trim()) {
+    payload.summary = summary.trim();
+  }
+  return (await api.patch(`/cases/${encodeURIComponent(caseId)}/review`, payload)).data;
+}
+
+export async function listCaseNotes(caseId, { limit = 25, cursor = null, investigationId = null, category = null } = {}) {
+  const params = { limit };
+  if (cursor) params.cursor = cursor;
+  if (investigationId) params.investigation_id = investigationId;
+  if (category) params.category = category;
+  const response = await api.get(`/cases/${encodeURIComponent(caseId)}/notes`, { params });
+  return {
+    items: Array.isArray(response.data) ? response.data : [],
+    nextCursor: response.headers?.['x-next-cursor'] || null,
+  };
+}
+
+export async function createCaseNote(caseId, { content, category = 'observation', investigationId = null }) {
+  const payload = { content, category };
+  if (investigationId) payload.investigation_id = investigationId;
+  return (await api.post(`/cases/${encodeURIComponent(caseId)}/notes`, payload)).data;
+}
+
+export async function updateCaseNote(caseId, noteId, { content = null, category = null }) {
+  const payload = {};
+  if (content !== null) payload.content = content;
+  if (category !== null) payload.category = category;
+  return (await api.patch(`/cases/${encodeURIComponent(caseId)}/notes/${encodeURIComponent(noteId)}`, payload)).data;
+}
+
+export async function deleteCaseNote(caseId, noteId) {
+  return (await api.delete(`/cases/${encodeURIComponent(caseId)}/notes/${encodeURIComponent(noteId)}`)).data;
+}
+
+export async function updateCaseReviewTask(caseId, taskKey, { status, resolutionNote = null }) {
+  const payload = { status };
+  if (resolutionNote && resolutionNote.trim()) {
+    payload.resolution_note = resolutionNote.trim();
+  }
+  return (
+    await api.post(
+      `/cases/${encodeURIComponent(caseId)}/review/tasks/${encodeURIComponent(taskKey)}`,
+      payload,
+    )
+  ).data;
+}
+
 // --- Stage 8.4: Case-Level Forensic Timeline ---
 
 export async function getCaseTimeline(caseId, { authority = null } = {}) {

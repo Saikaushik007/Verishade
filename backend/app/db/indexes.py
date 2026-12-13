@@ -200,7 +200,28 @@ async def ensure_security_indexes(db: Any) -> bool:
                 name="ttl_worker_heartbeats_expires_at",
             )
 
-        logger.info("MongoDB Phase 5 + Stage 6.3B + Stage 6.3C indexes verified.")
+        # Stage 10.0 additive investigator notes and review task decision indexes
+        case_notes = getattr(db, "case_notes", None)
+        if case_notes is not None and callable(getattr(case_notes, "create_index", None)):
+            await case_notes.create_index(
+                [("owner_id", ASCENDING), ("case_id", ASCENDING), ("created_at", DESCENDING), ("_id", DESCENDING)],
+                name="ix_case_notes_owner_case_created_id",
+            )
+            await case_notes.create_index(
+                [("owner_id", ASCENDING), ("case_id", ASCENDING), ("investigation_id", ASCENDING)],
+                name="ix_case_notes_owner_case_investigation",
+                partialFilterExpression={"investigation_id": {"$type": "string"}},
+            )
+
+        case_review_tasks = getattr(db, "case_review_tasks", None)
+        if case_review_tasks is not None and callable(getattr(case_review_tasks, "create_index", None)):
+            await case_review_tasks.create_index(
+                [("owner_id", ASCENDING), ("case_id", ASCENDING), ("task_key", ASCENDING)],
+                unique=True,
+                name="uq_case_review_tasks_owner_case_key",
+            )
+
+        logger.info("MongoDB Phase 5 + Stage 6.3B + Stage 6.3C + Stage 10.0 indexes verified.")
         return True
     except Exception as exc:
         logger.warning("Could not ensure MongoDB indexes at startup (%s).", type(exc).__name__)

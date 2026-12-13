@@ -72,6 +72,27 @@ Review task decisions (`case_review_tasks`) use atomic single-document MongoDB u
   - Additive indexes on `case_collaborators`: `uq_case_collaborators_case_user`, `ix_case_collaborators_user_status_case`, `ix_case_collaborators_owner_case_status`.
   - All collaboration and assignment writes are single-document atomic operations with fail-closed audit logging (`require_acknowledged=True`) and compensating rollback on audit failure; no multi-document transactions are required.
 
+## Stage 10.3 Collaborator Intelligence Access & Case-Scoped Authorization
+
+Stage 10.3 extends read-only forensic intelligence access to authorized case collaborators (`case_viewer` and `case_investigator`) while strictly retaining owner-only boundaries for administrative and export operations.
+
+| Capability / Endpoint | `case_owner` | `case_investigator` | `case_viewer` | Unauthorized / Revoked |
+|---|---|---|---|---|
+| Case overview & review workspace (`GET /cases/{id}`, `GET /cases/{id}/review`, `GET /cases/{id}/notes`) | Allow | Allow | Allow (read-only) | `404` |
+| Review mutations, own notes, assigned/unassigned task decisions | Allow | Allow | `403` | `404` |
+| **Evidence Graph** (`GET /api/v1/cases/{case_id}/graph`) | Allow | Allow | Allow | `404` |
+| **Forensic Timeline** (`GET /api/v1/cases/{case_id}/timeline`) | Allow | Allow | Allow | `404` |
+| **Pairwise Evidence Comparison** (`POST /api/v1/cases/{case_id}/compare`) | Allow | Allow | Allow | `404` |
+| **Case Forensic Dossier PDF** (`GET /api/v1/cases/{case_id}/report`) | Allow | Allow | Allow (audited) | `404` |
+| Portable Evidence Package Export & Signing (`POST /cases/{id}/export-package`) | Allow | Denied (`404`) | Denied (`404`) | `404` |
+| Batch Intake & Administration (`GET /cases/{id}/batches`, `/jobs/batch`) | Allow | Denied (`404`) | Denied (`404`) | `404` |
+| Collaborator Management, Task Assignment, Case Admin, Retention Holds | Allow | `403` | `403` | `404` |
+
+- **Cross-case comparison protection:** `POST /api/v1/cases/{case_id}/compare` verifies that both `left_investigation_id` and `right_investigation_id` belong to the authorized `case_id` and its `owner_id`; mixed-case or unrelated identifiers fail with `404` and an audited `case.comparison_denied` event.
+- **Revocation & archival:** Revoking a collaborator immediately blocks all intelligence endpoints (`404`) on active sessions. Archived cases return `400` across graph, timeline, comparison, and dossier endpoints.
+- **Audit trail:** Pairwise comparisons (`case.compare_evidence`) and fail-closed dossier downloads (`case.download_report`, `require_acknowledged=True`) record `actor`, `target_user_id` (case owner), and `actor_case_role`.
+- **Known limitations:** Individual standalone investigation endpoints (`/api/v1/scan/{id}`), portable package export/signing, and batch administration remain owner-only. Access to case intelligence does **not** establish media authenticity, authorship, or legal chain of custody.
+
 ## Scientific Limitations
 
 - Machine-generated signals and derived tasks are investigative aids, not investigator conclusions.

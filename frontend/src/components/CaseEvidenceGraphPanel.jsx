@@ -43,7 +43,12 @@ export default function CaseEvidenceGraphPanel({ caseId, caseStatus, onOpenInves
       setSelectedNodeId(null);
       setSelectedEdgeId(null);
     } catch (err) {
-      setError(formatApiError(err, 'Could not derive case evidence graph.'));
+      setGraph(null);
+      if (err?.response?.status === 404) {
+        setError('Access to this case is no longer available. Your collaborator permission may have been revoked or the case was removed.');
+      } else {
+        setError(formatApiError(err, 'Could not derive case evidence graph.'));
+      }
     } finally {
       setLoading(false);
     }

@@ -27,6 +27,7 @@ from app.core.logging_config import configure_logging
 from app.db.mongodb import mongodb
 from app.db.redis import redis_client
 from app.services.batch_service import reconcile_stale_committing_batches
+from app.services.case_collaboration import reconcile_pending_revocation_cleanups
 from app.services.job_service import reconcile_expired_quota_reservations_sweep
 from app.services.worker_service import (
     check_worker_instance_health,
@@ -195,6 +196,34 @@ class ForensicWorkerRunner:
                     "error_type": type(exc).__name__,
                 },
             )
+
+        if getattr(self.db, "case_collaborators", None) is not None:
+            try:
+                rev_res = await reconcile_pending_revocation_cleanups(
+                    self.db,
+                    now=now,
+                    worker_id=self.worker_id,
+                )
+                result.update(rev_res)
+                if rev_res.get("revocations_checked", 0) > 0:
+                    logger.info(
+                        "Periodic worker reconciled pending collaborator revocation cleanups",
+                        extra={
+                            "event": "worker.revocation_reconcile",
+                            "worker_id": self.worker_id,
+                            **rev_res,
+                        },
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Periodic collaborator-revocation reconciler encountered error (%s)",
+                    type(exc).__name__,
+                    extra={
+                        "event": "worker.revocation_reconcile_error",
+                        "worker_id": self.worker_id,
+                        "error_type": type(exc).__name__,
+                    },
+                )
         return result
 
     async def poll_and_dispatch_once(self) -> int:

@@ -118,6 +118,18 @@ Stage 10.5 completes read-only case-scoped collaborator access across the second
 - **Similarity side-channel isolation:** For collaborators (and whenever `?case_id` is supplied), stored `similarity_matches` are filtered in a single batched query against `db.analyses` (`owner_id`, `case_id`) on both `/scan/{id}/similarity` and `/scan/{id}` so cross-case and standalone owner scans are never disclosed.
 - **Offline C2PA provenance boundaries:** All provenance endpoints operate strictly on persisted offline C2PA data and preserve existing forensic limitations; external web discovery (`/api/v1/discovery/*`) remains strictly owner-only.
 
+## Stage 10.6 Collaboration Transaction Safety & Durable Revocation Reconciliation
+
+Stage 10.6 hardens concurrent task mutations and collaborator revocation cleanup for standalone MongoDB deployments (without requiring multi-document transactions):
+
+- **Atomic Pre-Image Capture & Write-Token Rollback (`case_review.py`):**
+  - `update_case_review_task` and `assign_case_review_task` execute a single atomic `find_one_and_update(..., upsert=True, return_document=ReturnDocument.BEFORE)` (with a bounded `DuplicateKeyError` non-upsert retry) while incrementing `revision` and stamping a unique UUID `write_token`.
+  - Compensating rollbacks (on audit failure or concurrent reassignment/revocation) filter strictly by `{owner_id, case_id, task_key, write_token}` so a newer concurrent write — even within the same BSON millisecond — is never clobbered, and newly added fields are `$unset` when restoring legacy documents.
+- **Durable Revocation Cleanup & Worker Reconciliation (`case_collaboration.py`, `worker.py`, `indexes.py`):**
+  - `revoke_case_collaborator` atomically sets `status="revoked"` and `cleanup_status="pending"` on `case_collaborators`; authorization is revoked immediately (`404`) regardless of cleanup progress.
+  - Immediate task unassignment runs right after the acknowledged `case.collaborator_revoke` audit event; if interrupted by a process crash or transient DB error, `ForensicWorkerRunner.run_periodic_batch_reconciliation` sweeps pending revocations via `reconcile_pending_revocation_cleanups` using partial index `ix_case_collaborators_pending_cleanup` and task assignee index `ix_case_review_tasks_owner_case_assignee`.
+  - Retries are bounded (`MAX_REVOCATION_CLEANUP_ATTEMPTS = 10`) with sanitized error recording (`cleanup_last_error`), transitioning to `cleanup_status="failed_exhausted"` with an audited `case.collaborator_revoke_cleanup_exhausted` event on exhaustion.
+
 ## Scientific Limitations
 
 - Machine-generated signals and derived tasks are investigative aids, not investigator conclusions.

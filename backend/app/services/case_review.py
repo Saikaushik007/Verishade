@@ -26,6 +26,7 @@ from typing import Any
 import uuid
 
 from fastapi import HTTPException, Request
+from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from app.core.security import utc_now
@@ -1103,6 +1104,97 @@ async def delete_case_note(
     return {"status": "deleted", "note_id": clean_note_id, "case_id": clean_case_id}
 
 
+def _build_task_rollback_ops(
+    pre_image: dict[str, Any],
+    written_fields: set[str],
+) -> dict[str, Any]:
+    """Restore exact pre-image document shape, unsetting any fields newly introduced by the failed write."""
+    restore_set = {k: v for k, v in pre_image.items() if k != "_id"}
+    unset_keys = {k: "" for k in written_fields if k != "_id" and k not in pre_image}
+    ops: dict[str, Any] = {}
+    if restore_set:
+        ops["$set"] = restore_set
+    if unset_keys:
+        ops["$unset"] = unset_keys
+    return ops
+
+
+async def _atomic_upsert_review_task(
+    db: Any,
+    *,
+    query: dict[str, Any],
+    update_doc: dict[str, Any],
+    set_on_insert: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Atomically upsert a review task and return its exact pre-mutation snapshot (None if newly inserted).
+
+    Handles a concurrent first-time unique-index `DuplicateKeyError` race with a single bounded
+    non-upsert `find_one_and_update(..., ReturnDocument.BEFORE)` so pre-image capture stays atomic.
+    """
+    upsert_ops: dict[str, Any] = {
+        "$set": update_doc,
+        "$inc": {"revision": 1},
+        "$setOnInsert": set_on_insert,
+    }
+    try:
+        return await db.case_review_tasks.find_one_and_update(
+            query,
+            upsert_ops,
+            upsert=True,
+            return_document=ReturnDocument.BEFORE,
+        )
+    except DuplicateKeyError:
+        return await db.case_review_tasks.find_one_and_update(
+            query,
+            {"$set": update_doc, "$inc": {"revision": 1}},
+            upsert=False,
+            return_document=ReturnDocument.BEFORE,
+        )
+
+
+async def _rollback_review_task_write(
+    db: Any,
+    *,
+    query: dict[str, Any],
+    write_token: str,
+    pre_image: dict[str, Any] | None,
+    written_fields: set[str],
+    case_id: str,
+    task_key: str,
+    operation: str,
+) -> None:
+    """Compensating rollback guarded by exact `write_token` so a newer concurrent write is never clobbered."""
+    guarded_query = {**query, "write_token": write_token}
+    try:
+        if pre_image is None:
+            rb_res = await db.case_review_tasks.delete_one(guarded_query)
+            if rb_res is not None and getattr(rb_res, "deleted_count", 1) == 0:
+                logger.warning(
+                    "Skipped review-task insert rollback due to newer concurrent update (op=%s, case_id=%s, task_key=%s)",
+                    operation,
+                    case_id,
+                    task_key,
+                )
+        else:
+            rollback_ops = _build_task_rollback_ops(pre_image, written_fields)
+            rb_res = await db.case_review_tasks.update_one(guarded_query, rollback_ops)
+            if rb_res is not None and getattr(rb_res, "matched_count", 1) == 0:
+                logger.warning(
+                    "Skipped review-task update rollback due to newer concurrent update (op=%s, case_id=%s, task_key=%s)",
+                    operation,
+                    case_id,
+                    task_key,
+                )
+    except Exception as rb_exc:
+        logger.error(
+            "Failed compensating rollback for review task (op=%s, case_id=%s, task_key=%s, error=%s)",
+            operation,
+            case_id,
+            task_key,
+            type(rb_exc).__name__,
+        )
+
+
 async def update_case_review_task(
     db: Any,
     case_id: str,
@@ -1134,35 +1226,33 @@ async def update_case_review_task(
     )
 
     now = utc_now()
+    write_token = str(uuid.uuid4())
     query = {"owner_id": case_owner_id, "case_id": clean_case_id, "task_key": clean_task_key}
 
-    was_inserted = False
-    existing: dict[str, Any] | None = None
-    try:
-        existing = await db.case_review_tasks.find_one(query)
-    except DB_EXCEPTIONS as exc:
-        raise_db_unavailable(exc)
-
-    if (
-        not access.is_owner
-        and existing is not None
-        and existing.get("assigned_to_id")
-        and existing.get("assigned_to_id") != user.id
-    ):
-        await record_audit_event(
-            action="case.permission_denied",
-            resource_type="case_review_task",
-            resource_id=f"{clean_case_id}:{clean_task_key}"[:120],
-            actor=user,
-            target_user_id=str(existing.get("assigned_to_id")),
-            outcome="denied",
-            request=request,
-            details={"attempted_action": "update_review_task", "case_id": clean_case_id},
-        )
-        raise HTTPException(
-            status_code=403,
-            detail="This review task is assigned to another investigator.",
-        )
+    if not access.is_owner:
+        try:
+            current_doc = await db.case_review_tasks.find_one(query)
+        except DB_EXCEPTIONS as exc:
+            raise_db_unavailable(exc)
+        if (
+            current_doc is not None
+            and current_doc.get("assigned_to_id")
+            and current_doc.get("assigned_to_id") != user.id
+        ):
+            await record_audit_event(
+                action="case.permission_denied",
+                resource_type="case_review_task",
+                resource_id=f"{clean_case_id}:{clean_task_key}"[:120],
+                actor=user,
+                target_user_id=str(current_doc.get("assigned_to_id")),
+                outcome="denied",
+                request=request,
+                details={"attempted_action": "update_review_task", "case_id": clean_case_id},
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="This review task is assigned to another investigator.",
+            )
 
     update_doc: dict[str, Any] = {
         "owner_id": case_owner_id,
@@ -1173,6 +1263,7 @@ async def update_case_review_task(
         "updated_at": now,
         "updated_by_id": user.id,
         "updated_by_email": user.email,
+        "write_token": write_token,
     }
     if payload.status == "completed":
         update_doc["completed_at"] = now
@@ -1183,37 +1274,44 @@ async def update_case_review_task(
         update_doc["completed_by_id"] = None
         update_doc["completed_by_email"] = None
 
-    upsert_ops = {
-        "$set": update_doc,
-        "$setOnInsert": {
-            "_id": str(uuid.uuid4()),
-            "created_at": now,
-            "assignment_status": "unassigned",
-        },
+    set_on_insert = {
+        "_id": str(uuid.uuid4()),
+        "created_at": now,
+        "assignment_status": "unassigned",
     }
+    written_fields = set(update_doc.keys()) | {"revision"}
 
     try:
-        try:
-            res = await db.case_review_tasks.update_one(query, upsert_ops, upsert=True)
-            was_inserted = getattr(res, "upserted_id", None) is not None
-        except DuplicateKeyError:
-            # Concurrent first-time upsert lost the unique-index insert race; document now exists.
-            # Re-read the winning snapshot and apply a single bounded non-upsert update.
-            existing = await db.case_review_tasks.find_one(query)
-            if (
-                not access.is_owner
-                and existing is not None
-                and existing.get("assigned_to_id")
-                and existing.get("assigned_to_id") != user.id
-            ):
-                raise HTTPException(
-                    status_code=403,
-                    detail="This review task is assigned to another investigator.",
-                )
-            await db.case_review_tasks.update_one(query, {"$set": update_doc}, upsert=False)
-            was_inserted = False
+        pre_image = await _atomic_upsert_review_task(
+            db,
+            query=query,
+            update_doc=update_doc,
+            set_on_insert=set_on_insert,
+        )
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
+
+    # Guard against concurrent reassignment to another investigator between pre-check and atomic write.
+    if (
+        not access.is_owner
+        and pre_image is not None
+        and pre_image.get("assigned_to_id")
+        and pre_image.get("assigned_to_id") != user.id
+    ):
+        await _rollback_review_task_write(
+            db,
+            query=query,
+            write_token=write_token,
+            pre_image=pre_image,
+            written_fields=written_fields,
+            case_id=clean_case_id,
+            task_key=clean_task_key,
+            operation="decision_reassigned_race",
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="This review task is assigned to another investigator.",
+        )
 
     try:
         await record_audit_event(
@@ -1233,33 +1331,16 @@ async def update_case_review_task(
             require_acknowledged=True,
         )
     except Exception:
-        # Guard compensating rollback with our exact `updated_at` so a newer concurrent decision is never clobbered.
-        guarded_query = {**query, "updated_at": now}
-        try:
-            if was_inserted and existing is None:
-                rb_res = await db.case_review_tasks.delete_one(guarded_query)
-                if rb_res is not None and getattr(rb_res, "deleted_count", 1) == 0:
-                    logger.warning(
-                        "Skipped review-task insert rollback due to newer concurrent update (case_id=%s, task_key=%s)",
-                        clean_case_id,
-                        clean_task_key,
-                    )
-            elif existing is not None:
-                restore_fields = {k: v for k, v in existing.items() if k != "_id"}
-                rb_res = await db.case_review_tasks.update_one(guarded_query, {"$set": restore_fields})
-                if rb_res is not None and getattr(rb_res, "matched_count", 1) == 0:
-                    logger.warning(
-                        "Skipped review-task update rollback due to newer concurrent update (case_id=%s, task_key=%s)",
-                        clean_case_id,
-                        clean_task_key,
-                    )
-        except Exception as rb_exc:
-            logger.error(
-                "Failed compensating rollback for review task decision (case_id=%s, task_key=%s, error=%s)",
-                clean_case_id,
-                clean_task_key,
-                type(rb_exc).__name__,
-            )
+        await _rollback_review_task_write(
+            db,
+            query=query,
+            write_token=write_token,
+            pre_image=pre_image,
+            written_fields=written_fields,
+            case_id=clean_case_id,
+            task_key=clean_task_key,
+            operation="decision_audit_failure",
+        )
         raise
 
     return {
@@ -1283,7 +1364,7 @@ async def assign_case_review_task(
     user: UserPublic,
     request: Request,
 ) -> ReviewTaskAssignmentResponse:
-    """Assign, reassign, or unassign a derived review task (owner-only, race-safe, audit-backed)."""
+    """Assign, reassign, or unassign a derived review task (owner-only, atomic BEFORE pre-image, write-token rollback)."""
     access = await authorize_case_access(
         db,
         case_id,
@@ -1330,6 +1411,7 @@ async def assign_case_review_task(
             assignee_name = user.full_name
 
     now = utc_now()
+    write_token = str(uuid.uuid4())
     query = {"owner_id": case_owner_id, "case_id": clean_case_id, "task_key": clean_task_key}
     assignment_status = "assigned" if clean_assignee_id else "unassigned"
     update_doc: dict[str, Any] = {
@@ -1346,48 +1428,27 @@ async def assign_case_review_task(
         "updated_at": now,
         "updated_by_id": user.id,
         "updated_by_email": user.email,
+        "write_token": write_token,
     }
-    upsert_ops = {
-        "$set": update_doc,
-        "$setOnInsert": {
-            "_id": str(uuid.uuid4()),
-            "created_at": now,
-            "status": "open",
-            "resolution_note": None,
-        },
+    set_on_insert = {
+        "_id": str(uuid.uuid4()),
+        "created_at": now,
+        "status": "open",
+        "resolution_note": None,
     }
+    written_fields = set(update_doc.keys()) | {"revision"}
 
-    was_inserted = False
-    existing: dict[str, Any] | None = None
     try:
-        existing = await db.case_review_tasks.find_one(query)
-        try:
-            res = await db.case_review_tasks.update_one(query, upsert_ops, upsert=True)
-            was_inserted = getattr(res, "upserted_id", None) is not None
-        except DuplicateKeyError:
-            existing = await db.case_review_tasks.find_one(query)
-            await db.case_review_tasks.update_one(query, {"$set": update_doc}, upsert=False)
-            was_inserted = False
+        pre_image = await _atomic_upsert_review_task(
+            db,
+            query=query,
+            update_doc=update_doc,
+            set_on_insert=set_on_insert,
+        )
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
 
-    async def _rollback_assignment() -> None:
-        guarded_query = {**query, "updated_at": now}
-        try:
-            if was_inserted and existing is None:
-                await db.case_review_tasks.delete_one(guarded_query)
-            elif existing is not None:
-                restore_fields = {k: v for k, v in existing.items() if k != "_id"}
-                await db.case_review_tasks.update_one(guarded_query, {"$set": restore_fields})
-        except Exception as rb_exc:
-            logger.error(
-                "Failed compensating rollback for review task assignment (case_id=%s, task_key=%s, error=%s)",
-                clean_case_id,
-                clean_task_key,
-                type(rb_exc).__name__,
-            )
-
-    # Concurrent revocation guard: re-verify non-owner assignee is still active after the write.
+    # Concurrent revocation guard: re-verify non-owner assignee is still active after the atomic write.
     if clean_assignee_id and clean_assignee_id != case_owner_id:
         still_active, _, _ = await is_authorized_case_member(
             db,
@@ -1396,7 +1457,16 @@ async def assign_case_review_task(
             target_user_id=clean_assignee_id,
         )
         if not still_active:
-            await _rollback_assignment()
+            await _rollback_review_task_write(
+                db,
+                query=query,
+                write_token=write_token,
+                pre_image=pre_image,
+                written_fields=written_fields,
+                case_id=clean_case_id,
+                task_key=clean_task_key,
+                operation="assignment_concurrent_revocation",
+            )
             raise HTTPException(
                 status_code=409,
                 detail="Collaborator access was revoked concurrently; task assignment aborted.",
@@ -1420,7 +1490,16 @@ async def assign_case_review_task(
             require_acknowledged=True,
         )
     except Exception:
-        await _rollback_assignment()
+        await _rollback_review_task_write(
+            db,
+            query=query,
+            write_token=write_token,
+            pre_image=pre_image,
+            written_fields=written_fields,
+            case_id=clean_case_id,
+            task_key=clean_task_key,
+            operation="assignment_audit_failure",
+        )
         raise
 
     return ReviewTaskAssignmentResponse(

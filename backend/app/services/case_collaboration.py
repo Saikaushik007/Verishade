@@ -45,6 +45,8 @@ from app.services.evidence_graph import ACTIVE_GRAPH_CASE_STATUSES, validate_cas
 logger = logging.getLogger(__name__)
 
 MAX_COLLABORATORS_PER_CASE = 50
+MAX_REVOCATION_CLEANUP_ATTEMPTS = 10
+DEFAULT_REVOCATION_RECONCILE_BATCH_LIMIT = 25
 _USER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$")
 
 _ROLE_RANK: dict[CaseAccessRole, int] = {
@@ -393,6 +395,10 @@ async def grant_case_collaborator(
         "revoked_at": None,
         "revoked_by_id": None,
         "revoked_by_email": None,
+        "cleanup_status": None,
+        "cleanup_attempts": 0,
+        "cleanup_last_error": None,
+        "cleanup_completed_at": None,
     }
     upsert_ops = {
         "$set": update_doc,
@@ -581,19 +587,19 @@ async def revoke_case_collaborator(
 
     now = utc_now()
     prev_snapshot = copy.deepcopy(existing)
+    revoked_fields: dict[str, Any] = {
+        "status": "revoked",
+        "updated_at": now,
+        "revoked_at": now,
+        "revoked_by_id": user.id,
+        "revoked_by_email": user.email,
+        "cleanup_status": "pending",
+        "cleanup_attempts": 0,
+        "cleanup_last_error": None,
+        "cleanup_completed_at": None,
+    }
     try:
-        res = await collab_col.update_one(
-            query,
-            {
-                "$set": {
-                    "status": "revoked",
-                    "updated_at": now,
-                    "revoked_at": now,
-                    "revoked_by_id": user.id,
-                    "revoked_by_email": user.email,
-                }
-            },
-        )
+        res = await collab_col.update_one(query, {"$set": revoked_fields})
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
 
@@ -617,9 +623,13 @@ async def revoke_case_collaborator(
     except Exception:
         try:
             restore = {k: v for k, v in prev_snapshot.items() if k != "_id"}
+            unset_new = {k: "" for k in revoked_fields if k not in prev_snapshot}
+            rb_ops: dict[str, Any] = {"$set": restore}
+            if unset_new:
+                rb_ops["$unset"] = unset_new
             await collab_col.update_one(
                 {"case_id": access.case_id, "user_id": clean_target_id, "updated_at": now},
-                {"$set": restore},
+                rb_ops,
             )
         except Exception as rb_exc:
             logger.error(
@@ -630,17 +640,64 @@ async def revoke_case_collaborator(
             )
         raise
 
-    # Best-effort cleanup of any tasks currently assigned to the revoked collaborator so
-    # revoked users never remain active assignees on open or persisted review tasks.
+    revoked_doc = {**existing, **revoked_fields}
+    cleanup_res = await reconcile_revoked_collaborator_cleanup(
+        db,
+        revoked_doc,
+        now=now,
+        actor=user,
+        request=request,
+    )
+
+    return {
+        "status": "revoked",
+        "case_id": access.case_id,
+        "user_id": clean_target_id,
+        "unassigned_tasks": cleanup_res["unassigned_tasks"],
+        "cleanup_status": cleanup_res["cleanup_status"],
+    }
+
+
+async def reconcile_revoked_collaborator_cleanup(
+    db: Any,
+    collab_doc: dict[str, Any],
+    *,
+    now: Any | None = None,
+    worker_id: str | None = None,
+    actor: UserPublic | None = None,
+    request: Request | None = None,
+) -> dict[str, Any]:
+    """Idempotently unassign tasks for a revoked collaborator and persist durable cleanup state."""
+    ts = now or utc_now()
+    case_id = str(collab_doc.get("case_id") or "")
+    owner_id = str(collab_doc.get("owner_id") or "")
+    user_id = str(collab_doc.get("user_id") or "")
+    collab_col = getattr(db, "case_collaborators", None)
     tasks_col = getattr(db, "case_review_tasks", None)
-    unassigned_count = 0
-    if tasks_col is not None and callable(getattr(tasks_col, "update_many", None)):
-        try:
+
+    if collab_doc.get("status") != "revoked" or collab_doc.get("cleanup_status") != "pending":
+        return {"cleanup_status": str(collab_doc.get("cleanup_status") or "completed"), "unassigned_tasks": 0}
+    if not case_id or not owner_id or not user_id:
+        return {"cleanup_status": "skipped", "unassigned_tasks": 0}
+
+    prior_attempts = int(collab_doc.get("cleanup_attempts") or 0)
+    next_attempts = prior_attempts + 1
+    pending_filter = {
+        "case_id": case_id,
+        "owner_id": owner_id,
+        "user_id": user_id,
+        "status": "revoked",
+        "cleanup_status": "pending",
+    }
+
+    try:
+        unassigned_count = 0
+        if tasks_col is not None and callable(getattr(tasks_col, "update_many", None)):
             unassign_res = await tasks_col.update_many(
                 {
-                    "owner_id": access.owner_id,
-                    "case_id": access.case_id,
-                    "assigned_to_id": clean_target_id,
+                    "owner_id": owner_id,
+                    "case_id": case_id,
+                    "assigned_to_id": user_id,
                 },
                 {
                     "$set": {
@@ -651,22 +708,137 @@ async def revoke_case_collaborator(
                         "assigned_by_email": None,
                         "assigned_at": None,
                         "assignment_status": "unassigned",
-                        "updated_at": now,
-                    }
+                        "updated_at": ts,
+                        "write_token": str(uuid.uuid4()),
+                    },
+                    "$inc": {"revision": 1},
                 },
             )
             unassigned_count = int(getattr(unassign_res, "modified_count", 0) or 0)
-        except Exception as exc:
-            logger.warning(
-                "Could not clear task assignments for revoked collaborator (case_id=%s, user_id=%s, error=%s)",
-                access.case_id,
-                clean_target_id,
-                type(exc).__name__,
-            )
 
-    return {
-        "status": "revoked",
-        "case_id": access.case_id,
-        "user_id": clean_target_id,
-        "unassigned_tasks": unassigned_count,
+        if collab_col is not None:
+            await collab_col.update_one(
+                pending_filter,
+                {
+                    "$set": {
+                        "cleanup_status": "completed",
+                        "cleanup_completed_at": ts,
+                        "cleanup_last_error": None,
+                        "updated_at": ts,
+                    },
+                    "$inc": {"cleanup_attempts": 1},
+                },
+            )
+    except Exception as exc:
+        err_name = type(exc).__name__
+        exhausted = next_attempts >= MAX_REVOCATION_CLEANUP_ATTEMPTS
+        next_status = "failed_exhausted" if exhausted else "pending"
+        if collab_col is not None:
+            try:
+                await collab_col.update_one(
+                    pending_filter,
+                    {
+                        "$set": {
+                            "cleanup_status": next_status,
+                            "cleanup_last_error": err_name,
+                            "updated_at": ts,
+                        },
+                        "$inc": {"cleanup_attempts": 1},
+                    },
+                )
+            except Exception:
+                pass
+        logger.warning(
+            "Revoked collaborator task cleanup failed (case_id=%s, user_id=%s, attempt=%d, status=%s, error=%s)",
+            case_id,
+            user_id,
+            next_attempts,
+            next_status,
+            err_name,
+        )
+        if exhausted:
+            try:
+                await record_audit_event(
+                    action="case.collaborator_revoke_cleanup_exhausted",
+                    resource_type="case",
+                    resource_id=case_id,
+                    actor=actor,
+                    target_user_id=user_id,
+                    outcome="failure",
+                    request=request,
+                    details={
+                        "attempts": next_attempts,
+                        "error_type": err_name,
+                        "worker_id": worker_id,
+                    },
+                )
+            except Exception:
+                pass
+        return {"cleanup_status": next_status, "unassigned_tasks": 0}
+
+    if unassigned_count > 0 or worker_id is not None:
+        try:
+            await record_audit_event(
+                action="case.collaborator_revoke_cleanup",
+                resource_type="case",
+                resource_id=case_id,
+                actor=actor,
+                target_user_id=user_id,
+                request=request,
+                details={
+                    "unassigned_tasks": unassigned_count,
+                    "attempts": next_attempts,
+                    "worker_id": worker_id,
+                },
+            )
+        except Exception:
+            pass
+
+    return {"cleanup_status": "completed", "unassigned_tasks": unassigned_count}
+
+
+async def reconcile_pending_revocation_cleanups(
+    db: Any,
+    *,
+    limit: int = DEFAULT_REVOCATION_RECONCILE_BATCH_LIMIT,
+    now: Any | None = None,
+    worker_id: str | None = None,
+) -> dict[str, int]:
+    """Bounded, idempotent sweep reconciling pending revoked-collaborator task unassignments."""
+    summary = {
+        "revocations_checked": 0,
+        "revocations_completed": 0,
+        "revocation_tasks_unassigned": 0,
+        "revocations_retry_failed": 0,
+        "revocations_exhausted": 0,
     }
+    collab_col = getattr(db, "case_collaborators", None)
+    if collab_col is None:
+        return summary
+
+    bounded_limit = max(1, min(int(limit), 100))
+    try:
+        cursor = (
+            collab_col.find({"status": "revoked", "cleanup_status": "pending"})
+            .sort([("revoked_at", 1), ("_id", 1)])
+            .limit(bounded_limit)
+        )
+        pending_docs = await cursor.to_list(length=bounded_limit)
+    except DB_EXCEPTIONS as exc:
+        logger.warning("Could not query pending collaborator revocation cleanups (%s)", type(exc).__name__)
+        return summary
+
+    ts = now or utc_now()
+    for doc in pending_docs:
+        summary["revocations_checked"] += 1
+        res = await reconcile_revoked_collaborator_cleanup(db, doc, now=ts, worker_id=worker_id)
+        status = res.get("cleanup_status")
+        if status == "completed":
+            summary["revocations_completed"] += 1
+            summary["revocation_tasks_unassigned"] += int(res.get("unassigned_tasks") or 0)
+        elif status == "failed_exhausted":
+            summary["revocations_exhausted"] += 1
+        else:
+            summary["revocations_retry_failed"] += 1
+
+    return summary

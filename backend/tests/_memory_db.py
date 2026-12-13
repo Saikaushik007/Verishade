@@ -569,6 +569,17 @@ class MemoryCollection:
                 return types.SimpleNamespace(acknowledged=True, deleted_count=1)
         return types.SimpleNamespace(acknowledged=True, deleted_count=0)
 
+    async def delete_many(self, query: dict[str, Any]) -> Any:
+        kept: list[dict[str, Any]] = []
+        deleted = 0
+        for item in self.records:
+            if _matches_query(item, query):
+                deleted += 1
+            else:
+                kept.append(item)
+        self.records = kept
+        return types.SimpleNamespace(acknowledged=True, deleted_count=deleted)
+
 
 class MemoryDatabase:
     def __init__(self, online: bool = True) -> None:
@@ -584,6 +595,8 @@ class MemoryDatabase:
         self.worker_heartbeats = MemoryCollection()
         self.user_job_quotas = MemoryCollection()
         self.staging_cleanup_pending = MemoryCollection()
+        self.case_notes = MemoryCollection()
+        self.case_review_tasks = MemoryCollection()
 
     async def command(self, name: str) -> dict[str, float]:
         from pymongo.errors import ConnectionFailure

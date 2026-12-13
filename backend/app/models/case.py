@@ -8,6 +8,16 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 CaseStatus = Literal["open", "in_review", "closed", "archived"]
+ReviewStatus = Literal["not_started", "in_progress", "awaiting_review", "reviewed", "completed"]
+
+
+class CaseReviewState(BaseModel):
+    status: ReviewStatus = "not_started"
+    version: int = 0
+    updated_at: datetime | None = None
+    updated_by_id: str | None = None
+    updated_by_email: str | None = None
+    summary: str | None = None
 
 
 class CaseCreateRequest(BaseModel):
@@ -67,6 +77,8 @@ class CaseSummary(BaseModel):
     title: str
     description: str | None = None
     status: CaseStatus = "open"
+    review_status: ReviewStatus = "not_started"
+    review_state: CaseReviewState | None = None
     retention_hold: CaseRetentionHold | None = None
     investigation_count: int = 0
     created_at: datetime

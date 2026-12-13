@@ -18,15 +18,34 @@ from app.models.timeline import CaseTimelineResponse, TimestampAuthority
 from app.models.case import (
     CaseCreateRequest,
     CaseDetail,
+    CaseReviewState,
     CaseSummary,
     CaseUpdateRequest,
     RetentionHoldRequest,
+)
+from app.models.review import (
+    CaseNoteCreateRequest,
+    CaseNoteItem,
+    CaseNoteUpdateRequest,
+    CaseReviewTransitionRequest,
+    CaseReviewWorkspaceResponse,
+    NoteCategory,
+    ReviewTaskDecisionRequest,
 )
 from app.models.security import UserPublic
 from app.routers.auth import get_current_user
 from app.services.audit_logger import record_audit_event
 from app.services.batch_service import list_case_batches
 from app.services.case_report import build_case_dossier_pdf
+from app.services.case_review import (
+    create_case_note,
+    delete_case_note,
+    get_case_review_workspace,
+    list_case_notes,
+    transition_case_review_status,
+    update_case_note,
+    update_case_review_task,
+)
 from app.services.case_timeline import build_case_timeline
 from app.services.evidence_comparison import compare_case_evidence_pair
 from app.services.evidence_graph import build_case_evidence_graph
@@ -143,6 +162,15 @@ async def create_case(
         "title": title,
         "description": description,
         "status": "open",
+        "review_status": "not_started",
+        "review_state": {
+            "status": "not_started",
+            "version": 0,
+            "updated_at": now,
+            "updated_by_id": user.id,
+            "updated_by_email": user.email,
+            "summary": None,
+        },
         "history": [initial_action],
         "created_at": now,
         "updated_at": now,
@@ -691,6 +719,10 @@ async def delete_case(
                 {"owner_id": user.id, "case_id": case_id},
                 {"$set": {"case_id": None}},
             )
+        for aux_name in ("case_notes", "case_review_tasks"):
+            aux_col = getattr(db, aux_name, None)
+            if aux_col is not None and callable(getattr(aux_col, "delete_many", None)):
+                await aux_col.delete_many({"owner_id": user.id, "case_id": case_id})
         del_res = await db.cases.delete_one({"_id": case_id, "owner_id": user.id})
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
@@ -802,3 +834,104 @@ async def download_case_dossier_report(
             "X-VeriShade-Report-SHA256": dossier.report_sha256,
         },
     )
+
+
+@router.get("/{case_id}/review", response_model=CaseReviewWorkspaceResponse)
+async def get_case_review(
+    case_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Return bounded investigative review progress, derived tasks, and recent notes for an owned case."""
+    db = await mongodb.require_db()
+    return await get_case_review_workspace(db, case_id, user=user, request=request)
+
+
+@router.patch("/{case_id}/review", response_model=CaseReviewState)
+async def patch_case_review_status(
+    case_id: str,
+    payload: CaseReviewTransitionRequest,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Transition an active owned case's investigative review status with optimistic concurrency."""
+    db = await mongodb.require_db()
+    return await transition_case_review_status(db, case_id, payload, user=user, request=request)
+
+
+@router.get("/{case_id}/notes", response_model=list[CaseNoteItem])
+async def get_case_notes(
+    case_id: str,
+    response: Response,
+    request: Request,
+    limit: int = 25,
+    cursor: str | None = None,
+    investigation_id: str | None = None,
+    category: NoteCategory | None = None,
+    user: UserPublic = Depends(get_current_user),
+):
+    """List bounded, keyset-paginated investigator notes for an owned case."""
+    db = await mongodb.require_db()
+    items, next_cursor = await list_case_notes(
+        db,
+        case_id,
+        user=user,
+        request=request,
+        limit=limit,
+        cursor=cursor,
+        investigation_id=investigation_id,
+        category=category,
+    )
+    if next_cursor:
+        set_next_cursor_header(response, next_cursor)
+    return items
+
+
+@router.post("/{case_id}/notes", response_model=CaseNoteItem, status_code=status.HTTP_201_CREATED)
+async def post_case_note(
+    case_id: str,
+    payload: CaseNoteCreateRequest,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Record a structured investigator note attached to an active owned case."""
+    db = await mongodb.require_db()
+    return await create_case_note(db, case_id, payload, user=user, request=request)
+
+
+@router.patch("/{case_id}/notes/{note_id}", response_model=CaseNoteItem)
+async def patch_case_note(
+    case_id: str,
+    note_id: str,
+    payload: CaseNoteUpdateRequest,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Update an investigator note's content or category on an active owned case."""
+    db = await mongodb.require_db()
+    return await update_case_note(db, case_id, note_id, payload, user=user, request=request)
+
+
+@router.delete("/{case_id}/notes/{note_id}")
+async def remove_case_note(
+    case_id: str,
+    note_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Delete an investigator note unless the case is archived or under an active retention hold."""
+    db = await mongodb.require_db()
+    return await delete_case_note(db, case_id, note_id, user=user, request=request)
+
+
+@router.post("/{case_id}/review/tasks/{task_key:path}")
+async def decide_case_review_task(
+    case_id: str,
+    task_key: str,
+    payload: ReviewTaskDecisionRequest,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Record an investigator decision (completed, dismissed, or reopened) for a derived review task."""
+    db = await mongodb.require_db()
+    return await update_case_review_task(db, case_id, task_key, payload, user=user, request=request)

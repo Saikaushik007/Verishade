@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import logging
 import time
+from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response
@@ -132,6 +133,51 @@ async def scan_file(
     return result
 
 
+async def _filter_case_scoped_similarity_matches(
+    db: Any,
+    raw_matches: Any,
+    *,
+    owner_id: str | None,
+    case_id: str | None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Filter stored similarity matches to investigations strictly belonging to (owner_id, case_id) in one query."""
+    if not isinstance(raw_matches, list) or not raw_matches or not owner_id or not case_id:
+        return []
+    bounded_limit = max(1, min(int(limit), 50))
+    candidate_ids: list[str] = []
+    seen: set[str] = set()
+    for item in raw_matches:
+        if not isinstance(item, dict):
+            continue
+        inv_id = item.get("investigation_id")
+        if isinstance(inv_id, str) and inv_id and inv_id not in seen:
+            seen.add(inv_id)
+            candidate_ids.append(inv_id)
+    if not candidate_ids:
+        return []
+
+    try:
+        rows = (
+            await db.analyses.find(
+                {"_id": {"$in": candidate_ids}, "owner_id": owner_id, "case_id": case_id},
+                {"_id": 1},
+            )
+            .limit(len(candidate_ids))
+            .to_list(length=len(candidate_ids))
+        )
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
+
+    allowed_ids = {str(r["_id"]) for r in rows if isinstance(r, dict) and r.get("_id") is not None}
+    filtered = [
+        item
+        for item in raw_matches
+        if isinstance(item, dict) and str(item.get("investigation_id") or "") in allowed_ids
+    ]
+    return filtered[:bounded_limit]
+
+
 @router.get("/scan/{scan_id}", response_model=AnalysisResult)
 async def get_scan_result(
     scan_id: str,
@@ -149,6 +195,16 @@ async def get_scan_result(
     )
     hydrated_viz = await resolve_visualizations_for_doc(ctx.doc, request=request, actor=user)
     sanitized = sanitize_analysis_doc_for_response(ctx.doc, hydrated_visualizations=hydrated_viz)
+    if ctx.via_collaborator:
+        forensics = sanitized.get("metadata", {}).get("forensics")
+        if isinstance(forensics, dict) and isinstance(forensics.get("similarity_matches"), list):
+            db = await mongodb.require_db()
+            forensics["similarity_matches"] = await _filter_case_scoped_similarity_matches(
+                db,
+                forensics["similarity_matches"],
+                owner_id=ctx.owner_id,
+                case_id=ctx.case_id,
+            )
     return AnalysisResult(**sanitized)
 
 
@@ -294,6 +350,7 @@ async def delete_scan(
 async def get_scan_status(
     scan_id: str,
     request: Request,
+    case_id: str | None = None,
     user: UserPublic = Depends(get_current_user),
 ):
     await fetch_authorized_investigation(
@@ -301,6 +358,8 @@ async def get_scan_status(
         user=user,
         request=request,
         action="status",
+        allow_case_collaborator=True,
+        expected_case_id=case_id,
     )
     return {"id": scan_id, "status": "completed"}
 
@@ -309,15 +368,19 @@ async def get_scan_status(
 async def get_scan_evidence(
     scan_id: str,
     request: Request,
+    case_id: str | None = None,
     user: UserPublic = Depends(get_current_user),
 ):
-    doc = await fetch_authorized_investigation(
+    ctx = await fetch_authorized_investigation_with_context(
         scan_id,
         user=user,
         request=request,
         action="evidence",
+        allow_case_collaborator=True,
+        expected_case_id=case_id,
     )
-    result = AnalysisResult(**doc)
+    sanitized = sanitize_analysis_doc_for_response(ctx.doc)
+    result = AnalysisResult(**sanitized)
     return {"id": scan_id, "evidence_chain": result.evidence_chain, "correlation": result.correlation}
 
 
@@ -325,15 +388,19 @@ async def get_scan_evidence(
 async def get_provenance(
     scan_id: str,
     request: Request,
+    case_id: str | None = None,
     user: UserPublic = Depends(get_current_user),
 ):
-    doc = await fetch_authorized_investigation(
+    ctx = await fetch_authorized_investigation_with_context(
         scan_id,
         user=user,
         request=request,
         action="provenance_read",
+        allow_case_collaborator=True,
+        expected_case_id=case_id,
     )
-    result = AnalysisResult(**doc)
+    sanitized = sanitize_analysis_doc_for_response(ctx.doc)
+    result = AnalysisResult(**sanitized)
     return {"id": scan_id, "provenance": result.provenance}
 
 
@@ -341,6 +408,7 @@ async def get_provenance(
 async def get_provenance_manifest(
     scan_id: str,
     request: Request,
+    case_id: str | None = None,
     user: UserPublic = Depends(get_current_user),
 ):
     doc = await fetch_authorized_investigation(
@@ -348,6 +416,8 @@ async def get_provenance_manifest(
         user=user,
         request=request,
         action="provenance_manifest",
+        allow_case_collaborator=True,
+        expected_case_id=case_id,
     )
     provenance = doc.get("provenance") or {}
     return {
@@ -367,6 +437,7 @@ async def get_provenance_manifest(
 async def get_provenance_timeline(
     scan_id: str,
     request: Request,
+    case_id: str | None = None,
     user: UserPublic = Depends(get_current_user),
 ):
     doc = await fetch_authorized_investigation(
@@ -374,6 +445,8 @@ async def get_provenance_timeline(
         user=user,
         request=request,
         action="provenance_timeline",
+        allow_case_collaborator=True,
+        expected_case_id=case_id,
     )
     provenance = doc.get("provenance") or {}
     return {"id": scan_id, "timeline": provenance.get("timeline", [])}
@@ -383,6 +456,7 @@ async def get_provenance_timeline(
 async def get_provenance_validation(
     scan_id: str,
     request: Request,
+    case_id: str | None = None,
     user: UserPublic = Depends(get_current_user),
 ):
     doc = await fetch_authorized_investigation(
@@ -390,6 +464,8 @@ async def get_provenance_validation(
         user=user,
         request=request,
         action="provenance_validation",
+        allow_case_collaborator=True,
+        expected_case_id=case_id,
     )
     provenance = doc.get("provenance") or {}
     return {
@@ -412,15 +488,32 @@ async def get_provenance_validation(
 async def get_scan_similarity(
     scan_id: str,
     request: Request,
+    case_id: str | None = None,
+    limit: int = 50,
     user: UserPublic = Depends(get_current_user),
 ):
-    doc = await fetch_authorized_investigation(
+    ctx = await fetch_authorized_investigation_with_context(
         scan_id,
         user=user,
         request=request,
         action="similarity",
+        allow_case_collaborator=True,
+        expected_case_id=case_id,
     )
-    return {"id": scan_id, "matches": doc.get("metadata", {}).get("forensics", {}).get("similarity_matches", [])}
+    bounded_limit = max(1, min(int(limit), 50))
+    raw_matches = ctx.doc.get("metadata", {}).get("forensics", {}).get("similarity_matches", [])
+    if ctx.via_collaborator or (case_id is not None and case_id.strip()):
+        db = await mongodb.require_db()
+        matches = await _filter_case_scoped_similarity_matches(
+            db,
+            raw_matches,
+            owner_id=ctx.owner_id,
+            case_id=ctx.case_id,
+            limit=bounded_limit,
+        )
+    else:
+        matches = list(raw_matches[:bounded_limit]) if isinstance(raw_matches, list) else []
+    return {"id": scan_id, "matches": matches}
 
 
 @router.get("/scan/{scan_id}/visualizations")

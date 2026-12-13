@@ -167,6 +167,22 @@ export async function getScan(id, { caseId = null } = {}) {
   return (await api.get(`/scan/${encodeURIComponent(id)}`, config)).data;
 }
 
+export async function getScanEvidence(id, { caseId = null } = {}) {
+  const config = caseId ? { params: { case_id: caseId } } : undefined;
+  return (await api.get(`/scan/${encodeURIComponent(id)}/evidence`, config)).data;
+}
+
+export async function getScanSimilarity(id, { caseId = null, limit = 50 } = {}) {
+  const params = { limit };
+  if (caseId) params.case_id = caseId;
+  return (await api.get(`/scan/${encodeURIComponent(id)}/similarity`, { params })).data;
+}
+
+export async function getScanProvenance(id, { caseId = null } = {}) {
+  const config = caseId ? { params: { case_id: caseId } } : undefined;
+  return (await api.get(`/provenance/${encodeURIComponent(id)}`, config)).data;
+}
+
 export async function deleteScan(id) {
   return (await api.delete(`/scan/${encodeURIComponent(id)}`)).data;
 }

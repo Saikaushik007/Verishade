@@ -135,14 +135,14 @@ class TestStage101ReviewReliabilityAndConcurrency(unittest.TestCase):
         key = "unresolved_concerns:inv-race"
 
         # 1. Deterministic DuplicateKeyError race simulation on concurrent first-time upsert
-        real_update_one = self.db.case_review_tasks.update_one
+        real_fau = self.db.case_review_tasks.find_one_and_update
         race_fired = {"done": False}
 
-        async def _racing_update_one(query, update, upsert=False):
+        async def _racing_fau(query, update, upsert=False, **kwargs):
             if upsert and not race_fired["done"]:
                 race_fired["done"] = True
                 # Simulate winning concurrent request inserting the unique document first
-                await real_update_one(
+                await real_fau(
                     query,
                     {
                         "$set": {
@@ -160,9 +160,9 @@ class TestStage101ReviewReliabilityAndConcurrency(unittest.TestCase):
                     upsert=True,
                 )
                 raise DuplicateKeyError("E11000 duplicate key error uq_case_review_tasks_owner_case_key")
-            return await real_update_one(query, update, upsert=upsert)
+            return await real_fau(query, update, upsert=upsert, **kwargs)
 
-        with patch.object(self.db.case_review_tasks, "update_one", side_effect=_racing_update_one):
+        with patch.object(self.db.case_review_tasks, "find_one_and_update", side_effect=_racing_fau):
             res = asyncio.run(
                 update_case_review_task(
                     self.db,
@@ -217,7 +217,7 @@ class TestStage101ReviewReliabilityAndConcurrency(unittest.TestCase):
         # 3. Genuine database failure (non-DuplicateKeyError) must still return HTTP 503
         with patch.object(
             self.db.case_review_tasks,
-            "update_one",
+            "find_one_and_update",
             side_effect=ConnectionFailure("db connection lost"),
         ):
             with self.assertRaises(HTTPException) as db_err:

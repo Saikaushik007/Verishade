@@ -570,11 +570,11 @@ class TestStage102CaseCollaboration(unittest.TestCase):
         )
 
         # 1. Concurrent revocation right after task upsert aborts with 409 and rolls back task row
-        orig_update_one = self.db.case_review_tasks.update_one
+        orig_fau = self.db.case_review_tasks.find_one_and_update
         revoked_during_write = {"done": False}
 
-        async def _revoke_mid_assign(query, update, upsert=False):
-            res = await orig_update_one(query, update, upsert=upsert)
+        async def _revoke_mid_assign(query, update, upsert=False, **kwargs):
+            res = await orig_fau(query, update, upsert=upsert, **kwargs)
             if not revoked_during_write["done"] and upsert:
                 revoked_during_write["done"] = True
                 for rec in self.db.case_collaborators.records:
@@ -582,7 +582,7 @@ class TestStage102CaseCollaboration(unittest.TestCase):
                         rec["status"] = "revoked"
             return res
 
-        with patch.object(self.db.case_review_tasks, "update_one", side_effect=_revoke_mid_assign):
+        with patch.object(self.db.case_review_tasks, "find_one_and_update", side_effect=_revoke_mid_assign):
             with self.assertRaises(HTTPException) as ctx_race:
                 asyncio.run(
                     assign_case_review_task(
@@ -618,17 +618,17 @@ class TestStage102CaseCollaboration(unittest.TestCase):
         )
 
         # 3. DuplicateKeyError during concurrent first-time task assignment retries cleanly without 503
-        orig_update = self.db.case_review_tasks.update_one
+        orig_fau2 = self.db.case_review_tasks.find_one_and_update
         injected = {"once": False}
 
-        async def _dup_key_once(query, update, upsert=False):
+        async def _dup_key_once(query, update, upsert=False, **kwargs):
             if upsert and not injected["once"]:
                 injected["once"] = True
-                await orig_update(query, update, upsert=True)
+                await orig_fau2(query, update, upsert=True, **kwargs)
                 raise DuplicateKeyError("simulated concurrent upsert race")
-            return await orig_update(query, update, upsert=upsert)
+            return await orig_fau2(query, update, upsert=upsert, **kwargs)
 
-        with patch.object(self.db.case_review_tasks, "update_one", side_effect=_dup_key_once):
+        with patch.object(self.db.case_review_tasks, "find_one_and_update", side_effect=_dup_key_once):
             assigned = asyncio.run(
                 assign_case_review_task(
                     self.db,

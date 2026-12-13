@@ -220,8 +220,14 @@ async def ensure_security_indexes(db: Any) -> bool:
                 unique=True,
                 name="uq_case_review_tasks_owner_case_key",
             )
+            # Stage 10.6 additive partial index for indexed collaborator revocation task unassignment
+            await case_review_tasks.create_index(
+                [("owner_id", ASCENDING), ("case_id", ASCENDING), ("assigned_to_id", ASCENDING)],
+                name="ix_case_review_tasks_owner_case_assignee",
+                partialFilterExpression={"assigned_to_id": {"$type": "string"}},
+            )
 
-        # Stage 10.2 additive case collaborator authorization indexes
+        # Stage 10.2 + Stage 10.6 additive case collaborator authorization & revocation cleanup indexes
         case_collaborators = getattr(db, "case_collaborators", None)
         if case_collaborators is not None and callable(getattr(case_collaborators, "create_index", None)):
             await case_collaborators.create_index(
@@ -237,8 +243,13 @@ async def ensure_security_indexes(db: Any) -> bool:
                 [("owner_id", ASCENDING), ("case_id", ASCENDING), ("status", ASCENDING)],
                 name="ix_case_collaborators_owner_case_status",
             )
+            await case_collaborators.create_index(
+                [("revoked_at", ASCENDING), ("_id", ASCENDING)],
+                name="ix_case_collaborators_pending_cleanup",
+                partialFilterExpression={"status": "revoked", "cleanup_status": "pending"},
+            )
 
-        logger.info("MongoDB Phase 5 + Stage 6.3B + Stage 6.3C + Stage 10.0 + Stage 10.2 indexes verified.")
+        logger.info("MongoDB Phase 5 + Stage 6.3B + Stage 6.3C + Stage 10.0 + Stage 10.2 + Stage 10.6 indexes verified.")
         return True
     except Exception as exc:
         logger.warning("Could not ensure MongoDB indexes at startup (%s).", type(exc).__name__)

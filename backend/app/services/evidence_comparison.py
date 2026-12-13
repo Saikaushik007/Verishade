@@ -762,7 +762,9 @@ async def compare_case_evidence_pair(
     user: UserPublic,
     request: Request,
 ) -> PairwiseComparisonResponse:
-    """Validate ownership, case membership, concurrency limits, and compare two case evidence items."""
+    """Validate case authorization, case membership, concurrency limits, and compare two case evidence items."""
+    from app.services.case_collaboration import authorize_case_access
+
     clean_case_id = validate_case_id(case_id)
     left_id = validate_investigation_id(payload.left_investigation_id)
     right_id = validate_investigation_id(payload.right_investigation_id)
@@ -773,23 +775,15 @@ async def compare_case_evidence_pair(
             detail="Pairwise comparison requires two distinct investigation identifiers.",
         )
 
-    try:
-        case_doc = await db.cases.find_one({"_id": clean_case_id})
-    except DB_EXCEPTIONS as exc:
-        raise_db_unavailable(exc)
-
-    if not case_doc or case_doc.get("owner_id") != user.id:
-        if case_doc:
-            await record_audit_event(
-                action="case.access_denied",
-                resource_type="case",
-                resource_id=clean_case_id,
-                actor=user,
-                target_user_id=str(case_doc.get("owner_id") or ""),
-                outcome="denied",
-                request=request,
-            )
-        raise HTTPException(status_code=404, detail="Case not found.")
+    access = await authorize_case_access(
+        db,
+        clean_case_id,
+        user=user,
+        request=request,
+        required_role="case_viewer",
+        action="compare_case_evidence",
+    )
+    case_doc = access.case_doc
 
     if case_doc.get("status") not in ACTIVE_GRAPH_CASE_STATUSES:
         raise HTTPException(
@@ -814,7 +808,7 @@ async def compare_case_evidence_pair(
                 await db.analyses.find(
                     {
                         "_id": {"$in": [left_id, right_id]},
-                        "owner_id": user.id,
+                        "owner_id": access.owner_id,
                         "case_id": clean_case_id,
                     }
                 )
@@ -834,13 +828,17 @@ async def compare_case_evidence_pair(
                 resource_type="case",
                 resource_id=clean_case_id,
                 actor=user,
+                target_user_id=access.owner_id,
                 outcome="denied",
                 request=request,
-                details={"reason": "evidence_not_in_owned_case"},
+                details={
+                    "reason": "evidence_not_in_authorized_case",
+                    "actor_case_role": access.role,
+                },
             )
             raise HTTPException(
                 status_code=404,
-                detail="Both evidence items must exist, belong to you, and be attached to this active case.",
+                detail="Both evidence items must exist and be attached to this authorized active case.",
             )
 
         if payload.verify_vault_artifacts:
@@ -858,12 +856,14 @@ async def compare_case_evidence_pair(
             resource_type="case",
             resource_id=clean_case_id,
             actor=user,
+            target_user_id=access.owner_id,
             request=request,
             details={
                 "comparison_id": report.comparison_id,
                 "canonical_pair": list(report.canonical_pair),
                 "verify_vault_artifacts": bool(payload.verify_vault_artifacts),
                 "exact_byte_match": report.summary.exact_byte_match,
+                "actor_case_role": access.role,
             },
         )
         return report

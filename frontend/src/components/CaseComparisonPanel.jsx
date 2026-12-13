@@ -64,7 +64,12 @@ export default function CaseComparisonPanel({ caseId, caseStatus, investigations
       });
       setReport(data);
     } catch (err) {
-      setError(formatApiError(err, 'Could not complete pairwise evidence comparison.'));
+      setReport(null);
+      if (err?.response?.status === 404) {
+        setError('Access to this case or selected evidence is no longer available. Your collaborator permission may have been revoked.');
+      } else {
+        setError(formatApiError(err, 'Could not complete pairwise evidence comparison.'));
+      }
     } finally {
       setLoading(false);
     }

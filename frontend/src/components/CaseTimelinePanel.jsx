@@ -37,7 +37,12 @@ export default function CaseTimelinePanel({ caseId, caseStatus, onOpenInvestigat
       const data = await getCaseTimeline(caseId, { authority });
       setTimeline(data);
     } catch (err) {
-      setError(formatApiError(err, 'Could not load case forensic timeline.'));
+      setTimeline(null);
+      if (err?.response?.status === 404) {
+        setError('Access to this case is no longer available. Your collaborator permission may have been revoked or the case was removed.');
+      } else {
+        setError(formatApiError(err, 'Could not load case forensic timeline.'));
+      }
     } finally {
       setLoading(false);
     }

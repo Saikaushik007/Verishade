@@ -273,7 +273,11 @@ export default function CasesView({ onOpenInvestigation, user }) {
       const result = await downloadCaseReport(caseId, activeCase.title);
       setDossierResult(result);
     } catch (cause) {
-      setDossierError(formatApiError(cause, 'Case forensic dossier PDF export failed.'));
+      if (cause?.response?.status === 404) {
+        setDossierError('Access to this case is no longer available. Your collaborator permission may have been revoked or the case was removed.');
+      } else {
+        setDossierError(formatApiError(cause, 'Case forensic dossier PDF export failed.'));
+      }
     } finally {
       setDownloadingDossier(false);
     }
@@ -298,19 +302,17 @@ export default function CasesView({ onOpenInvestigation, user }) {
             <p className="lead">{activeCase.description || 'No description recorded for this case yet.'}</p>
           </div>
           <div className="case-status-bar">
-            {isCaseOwner && (
-              <button
-                type="button"
-                className="button-secondary"
-                disabled={downloadingDossier || isArchived}
-                title={isArchived ? 'Reopen archived case to export dossier PDF' : 'Download consolidated Case Forensic Dossier PDF'}
-                onClick={handleDownloadDossier}
-              >
-                {downloadingDossier
-                  ? <><LoaderCircle size={15} className="spin"/> Generating dossier…</>
-                  : <><FileText size={15}/> Download Case Dossier (PDF)</>}
-              </button>
-            )}
+            <button
+              type="button"
+              className="button-secondary"
+              disabled={downloadingDossier || isArchived}
+              title={isArchived ? 'Reopen archived case to export dossier PDF' : 'Download consolidated Case Forensic Dossier PDF'}
+              onClick={handleDownloadDossier}
+            >
+              {downloadingDossier
+                ? <><LoaderCircle size={15} className="spin"/> Generating dossier…</>
+                : <><FileText size={15}/> Download Case Dossier (PDF)</>}
+            </button>
             {isCaseOwner && Object.entries(STATUS_LABELS).map(([key, label]) => (
               <button
                 key={key}
@@ -382,12 +384,20 @@ export default function CasesView({ onOpenInvestigation, user }) {
         )}
 
         {workspaceTab === 'batch' && (
-          <CaseBatchWorkspace
-            caseId={caseId}
-            caseStatus={activeCase.status}
-            onOpenInvestigation={onOpenInvestigation}
-            onCaseUpdated={() => refreshActiveCase(caseId)}
-          />
+          isCaseOwner ? (
+            <CaseBatchWorkspace
+              caseId={caseId}
+              caseStatus={activeCase.status}
+              onOpenInvestigation={onOpenInvestigation}
+              onCaseUpdated={() => refreshActiveCase(caseId)}
+            />
+          ) : (
+            <section className="panel intel-panel" aria-label="Owner-only batch intake notice">
+              <div className="intel-banner intel-banner-warn" role="status">
+                <LockKeyhole size={15}/> Batch intake administration is restricted to the case owner. Authorized collaborators can inspect Overview, Review &amp; notes, Evidence graph, Forensic timeline, Pairwise compare, and download the Case Dossier PDF.
+              </div>
+            </section>
+          )
         )}
 
         {workspaceTab === 'graph' && (
@@ -415,12 +425,20 @@ export default function CasesView({ onOpenInvestigation, user }) {
         )}
 
         {workspaceTab === 'export' && (
-          <CasePackageExportPanel
-            caseId={caseId}
-            caseTitle={activeCase.title}
-            caseStatus={activeCase.status}
-            investigationCount={activeCase.investigations?.length || 0}
-          />
+          isCaseOwner ? (
+            <CasePackageExportPanel
+              caseId={caseId}
+              caseTitle={activeCase.title}
+              caseStatus={activeCase.status}
+              investigationCount={activeCase.investigations?.length || 0}
+            />
+          ) : (
+            <section className="panel intel-panel" aria-label="Owner-only package export notice">
+              <div className="intel-banner intel-banner-warn" role="status">
+                <LockKeyhole size={15}/> Portable evidence package export and signing are restricted to the case owner. Authorized collaborators can download the Case Forensic Dossier PDF from the case header.
+              </div>
+            </section>
+          )
         )}
 
         {workspaceTab === 'overview' && (

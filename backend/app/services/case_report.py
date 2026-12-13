@@ -712,26 +712,19 @@ async def build_case_dossier_pdf(
     max_rendered_timeline_events: int = MAX_DOSSIER_RENDERED_TIMELINE_EVENTS,
     max_rendered_chronology_notes: int = MAX_DOSSIER_RENDERED_CHRONOLOGY_NOTES,
 ) -> CaseDossierResult:
-    """Authorize owner access, gather bounded case intelligence, render PDF, and record audit event."""
-    clean_case_id = validate_case_id(case_id)
+    """Authorize case owner or active collaborator, gather bounded case intelligence, render PDF, and record audit event."""
+    from app.services.case_collaboration import authorize_case_access
 
-    try:
-        case_doc = await db.cases.find_one({"_id": clean_case_id})
-    except DB_EXCEPTIONS as exc:
-        raise_db_unavailable(exc)
-
-    if not case_doc or case_doc.get("owner_id") != user.id:
-        if case_doc:
-            await record_audit_event(
-                action="case.access_denied",
-                resource_type="case",
-                resource_id=clean_case_id,
-                actor=user,
-                target_user_id=str(case_doc.get("owner_id") or ""),
-                outcome="denied",
-                request=request,
-            )
-        raise HTTPException(status_code=404, detail="Case not found.")
+    access = await authorize_case_access(
+        db,
+        case_id,
+        user=user,
+        request=request,
+        required_role="case_viewer",
+        action="download_case_dossier",
+    )
+    clean_case_id = access.case_id
+    case_doc = access.case_doc
 
     if case_doc.get("status") not in ACTIVE_GRAPH_CASE_STATUSES:
         raise HTTPException(
@@ -739,7 +732,7 @@ async def build_case_dossier_pdf(
             detail="Case forensic dossier PDF is only available for active (non-archived) cases.",
         )
 
-    owner_case_query = {"owner_id": user.id, "case_id": clean_case_id}
+    owner_case_query = {"owner_id": access.owner_id, "case_id": clean_case_id}
     try:
         total_investigations = await db.analyses.count_documents(owner_case_query)
         analyses_cursor = (
@@ -851,6 +844,7 @@ async def build_case_dossier_pdf(
         resource_type="case",
         resource_id=clean_case_id,
         actor=user,
+        target_user_id=access.owner_id,
         request=request,
         details={
             "investigation_count": total_investigations,
@@ -859,6 +853,7 @@ async def build_case_dossier_pdf(
             "timeline_event_count": timeline.summary.total_events,
             "retention_hold_active": hold_active,
             "report_sha256": report_sha256,
+            "actor_case_role": access.role,
         },
         require_acknowledged=True,
     )

@@ -596,26 +596,19 @@ async def build_case_timeline(
     max_batches: int = MAX_TIMELINE_BATCHES,
     max_events: int = MAX_TIMELINE_EVENTS,
 ) -> CaseTimelineResponse:
-    """Fetch bounded owned case evidence & batches and derive the Forensic Timeline on demand."""
-    clean_case_id = validate_case_id(case_id)
+    """Fetch bounded case evidence & batches for an owner or authorized collaborator and derive the Forensic Timeline."""
+    from app.services.case_collaboration import authorize_case_access
 
-    try:
-        case_doc = await db.cases.find_one({"_id": clean_case_id})
-    except DB_EXCEPTIONS as exc:
-        raise_db_unavailable(exc)
-
-    if not case_doc or case_doc.get("owner_id") != user.id:
-        if case_doc:
-            await record_audit_event(
-                action="case.access_denied",
-                resource_type="case",
-                resource_id=clean_case_id,
-                actor=user,
-                target_user_id=str(case_doc.get("owner_id") or ""),
-                outcome="denied",
-                request=request,
-            )
-        raise HTTPException(status_code=404, detail="Case not found.")
+    access = await authorize_case_access(
+        db,
+        case_id,
+        user=user,
+        request=request,
+        required_role="case_viewer",
+        action="view_case_timeline",
+    )
+    clean_case_id = access.case_id
+    case_doc = access.case_doc
 
     if case_doc.get("status") not in ACTIVE_GRAPH_CASE_STATUSES:
         raise HTTPException(
@@ -626,7 +619,7 @@ async def build_case_timeline(
     try:
         analyses_cursor = (
             db.analyses.find(
-                {"owner_id": user.id, "case_id": clean_case_id},
+                {"owner_id": access.owner_id, "case_id": clean_case_id},
                 TIMELINE_ANALYSIS_PROJECTION,
             )
             .sort([("upload_timestamp", -1), ("_id", -1)])
@@ -638,7 +631,7 @@ async def build_case_timeline(
         if getattr(db, "case_batches", None) is not None:
             batch_cursor = (
                 db.case_batches.find(
-                    {"owner_id": user.id, "case_id": clean_case_id},
+                    {"owner_id": access.owner_id, "case_id": clean_case_id},
                     TIMELINE_BATCH_PROJECTION,
                 )
                 .sort([("created_at", -1), ("_id", -1)])

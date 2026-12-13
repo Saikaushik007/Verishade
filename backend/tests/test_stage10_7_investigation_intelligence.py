@@ -302,13 +302,16 @@ class TestStage107InvestigationIntelligence(unittest.TestCase):
         self.assertEqual(ctx_arch.exception.status_code, 400)
 
 
-@unittest.skipUnless(os.getenv("TEST_LIVE_DB") == "1", "Requires live MongoDB (TEST_LIVE_DB=1)")
+@unittest.skipUnless(
+    os.getenv("TEST_LIVE_DB") == "1" or os.getenv("VERISHADE_REQUIRE_LIVE_MONGO") == "1",
+    "Requires live MongoDB (TEST_LIVE_DB=1 or VERISHADE_REQUIRE_LIVE_MONGO=1)",
+)
 class TestStage107LiveMongoIntelligence(unittest.TestCase):
     def test_live_mongodb_relationship_insights_and_revocation(self):
         from motor.motor_asyncio import AsyncIOMotorClient
 
         async def _run():
-            uri = os.getenv("MONGODB_URI", "mongodb://localhost:27017")
+            uri = os.getenv("MONGODB_URL") or os.getenv("MONGODB_URI") or "mongodb://127.0.0.1:27017"
             client = AsyncIOMotorClient(uri)
             db = client["verishade_stage10_7_live_test"]
             prev_db = mongodb.db

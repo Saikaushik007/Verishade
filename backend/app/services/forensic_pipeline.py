@@ -423,6 +423,13 @@ async def run_forensic_pipeline(
             except DB_EXCEPTIONS:
                 pass
 
+    if linked_case is not None and clean_case_id:
+        from app.services.relationship_lifecycle import invalidate_case_relationships_for_evidence_added
+
+        await invalidate_case_relationships_for_evidence_added(
+            db, user.id, clean_case_id, file_id, reason="evidence_uploaded"
+        )
+
     if not checkpoints.get("audit_recorded") and (
         recovered_canonical_doc is None or bool(audit_dedupe_key)
     ):

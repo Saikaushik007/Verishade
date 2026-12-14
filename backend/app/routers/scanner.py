@@ -328,6 +328,12 @@ async def delete_scan(
                 )
         except DB_EXCEPTIONS:
             pass
+    if linked_case_id:
+        from app.services.relationship_lifecycle import invalidate_case_relationships_for_evidence_removed
+
+        await invalidate_case_relationships_for_evidence_removed(
+            db, user.id, str(linked_case_id), scan_id, reason="evidence_deleted"
+        )
 
     await record_audit_event(
         action="investigation.delete",

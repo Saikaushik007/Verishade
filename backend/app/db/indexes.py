@@ -99,6 +99,43 @@ async def ensure_security_indexes(db: Any) -> bool:
                 "metadata.forensics.phash_bands": {"$exists": True},
             },
         )
+        # Stage 10.8 additive case-scoped candidate indexes for incremental relationship intelligence
+        await db.analyses.create_index(
+            [
+                ("owner_id", ASCENDING),
+                ("case_id", ASCENDING),
+                ("metadata.hashes.sha256", ASCENDING),
+                ("_id", ASCENDING),
+            ],
+            name="ix_analyses_owner_case_sha256",
+            partialFilterExpression={"case_id": {"$type": "string"}},
+        )
+        await db.analyses.create_index(
+            [
+                ("owner_id", ASCENDING),
+                ("case_id", ASCENDING),
+                ("metadata.forensics.phash_bands", ASCENDING),
+                ("_id", ASCENDING),
+            ],
+            name="ix_analyses_owner_case_phash_bands",
+            partialFilterExpression={
+                "case_id": {"$type": "string"},
+                "metadata.forensics.phash_bands": {"$exists": True},
+            },
+        )
+        await db.analyses.create_index(
+            [
+                ("owner_id", ASCENDING),
+                ("case_id", ASCENDING),
+                ("provenance.manifest_found", ASCENDING),
+                ("_id", ASCENDING),
+            ],
+            name="ix_analyses_owner_case_prov_manifest",
+            partialFilterExpression={
+                "case_id": {"$type": "string"},
+                "provenance.manifest_found": True,
+            },
+        )
 
         await db.cases.create_index(
             [("owner_id", ASCENDING), ("updated_at", DESCENDING)],
@@ -249,7 +286,59 @@ async def ensure_security_indexes(db: Any) -> bool:
                 partialFilterExpression={"status": "revoked", "cleanup_status": "pending"},
             )
 
-        logger.info("MongoDB Phase 5 + Stage 6.3B + Stage 6.3C + Stage 10.0 + Stage 10.2 + Stage 10.6 indexes verified.")
+        # Stage 10.8 additive persistent case relationship & lifecycle state indexes
+        case_relationships = getattr(db, "case_evidence_relationships", None)
+        if case_relationships is not None and callable(getattr(case_relationships, "create_index", None)):
+            await case_relationships.create_index(
+                [
+                    ("owner_id", ASCENDING),
+                    ("case_id", ASCENDING),
+                    ("category", ASCENDING),
+                    ("source_id", ASCENDING),
+                    ("target_id", ASCENDING),
+                ],
+                unique=True,
+                name="uq_case_rel_owner_case_cat_pair",
+            )
+            await case_relationships.create_index(
+                [
+                    ("owner_id", ASCENDING),
+                    ("case_id", ASCENDING),
+                    ("category_priority", ASCENDING),
+                    ("source_id", ASCENDING),
+                    ("target_id", ASCENDING),
+                ],
+                name="ix_case_rel_owner_case_order",
+            )
+            await case_relationships.create_index(
+                [("owner_id", ASCENDING), ("case_id", ASCENDING), ("source_id", ASCENDING)],
+                name="ix_case_rel_owner_case_source",
+            )
+            await case_relationships.create_index(
+                [("owner_id", ASCENDING), ("case_id", ASCENDING), ("target_id", ASCENDING)],
+                name="ix_case_rel_owner_case_target",
+            )
+
+        case_intel_states = getattr(db, "case_intelligence_states", None)
+        if case_intel_states is not None and callable(getattr(case_intel_states, "create_index", None)):
+            await case_intel_states.create_index(
+                [("owner_id", ASCENDING), ("case_id", ASCENDING)],
+                unique=True,
+                name="uq_case_intel_owner_case",
+            )
+            await case_intel_states.create_index(
+                [("job_status", ASCENDING), ("next_retry_at", ASCENDING), ("updated_at", ASCENDING)],
+                name="ix_case_intel_dispatch",
+            )
+            await case_intel_states.create_index(
+                [("job_status", ASCENDING), ("lease_expires_at", ASCENDING)],
+                name="ix_case_intel_processing_lease",
+                partialFilterExpression={"job_status": "processing"},
+            )
+
+        logger.info(
+            "MongoDB Phase 5 + Stage 6.3B + Stage 6.3C + Stage 10.0 + Stage 10.2 + Stage 10.6 + Stage 10.8 indexes verified."
+        )
         return True
     except Exception as exc:
         logger.warning("Could not ensure MongoDB indexes at startup (%s).", type(exc).__name__)

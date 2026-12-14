@@ -290,7 +290,7 @@ export async function getCaseEvidenceGraph(caseId) {
   return (await api.get(`/cases/${encodeURIComponent(caseId)}/graph`)).data;
 }
 
-// --- Stage 10.7: Explainable Evidence Relationship Insights ---
+// --- Stage 10.7 & 10.8: Scalable Explainable Evidence Relationship Insights ---
 
 export async function getCaseRelationshipInsights(
   caseId,
@@ -303,6 +303,10 @@ export async function getCaseRelationshipInsights(
   };
   if (category) params.category = category;
   return (await api.get(`/cases/${encodeURIComponent(caseId)}/intelligence/relationships`, { params })).data;
+}
+
+export async function recomputeCaseRelationshipInsights(caseId) {
+  return (await api.post(`/cases/${encodeURIComponent(caseId)}/intelligence/relationships/recompute`, {})).data;
 }
 
 // --- Stage 8.3: Portable Forensic Evidence Package Export ---

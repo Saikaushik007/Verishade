@@ -119,9 +119,13 @@ class TestStage109ObservabilityAndRecovery(unittest.TestCase):
         self.assertFalse(rec_resp.lifecycle.retries_exhausted)
         self.assertEqual(rec_resp.lifecycle.job_status, "queued")
 
-        c_recover = asyncio.run(claim_next_intelligence_job(self.db, "w-recover", now=self.now + timedelta(seconds=5000)))
+        from app.core.security import utc_now
+
+        recover_now = utc_now() + timedelta(seconds=5)
+        c_recover = asyncio.run(claim_next_intelligence_job(self.db, "w-recover", now=recover_now))
+        self.assertIsNotNone(c_recover)
         self.assertEqual(
-            asyncio.run(execute_claimed_intelligence_job(self.db, c_recover, worker_id="w-recover", now=self.now + timedelta(seconds=5001))),
+            asyncio.run(execute_claimed_intelligence_job(self.db, c_recover, worker_id="w-recover", now=recover_now + timedelta(seconds=1))),
             "complete",
         )
         with patch("app.services.investigation_intelligence.record_audit_event", return_value=None):

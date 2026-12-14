@@ -14,6 +14,7 @@ from app.db.mongodb import DB_EXCEPTIONS, mongodb, raise_db_unavailable
 from app.models.batch import BatchStatusResponse
 from app.models.comparison import PairwiseComparisonRequest, PairwiseComparisonResponse
 from app.models.graph import CaseEvidenceGraphResponse
+from app.models.intelligence import CaseRelationshipInsightsResponse, RelationshipCategory
 from app.models.timeline import CaseTimelineResponse, TimestampAuthority
 from app.models.case import (
     CaseCreateRequest,
@@ -65,6 +66,7 @@ from app.services.case_review import (
 from app.services.case_timeline import build_case_timeline
 from app.services.evidence_comparison import compare_case_evidence_pair
 from app.services.evidence_graph import build_case_evidence_graph
+from app.services.investigation_intelligence import get_case_relationship_insights
 from app.services.evidence_package import cleanup_temp_file, export_case_evidence_package
 from app.services.pagination import (
     apply_keyset_filter,
@@ -806,9 +808,33 @@ async def get_case_evidence_graph(
     request: Request,
     user: UserPublic = Depends(get_current_user),
 ):
-    """Derive an explainable, bounded, owner-scoped Evidence Graph for an active case on demand."""
+    """Derive an explainable, bounded, case-scoped Evidence Graph for an active case on demand."""
     db = await mongodb.require_db()
     return await build_case_evidence_graph(db, case_id, user=user, request=request)
+
+
+@router.get("/{case_id}/intelligence/relationships", response_model=CaseRelationshipInsightsResponse)
+async def get_case_intelligence_relationships(
+    case_id: str,
+    request: Request,
+    category: RelationshipCategory | None = None,
+    temporal_window_seconds: int = 3600,
+    limit: int = 50,
+    offset: int = 0,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Derive bounded, paginated, explainable evidence relationship insights for an active authorized case."""
+    db = await mongodb.require_db()
+    return await get_case_relationship_insights(
+        db,
+        case_id,
+        user=user,
+        request=request,
+        category=category,
+        temporal_window_seconds=temporal_window_seconds,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get("/{case_id}/timeline", response_model=CaseTimelineResponse)

@@ -290,6 +290,21 @@ export async function getCaseEvidenceGraph(caseId) {
   return (await api.get(`/cases/${encodeURIComponent(caseId)}/graph`)).data;
 }
 
+// --- Stage 10.7: Explainable Evidence Relationship Insights ---
+
+export async function getCaseRelationshipInsights(
+  caseId,
+  { category = null, temporalWindowSeconds = 3600, limit = 50, offset = 0 } = {},
+) {
+  const params = {
+    temporal_window_seconds: temporalWindowSeconds,
+    limit,
+    offset,
+  };
+  if (category) params.category = category;
+  return (await api.get(`/cases/${encodeURIComponent(caseId)}/intelligence/relationships`, { params })).data;
+}
+
 // --- Stage 8.3: Portable Forensic Evidence Package Export ---
 
 export async function exportCasePackage(caseId) {

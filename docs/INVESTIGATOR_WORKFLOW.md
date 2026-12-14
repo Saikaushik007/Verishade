@@ -130,6 +130,18 @@ Stage 10.6 hardens concurrent task mutations and collaborator revocation cleanup
   - Immediate task unassignment runs right after the acknowledged `case.collaborator_revoke` audit event; if interrupted by a process crash or transient DB error, `ForensicWorkerRunner.run_periodic_batch_reconciliation` sweeps pending revocations via `reconcile_pending_revocation_cleanups` using partial index `ix_case_collaborators_pending_cleanup` and task assignee index `ix_case_review_tasks_owner_case_assignee`.
   - Retries are bounded (`MAX_REVOCATION_CLEANUP_ATTEMPTS = 10`) with sanitized error recording (`cleanup_last_error`), transitioning to `cleanup_status="failed_exhausted"` with an audited `case.collaborator_revoke_cleanup_exhausted` event on exhaustion.
 
+## Stage 10.7 Investigation Intelligence & Explainable Evidence Relationships
+
+Stage 10.7 adds on-demand, case-scoped explainable relationship insights (`GET /api/v1/cases/{case_id}/intelligence/relationships`) accessible to `case_owner`, `case_investigator`, and `case_viewer` (revoked/unauthorized users receive `404`; archived cases return `400`):
+
+- **Four distinct, non-combined relationship categories:**
+  1. `exact_hash` (`verified_fact`): byte-identical SHA-256 digests.
+  2. `perceptual_similarity` (`analytical_observation`): stored 64-bit pHash Hamming distance (<= 8) or stored same-case similarity observations.
+  3. `provenance_relation` (`declared_provenance`): shared offline C2PA signer or shared offline C2PA assertion/ingredient references.
+  4. `temporal_correlation` (`unverified_hypothesis`): system-recorded upload timestamps within the configurable `temporal_window_seconds` (`60..86400`, default `3600`).
+- **Freshness, performance & privacy:** Derived on demand from a single bounded query (`MAX_INTELLIGENCE_EVIDENCE = 100`, capped at `500` deterministically ordered relationships, offset/limit paginated) using a sanitized projection excluding internal vault storage keys/paths. Always reflects current persisted case evidence without stale caches or N+1 queries.
+- **Scientific limitations:** `trust_score_impact = 0.0`. Heterogeneous signals are never merged into an authenticity score; missing provenance is surfaced as informational completeness context (never as tampering); temporal proximity does not imply causation or common origin.
+
 ## Scientific Limitations
 
 - Machine-generated signals and derived tasks are investigative aids, not investigator conclusions.

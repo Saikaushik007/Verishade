@@ -1,6 +1,20 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, ArrowUpRight, GitBranch, Info, LoaderCircle, RefreshCw } from 'lucide-react';
-import { formatApiError, getCaseEvidenceGraph } from '../services/api';
+import { formatApiError, getCaseEvidenceGraph, getCaseRelationshipInsights } from '../services/api';
+
+const INSIGHT_CATEGORY_LABELS = {
+  exact_hash: 'Exact SHA-256',
+  perceptual_similarity: 'Perceptual similarity',
+  provenance_relation: 'Provenance relation',
+  temporal_correlation: 'Temporal correlation',
+};
+
+const EPISTEMIC_LABELS = {
+  verified_fact: 'Verified fact',
+  analytical_observation: 'Analytical observation',
+  declared_provenance: 'Declared provenance',
+  unverified_hypothesis: 'Unverified hypothesis',
+};
 
 const CLASSIFICATION_META = {
   observed_fact: { label: 'Observed fact', color: '#34d399' },
@@ -26,8 +40,40 @@ export default function CaseEvidenceGraphPanel({ caseId, caseStatus, onOpenInves
   const [relFilter, setRelFilter] = useState('all');
   const [selectedNodeId, setSelectedNodeId] = useState(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState(null);
+  const [insights, setInsights] = useState(null);
+  const [insightsCategory, setInsightsCategory] = useState('all');
+  const [temporalWindow, setTemporalWindow] = useState(3600);
+  const [insightsLoading, setInsightsLoading] = useState(false);
+  const [insightsError, setInsightsError] = useState('');
 
   const isArchived = caseStatus === 'archived';
+
+  const loadInsights = useCallback(async () => {
+    if (isArchived) {
+      setInsights(null);
+      return;
+    }
+    setInsightsLoading(true);
+    setInsightsError('');
+    try {
+      const data = await getCaseRelationshipInsights(caseId, {
+        category: insightsCategory === 'all' ? null : insightsCategory,
+        temporalWindowSeconds: temporalWindow,
+        limit: 25,
+        offset: 0,
+      });
+      setInsights(data);
+    } catch (err) {
+      setInsights(null);
+      if (err?.response?.status === 404) {
+        setInsightsError('Access to this case is no longer available. Your collaborator permission may have been revoked or the case was removed.');
+      } else {
+        setInsightsError(formatApiError(err, 'Could not derive explainable relationship insights.'));
+      }
+    } finally {
+      setInsightsLoading(false);
+    }
+  }, [caseId, isArchived, insightsCategory, temporalWindow]);
 
   const loadGraph = useCallback(async () => {
     if (isArchived) {
@@ -57,6 +103,10 @@ export default function CaseEvidenceGraphPanel({ caseId, caseStatus, onOpenInves
   useEffect(() => {
     loadGraph();
   }, [loadGraph]);
+
+  useEffect(() => {
+    loadInsights();
+  }, [loadInsights]);
 
   const visibleEdges = useMemo(() => {
     if (!graph?.edges) return [];
@@ -301,6 +351,107 @@ export default function CaseEvidenceGraphPanel({ caseId, caseStatus, onOpenInves
               {graph.limitations.map((lim, idx) => <li key={idx}>{lim}</li>)}
             </ul>
           )}
+
+          {/* Stage 10.7: Explainable Relationship Insights */}
+          <div className="intel-subcard" aria-label="Explainable evidence relationship insights">
+            <div className="panel-head-row">
+              <div>
+                <b>Explainable Evidence Relationship Insights</b>
+                <div className="field-hint">
+                  Traceable, case-scoped relationships separating verified facts, analytical observations, declared provenance, and unverified temporal hypotheses.
+                </div>
+              </div>
+              <label className="form-field">
+                <span>Temporal window</span>
+                <select
+                  aria-label="Temporal correlation window"
+                  value={temporalWindow}
+                  disabled={insightsLoading || isArchived}
+                  onChange={(e) => setTemporalWindow(Number(e.target.value))}
+                >
+                  <option value={900}>15 minutes</option>
+                  <option value={3600}>1 hour</option>
+                  <option value={86400}>24 hours</option>
+                </select>
+              </label>
+            </div>
+
+            <div className="intel-filter-row" role="group" aria-label="Filter relationship insights by category">
+              <button
+                type="button"
+                className={`intel-filter-pill ${insightsCategory === 'all' ? 'active' : ''}`}
+                onClick={() => setInsightsCategory('all')}
+              >
+                All ({insights?.summary?.total_relationships ?? 0})
+              </button>
+              {Object.entries(INSIGHT_CATEGORY_LABELS).map(([key, label]) => (
+                <button
+                  type="button"
+                  key={key}
+                  className={`intel-filter-pill ${insightsCategory === key ? 'active' : ''}`}
+                  onClick={() => setInsightsCategory(key)}
+                >
+                  {label} ({insights?.summary?.by_category?.[key] ?? 0})
+                </button>
+              ))}
+            </div>
+
+            {insightsError && <div className="error-banner" role="alert">{insightsError}</div>}
+
+            {insights?.summary?.incomplete_warnings?.length > 0 && (
+              <div className="intel-banner intel-banner-warn" role="status">
+                <AlertTriangle size={15}/> {insights.summary.incomplete_warnings.join(' ')}
+              </div>
+            )}
+
+            {insightsLoading ? (
+              <div className="empty-state"><LoaderCircle size={16} className="spin"/> Deriving explainable relationship insights…</div>
+            ) : insights?.relationships?.length ? (
+              <div className="case-inv-list">
+                {insights.relationships.map((rel) => (
+                  <div className="intel-subcard" key={rel.id}>
+                    <div className="panel-head-row">
+                      <div>
+                        <b>{INSIGHT_CATEGORY_LABELS[rel.category] || rel.category}: {rel.source_filename} ↔ {rel.target_filename}</b>
+                        <div className="field-hint">
+                          <span className="intel-pill">{EPISTEMIC_LABELS[rel.epistemic_class] || rel.epistemic_class}</span>
+                          {' · '}
+                          <span>Score impact: {Number(rel.score_impact || 0).toFixed(1)}</span>
+                        </div>
+                      </div>
+                      {onOpenInvestigation && (
+                        <div className="row-actions">
+                          <button
+                            type="button"
+                            className="button-secondary"
+                            onClick={() => onOpenInvestigation({ id: rel.source_id, filename: rel.source_filename })}
+                          >
+                            <ArrowUpRight size={13}/> Source
+                          </button>
+                          <button
+                            type="button"
+                            className="button-secondary"
+                            onClick={() => onOpenInvestigation({ id: rel.target_id, filename: rel.target_filename })}
+                          >
+                            <ArrowUpRight size={13}/> Target
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    <p>{rel.explanation}</p>
+                    {rel.supporting_observations?.length > 0 && (
+                      <div className="field-hint">
+                        Supporting observations: {rel.supporting_observations.map((o) => o.detail).join(' · ')}
+                      </div>
+                    )}
+                    <small className="field-hint">Limitation: {rel.limitations}</small>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="empty-recent">No explainable relationships match the current category and temporal window for this case.</div>
+            )}
+          </div>
         </>
       )}
     </section>

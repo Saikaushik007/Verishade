@@ -1,6 +1,19 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, ArrowUpRight, GitBranch, Info, LoaderCircle, RefreshCw } from 'lucide-react';
-import { formatApiError, getCaseEvidenceGraph, getCaseRelationshipInsights } from '../services/api';
+import {
+  formatApiError,
+  getCaseEvidenceGraph,
+  getCaseRelationshipInsights,
+  recomputeCaseRelationshipInsights,
+} from '../services/api';
+
+const LIFECYCLE_STATUS_LABELS = {
+  complete: 'Complete',
+  partial: 'Partial coverage',
+  stale: 'Stale — update pending',
+  pending: 'Computation pending',
+  failed: 'Computation failed',
+};
 
 const INSIGHT_CATEGORY_LABELS = {
   exact_hash: 'Exact SHA-256',
@@ -45,6 +58,8 @@ export default function CaseEvidenceGraphPanel({ caseId, caseStatus, onOpenInves
   const [temporalWindow, setTemporalWindow] = useState(3600);
   const [insightsLoading, setInsightsLoading] = useState(false);
   const [insightsError, setInsightsError] = useState('');
+  const [recomputingInsights, setRecomputingInsights] = useState(false);
+  const [recomputeNotice, setRecomputeNotice] = useState('');
 
   const isArchived = caseStatus === 'archived';
 
@@ -107,6 +122,30 @@ export default function CaseEvidenceGraphPanel({ caseId, caseStatus, onOpenInves
   useEffect(() => {
     loadInsights();
   }, [loadInsights]);
+
+  const handleRecomputeInsights = async () => {
+    if (isArchived || recomputingInsights) return;
+    setRecomputingInsights(true);
+    setRecomputeNotice('');
+    setInsightsError('');
+    try {
+      const res = await recomputeCaseRelationshipInsights(caseId);
+      setRecomputeNotice(
+        res?.deduplicated
+          ? 'Relationship recomputation is already queued or running for this case.'
+          : 'Relationship recomputation queued in the background worker.',
+      );
+      await loadInsights();
+    } catch (err) {
+      if (err?.response?.status === 404) {
+        setInsightsError('Access to this case is no longer available. Your collaborator permission may have been revoked or the case was removed.');
+      } else {
+        setInsightsError(formatApiError(err, 'Could not schedule relationship recomputation.'));
+      }
+    } finally {
+      setRecomputingInsights(false);
+    }
+  };
 
   const visibleEdges = useMemo(() => {
     if (!graph?.edges) return [];
@@ -352,7 +391,7 @@ export default function CaseEvidenceGraphPanel({ caseId, caseStatus, onOpenInves
             </ul>
           )}
 
-          {/* Stage 10.7: Explainable Relationship Insights */}
+          {/* Stage 10.7 & 10.8: Scalable Explainable Relationship Insights */}
           <div className="intel-subcard" aria-label="Explainable evidence relationship insights">
             <div className="panel-head-row">
               <div>
@@ -361,20 +400,108 @@ export default function CaseEvidenceGraphPanel({ caseId, caseStatus, onOpenInves
                   Traceable, case-scoped relationships separating verified facts, analytical observations, declared provenance, and unverified temporal hypotheses.
                 </div>
               </div>
-              <label className="form-field">
-                <span>Temporal window</span>
-                <select
-                  aria-label="Temporal correlation window"
-                  value={temporalWindow}
+              <div className="row-actions">
+                <label className="form-field">
+                  <span>Temporal window</span>
+                  <select
+                    aria-label="Temporal correlation window"
+                    value={temporalWindow}
+                    disabled={insightsLoading || isArchived}
+                    onChange={(e) => setTemporalWindow(Number(e.target.value))}
+                  >
+                    <option value={900}>15 minutes</option>
+                    <option value={3600}>1 hour</option>
+                    <option value={86400}>24 hours</option>
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  className="button-secondary"
+                  onClick={loadInsights}
                   disabled={insightsLoading || isArchived}
-                  onChange={(e) => setTemporalWindow(Number(e.target.value))}
                 >
-                  <option value={900}>15 minutes</option>
-                  <option value={3600}>1 hour</option>
-                  <option value={86400}>24 hours</option>
-                </select>
-              </label>
+                  <RefreshCw size={13}/> Refresh
+                </button>
+                {insights?.access_role && insights.access_role !== 'case_viewer' && (
+                  <button
+                    type="button"
+                    className="button-secondary"
+                    onClick={handleRecomputeInsights}
+                    disabled={recomputingInsights || isArchived || insights?.lifecycle?.job_status === 'processing'}
+                  >
+                    <RefreshCw size={13}/> {recomputingInsights ? 'Scheduling…' : 'Recompute'}
+                  </button>
+                )}
+              </div>
             </div>
+
+            {insights?.lifecycle && (
+              <div className="intel-metrics-strip" aria-label="Relationship computation lifecycle">
+                <span className="intel-chip">
+                  Status: {LIFECYCLE_STATUS_LABELS[insights.lifecycle.status] || insights.lifecycle.status}
+                </span>
+                {insights.lifecycle.last_computed_at && (
+                  <span className="intel-chip">
+                    Last computed: {new Date(insights.lifecycle.last_computed_at).toLocaleString()}
+                  </span>
+                )}
+                <span className="intel-chip">
+                  Mode: {insights.lifecycle.is_persistent ? 'Persistent index' : 'On-demand fallback'}
+                </span>
+                {insights.lifecycle.recompute_pending && (
+                  <span className="intel-chip">Recomputation pending</span>
+                )}
+              </div>
+            )}
+
+            {recomputeNotice && (
+              <div className="intel-banner" role="status">
+                <Info size={15}/> {recomputeNotice}
+              </div>
+            )}
+
+            {insights?.lifecycle?.status === 'stale' && (
+              <div className="intel-banner intel-banner-warn" role="status">
+                <AlertTriangle size={15}/>{' '}
+                Stale relationship data detected
+                {insights.lifecycle.pending_evidence_count > 0
+                  ? ` (${insights.lifecycle.pending_evidence_count} newly added item(s) awaiting incremental evaluation).`
+                  : '.'}{' '}
+                Previously validated relationships remain visible until background recomputation finishes.
+              </div>
+            )}
+
+            {insights?.lifecycle?.status === 'pending' && (
+              <div className="intel-banner intel-banner-warn" role="status">
+                <AlertTriangle size={15}/>{' '}
+                Background relationship computation is queued for this case. Refresh shortly to view persisted insights.
+              </div>
+            )}
+
+            {insights?.lifecycle?.status === 'failed' && (
+              <div className="error-banner" role="alert">
+                {insights.lifecycle.last_error_message || 'Relationship computation failed after retry attempts.'}
+                {insights.access_role !== 'case_viewer' && (
+                  <>
+                    {' '}
+                    <button
+                      type="button"
+                      className="button-secondary"
+                      onClick={handleRecomputeInsights}
+                      disabled={recomputingInsights || isArchived}
+                    >
+                      Retry computation
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+
+            {insights?.truncation_disclosure && (
+              <div className="intel-banner intel-banner-warn" role="status">
+                <AlertTriangle size={15}/> {insights.truncation_disclosure}
+              </div>
+            )}
 
             <div className="intel-filter-row" role="group" aria-label="Filter relationship insights by category">
               <button

@@ -1,4 +1,4 @@
-"""Pydantic schemas for Stage 10.7 Explainable Investigation Intelligence & Evidence Relationships."""
+"""Pydantic schemas for Stage 10.7 & Stage 10.8 Scalable Investigation Intelligence."""
 
 from __future__ import annotations
 
@@ -21,6 +21,24 @@ EpistemicClass = Literal[
     "analytical_observation",
     "declared_provenance",
     "unverified_hypothesis",
+]
+
+RelationshipFreshnessState = Literal["fresh", "stale"]
+
+IntelligenceLifecycleStatus = Literal[
+    "pending",
+    "complete",
+    "partial",
+    "stale",
+    "failed",
+]
+
+IntelligenceJobStatus = Literal[
+    "idle",
+    "queued",
+    "processing",
+    "retry_wait",
+    "failed",
 ]
 
 
@@ -52,6 +70,35 @@ class EvidenceRelationshipInsight(BaseModel):
     limitations: str
     missing_information: list[str] = Field(default_factory=list)
     score_impact: float = 0.0
+    algorithm_version: str = "10.8.1"
+    freshness_state: RelationshipFreshnessState = "fresh"
+    last_validated_at: datetime | None = None
+
+
+class RelationshipLifecycleMetadata(BaseModel):
+    """Explicit computation, freshness, and recovery lifecycle metadata for a case."""
+
+    status: IntelligenceLifecycleStatus = "complete"
+    job_status: IntelligenceJobStatus = "idle"
+    algorithm_version: str = "10.8.1"
+    last_computed_at: datetime | None = None
+    last_invalidated_at: datetime | None = None
+    invalidation_reason: str | None = None
+    pending_evidence_count: int = 0
+    removed_evidence_count: int = 0
+    stale_relationship_count: int = 0
+    recompute_pending: bool = False
+    is_persistent: bool = False
+    last_error_message: str | None = None
+
+
+class RelationshipRecomputeResponse(BaseModel):
+    """Response returned when scheduling a case relationship recomputation."""
+
+    case_id: str
+    accepted: bool = True
+    deduplicated: bool = False
+    lifecycle: RelationshipLifecycleMetadata
 
 
 class CaseIntelligenceSummary(BaseModel):
@@ -74,7 +121,7 @@ class RelationshipPagination(BaseModel):
 
 
 class CaseRelationshipInsightsResponse(BaseModel):
-    """On-demand, case-scoped explainable relationship insights response."""
+    """Case-scoped explainable relationship insights response (persistent or on-demand fallback)."""
 
     case_id: str
     case_title: str
@@ -85,6 +132,7 @@ class CaseRelationshipInsightsResponse(BaseModel):
     temporal_window_seconds: int = 3600
     category_filter: RelationshipCategory | None = None
     generated_at: datetime
+    lifecycle: RelationshipLifecycleMetadata = Field(default_factory=RelationshipLifecycleMetadata)
     relationships: list[EvidenceRelationshipInsight] = Field(default_factory=list)
     summary: CaseIntelligenceSummary
     pagination: RelationshipPagination

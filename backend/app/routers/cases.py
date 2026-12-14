@@ -14,7 +14,11 @@ from app.db.mongodb import DB_EXCEPTIONS, mongodb, raise_db_unavailable
 from app.models.batch import BatchStatusResponse
 from app.models.comparison import PairwiseComparisonRequest, PairwiseComparisonResponse
 from app.models.graph import CaseEvidenceGraphResponse
-from app.models.intelligence import CaseRelationshipInsightsResponse, RelationshipCategory
+from app.models.intelligence import (
+    CaseRelationshipInsightsResponse,
+    RelationshipCategory,
+    RelationshipRecomputeResponse,
+)
 from app.models.timeline import CaseTimelineResponse, TimestampAuthority
 from app.models.case import (
     CaseCreateRequest,
@@ -66,7 +70,14 @@ from app.services.case_review import (
 from app.services.case_timeline import build_case_timeline
 from app.services.evidence_comparison import compare_case_evidence_pair
 from app.services.evidence_graph import build_case_evidence_graph
-from app.services.investigation_intelligence import get_case_relationship_insights
+from app.services.investigation_intelligence import (
+    get_case_relationship_insights,
+    trigger_case_relationship_recompute,
+)
+from app.services.relationship_lifecycle import (
+    invalidate_case_relationships_for_evidence_added,
+    invalidate_case_relationships_for_evidence_removed,
+)
 from app.services.evidence_package import cleanup_temp_file, export_case_evidence_package
 from app.services.pagination import (
     apply_keyset_filter,
@@ -405,7 +416,8 @@ async def attach_investigation_to_case(
     if not scan_doc or scan_doc.get("owner_id") != user.id:
         raise HTTPException(status_code=404, detail="Investigation not found.")
 
-    if scan_doc.get("case_id") and scan_doc.get("case_id") != case_id:
+    previous_case_id = scan_doc.get("case_id")
+    if previous_case_id and previous_case_id != case_id:
         await ensure_investigation_not_under_hold(
             db,
             scan_doc,
@@ -434,6 +446,14 @@ async def attach_investigation_to_case(
         )
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
+
+    await invalidate_case_relationships_for_evidence_added(
+        db, user.id, case_id, investigation_id, reason="evidence_attached"
+    )
+    if previous_case_id and previous_case_id != case_id:
+        await invalidate_case_relationships_for_evidence_removed(
+            db, user.id, str(previous_case_id), investigation_id, reason="evidence_reassigned"
+        )
 
     await record_audit_event(
         action="case.attach_investigation",
@@ -488,6 +508,10 @@ async def detach_investigation_from_case(
         )
     except DB_EXCEPTIONS as exc:
         raise_db_unavailable(exc)
+
+    await invalidate_case_relationships_for_evidence_removed(
+        db, user.id, case_id, investigation_id, reason="evidence_detached"
+    )
 
     await record_audit_event(
         action="case.detach_investigation",
@@ -823,7 +847,7 @@ async def get_case_intelligence_relationships(
     offset: int = 0,
     user: UserPublic = Depends(get_current_user),
 ):
-    """Derive bounded, paginated, explainable evidence relationship insights for an active authorized case."""
+    """Return bounded, paginated, explainable evidence relationship insights for an active authorized case."""
     db = await mongodb.require_db()
     return await get_case_relationship_insights(
         db,
@@ -834,6 +858,26 @@ async def get_case_intelligence_relationships(
         temporal_window_seconds=temporal_window_seconds,
         limit=limit,
         offset=offset,
+    )
+
+
+@router.post(
+    "/{case_id}/intelligence/relationships/recompute",
+    response_model=RelationshipRecomputeResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def recompute_case_intelligence_relationships(
+    case_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Schedule a deduplicated background recomputation of persisted relationship intelligence (owner/investigator)."""
+    db = await mongodb.require_db()
+    return await trigger_case_relationship_recompute(
+        db,
+        case_id,
+        user=user,
+        request=request,
     )
 
 

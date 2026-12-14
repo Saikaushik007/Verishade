@@ -29,6 +29,11 @@ from app.db.redis import redis_client
 from app.services.batch_service import reconcile_stale_committing_batches
 from app.services.case_collaboration import reconcile_pending_revocation_cleanups
 from app.services.job_service import reconcile_expired_quota_reservations_sweep
+from app.services.relationship_lifecycle import (
+    claim_next_intelligence_job,
+    execute_claimed_intelligence_job,
+    reclaim_expired_intelligence_leases,
+)
 from app.services.worker_service import (
     check_worker_instance_health,
     claim_next_job,
@@ -144,6 +149,42 @@ class ForensicWorkerRunner:
         self._in_flight.add(task)
         task.add_done_callback(self._in_flight.discard)
 
+    async def _spawn_claimed_intelligence_job(self, state_doc: dict[str, Any]) -> None:
+        async def _run() -> None:
+            try:
+                outcome = await execute_claimed_intelligence_job(
+                    self.db,
+                    state_doc,
+                    worker_id=self.worker_id,
+                )
+                logger.info(
+                    "Case relationship intelligence background job finished",
+                    extra={
+                        "event": "worker.intelligence_job_finished",
+                        "worker_id": self.worker_id,
+                        "case_id": str(state_doc.get("_id", "")),
+                        "outcome": outcome,
+                    },
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Case relationship intelligence job encountered error (%s)",
+                    type(exc).__name__,
+                    extra={
+                        "event": "worker.intelligence_job_error",
+                        "worker_id": self.worker_id,
+                        "case_id": str(state_doc.get("_id", "")),
+                        "error_type": type(exc).__name__,
+                    },
+                )
+            finally:
+                self._semaphore.release()
+                self._wake_event.set()
+
+        task = asyncio.create_task(_run())
+        self._in_flight.add(task)
+        task.add_done_callback(self._in_flight.discard)
+
     async def run_periodic_batch_reconciliation(
         self,
         *,
@@ -238,6 +279,14 @@ class ForensicWorkerRunner:
                 type(exc).__name__,
                 extra={"event": "worker.sweeper_error", "error_type": type(exc).__name__},
             )
+        try:
+            await reclaim_expired_intelligence_leases(self.db)
+        except Exception as exc:
+            logger.warning(
+                "Expired intelligence-lease sweeper encountered error (%s)",
+                type(exc).__name__,
+                extra={"event": "worker.intelligence_sweeper_error", "error_type": type(exc).__name__},
+            )
         await self.run_periodic_batch_reconciliation()
 
         dispatched = 0
@@ -266,11 +315,29 @@ class ForensicWorkerRunner:
                 )
                 break
 
-            if claimed is None:
+            if claimed is not None:
+                await self._spawn_claimed_job(claimed)
+                dispatched += 1
+                continue
+
+            # No primary forensic scan job available; claim a pending case intelligence job (fair FIFO)
+            claimed_intel: dict[str, Any] | None = None
+            try:
+                claimed_intel = await claim_next_intelligence_job(self.db, self.worker_id)
+            except Exception as exc:
+                self._semaphore.release()
+                logger.warning(
+                    "Intelligence job claim query failed (%s)",
+                    type(exc).__name__,
+                    extra={"event": "worker.intelligence_claim_error", "error_type": type(exc).__name__},
+                )
+                break
+
+            if claimed_intel is None:
                 self._semaphore.release()
                 break
 
-            await self._spawn_claimed_job(claimed)
+            await self._spawn_claimed_intelligence_job(claimed_intel)
             dispatched += 1
 
         return dispatched

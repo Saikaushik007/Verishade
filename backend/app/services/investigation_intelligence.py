@@ -34,7 +34,9 @@ from app.models.intelligence import (
     CaseRelationshipInsightsResponse,
     EvidenceRelationshipInsight,
     RelationshipCategory,
+    RelationshipLifecycleMetadata,
     RelationshipPagination,
+    RelationshipRecomputeResponse,
     SupportingObservation,
 )
 from app.models.security import UserPublic
@@ -46,6 +48,13 @@ from app.services.image_similarity import (
     hamming_distance,
     is_valid_phash,
     normalize_phash,
+)
+from app.services.relationship_lifecycle import (
+    RELATIONSHIP_ALGORITHM_VERSION,
+    has_persistent_intelligence_collections,
+    read_persistent_case_relationships,
+    schedule_case_relationship_recompute,
+    state_doc_to_lifecycle_metadata,
 )
 
 MAX_INTELLIGENCE_EVIDENCE = 100
@@ -506,7 +515,19 @@ async def get_case_relationship_insights(
     limit: int = 50,
     offset: int = 0,
 ) -> CaseRelationshipInsightsResponse:
-    """Authorize case access and derive bounded, explainable evidence relationship insights on demand."""
+    """Authorize case access and return explainable evidence relationship insights.
+
+    Stage 10.8 behavior:
+    - When persistent `case_evidence_relationships` and `case_intelligence_states` exist and
+      have been initialized for the case, serves directly from indexed persistent records
+      without full-case O(N^2) recomputation on page load, disclosing exact lifecycle/freshness
+      state (`complete`, `partial`, `stale`, `pending`, `failed`).
+    - When an algorithm version upgrade is detected on persisted state, marks results stale and
+      enqueues a deduplicated background recomputation.
+    - When no persistent state exists yet (legacy or first-read case), falls back cleanly to
+      bounded Stage 10.7 on-demand derivation for cases <= 100 items, or enqueues a background
+      persistent build for cases > 100 items.
+    """
     access = await authorize_case_access(
         db,
         case_id,
@@ -524,30 +545,143 @@ async def get_case_relationship_insights(
             detail="Relationship intelligence is only available for active (non-archived) cases.",
         )
 
-    fetch_limit = MAX_INTELLIGENCE_EVIDENCE + 1
-    try:
-        cursor = (
-            db.analyses.find(
-                {"owner_id": access.owner_id, "case_id": clean_case_id},
-                INTELLIGENCE_ANALYSIS_PROJECTION,
-            )
-            .sort([("upload_timestamp", -1), ("_id", -1)])
-            .limit(fetch_limit)
-        )
-        docs = await cursor.to_list(length=fetch_limit)
-    except DB_EXCEPTIONS as exc:
-        raise_db_unavailable(exc)
+    clean_window = max(MIN_TEMPORAL_WINDOW_SECONDS, min(int(temporal_window_seconds), MAX_TEMPORAL_WINDOW_SECONDS))
+    bounded_limit = max(1, min(int(limit), 100))
+    bounded_offset = max(0, int(offset))
 
-    response = derive_case_relationship_insights_from_documents(
-        case_doc=case_doc,
-        analysis_docs=docs[:MAX_INTELLIGENCE_EVIDENCE],
-        access_role=access.role,
-        temporal_window_seconds=temporal_window_seconds,
-        category_filter=category,
-        limit=limit,
-        offset=offset,
-        analyses_truncated=len(docs) > MAX_INTELLIGENCE_EVIDENCE,
-    )
+    response: CaseRelationshipInsightsResponse | None = None
+
+    if has_persistent_intelligence_collections(db):
+        try:
+            state_doc = await db.case_intelligence_states.find_one(
+                {"_id": clean_case_id, "owner_id": access.owner_id}
+            )
+            if state_doc is not None:
+                # Algorithm version drift detection: trigger automatic deduplicated background upgrade
+                if str(state_doc.get("algorithm_version") or "") != RELATIONSHIP_ALGORITHM_VERSION:
+                    state_doc, _ = await schedule_case_relationship_recompute(
+                        db,
+                        access.owner_id,
+                        clean_case_id,
+                        reason="algorithm_version_upgrade",
+                        force_full=True,
+                    )
+
+                if state_doc.get("last_computed_at") is not None or state_doc.get("status") in (
+                    "complete",
+                    "partial",
+                    "stale",
+                    "failed",
+                ):
+                    insights, summary, total_filtered, has_more, lifecycle = await read_persistent_case_relationships(
+                        db,
+                        owner_id=access.owner_id,
+                        case_id=clean_case_id,
+                        state_doc=state_doc,
+                        temporal_window_seconds=clean_window,
+                        category_filter=category,
+                        limit=bounded_limit,
+                        offset=bounded_offset,
+                    )
+                    response = CaseRelationshipInsightsResponse(
+                        case_id=clean_case_id,
+                        case_title=str(case_doc.get("title") or ""),
+                        case_status=str(case_doc.get("status") or "open"),
+                        access_role=access.role,
+                        derived_on_demand=False,
+                        trust_score_impact=0.0,
+                        temporal_window_seconds=clean_window,
+                        category_filter=category,
+                        generated_at=utc_now(),
+                        lifecycle=lifecycle,
+                        relationships=insights,
+                        summary=summary,
+                        pagination=RelationshipPagination(
+                            limit=bounded_limit,
+                            offset=bounded_offset,
+                            total=total_filtered,
+                            has_more=has_more,
+                        ),
+                        truncation_disclosure=state_doc.get("truncation_disclosure"),
+                        limitations=list(INTELLIGENCE_GLOBAL_LIMITATIONS),
+                    )
+                else:
+                    # Initial build is pending in background; disclose clearly without fabricating results
+                    lifecycle = state_doc_to_lifecycle_metadata(state_doc, is_persistent=True)
+                    response = CaseRelationshipInsightsResponse(
+                        case_id=clean_case_id,
+                        case_title=str(case_doc.get("title") or ""),
+                        case_status=str(case_doc.get("status") or "open"),
+                        access_role=access.role,
+                        derived_on_demand=False,
+                        trust_score_impact=0.0,
+                        temporal_window_seconds=clean_window,
+                        category_filter=category,
+                        generated_at=utc_now(),
+                        lifecycle=lifecycle,
+                        relationships=[],
+                        summary=CaseIntelligenceSummary(
+                            total_evidence_evaluated=0,
+                            total_relationships=0,
+                            returned_relationships=0,
+                        ),
+                        pagination=RelationshipPagination(
+                            limit=bounded_limit,
+                            offset=bounded_offset,
+                            total=0,
+                            has_more=False,
+                        ),
+                        truncation_disclosure="Initial persistent relationship computation is pending in the background worker.",
+                        limitations=list(INTELLIGENCE_GLOBAL_LIMITATIONS),
+                    )
+        except DB_EXCEPTIONS as exc:
+            raise_db_unavailable(exc)
+
+    if response is None:
+        fetch_limit = MAX_INTELLIGENCE_EVIDENCE + 1
+        try:
+            cursor = (
+                db.analyses.find(
+                    {"owner_id": access.owner_id, "case_id": clean_case_id},
+                    INTELLIGENCE_ANALYSIS_PROJECTION,
+                )
+                .sort([("upload_timestamp", -1), ("_id", -1)])
+                .limit(fetch_limit)
+            )
+            docs = await cursor.to_list(length=fetch_limit)
+        except DB_EXCEPTIONS as exc:
+            raise_db_unavailable(exc)
+
+        truncated = len(docs) > MAX_INTELLIGENCE_EVIDENCE
+        response = derive_case_relationship_insights_from_documents(
+            case_doc=case_doc,
+            analysis_docs=docs[:MAX_INTELLIGENCE_EVIDENCE],
+            access_role=access.role,
+            temporal_window_seconds=clean_window,
+            category_filter=category,
+            limit=bounded_limit,
+            offset=bounded_offset,
+            analyses_truncated=truncated,
+        )
+        response.lifecycle = RelationshipLifecycleMetadata(
+            status="partial" if truncated else "complete",
+            job_status="queued" if (truncated and has_persistent_intelligence_collections(db)) else "idle",
+            algorithm_version=RELATIONSHIP_ALGORITHM_VERSION,
+            last_computed_at=response.generated_at,
+            recompute_pending=bool(truncated and has_persistent_intelligence_collections(db)),
+            is_persistent=False,
+        )
+        if truncated and has_persistent_intelligence_collections(db):
+            try:
+                await schedule_case_relationship_recompute(
+                    db,
+                    access.owner_id,
+                    clean_case_id,
+                    reason="large_case_initial_backfill",
+                    force_full=True,
+                )
+            except DB_EXCEPTIONS:
+                pass
 
     await record_audit_event(
         action="case.view_relationship_insights",
@@ -561,6 +695,69 @@ async def get_case_relationship_insights(
             "category_filter": category,
             "temporal_window_seconds": response.temporal_window_seconds,
             "returned_relationships": response.summary.returned_relationships,
+            "lifecycle_status": response.lifecycle.status,
+            "is_persistent": response.lifecycle.is_persistent,
         },
     )
     return response
+
+
+async def trigger_case_relationship_recompute(
+    db: Any,
+    case_id: str,
+    *,
+    user: UserPublic,
+    request: Request,
+) -> RelationshipRecomputeResponse:
+    """Authorize owner/investigator and enqueue a deduplicated background relationship recomputation."""
+    access = await authorize_case_access(
+        db,
+        case_id,
+        user=user,
+        request=request,
+        required_role="case_investigator",
+        action="recompute_relationship_insights",
+    )
+    clean_case_id = access.case_id
+    if access.case_doc.get("status") not in ACTIVE_GRAPH_CASE_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail="Relationship recomputation is only available for active (non-archived) cases.",
+        )
+    if not has_persistent_intelligence_collections(db):
+        raise HTTPException(
+            status_code=503,
+            detail="Persistent relationship intelligence storage is not initialized.",
+        )
+
+    try:
+        state_doc, deduplicated = await schedule_case_relationship_recompute(
+            db,
+            access.owner_id,
+            clean_case_id,
+            reason="manual_recompute",
+            force_full=True,
+        )
+    except DB_EXCEPTIONS as exc:
+        raise_db_unavailable(exc)
+
+    lifecycle = state_doc_to_lifecycle_metadata(state_doc, is_persistent=True)
+    await record_audit_event(
+        action="case.recompute_relationship_insights",
+        resource_type="case",
+        resource_id=clean_case_id,
+        actor=user,
+        target_user_id=access.owner_id,
+        request=request,
+        details={
+            "actor_case_role": access.role,
+            "deduplicated": deduplicated,
+            "job_status": lifecycle.job_status,
+        },
+    )
+    return RelationshipRecomputeResponse(
+        case_id=clean_case_id,
+        accepted=True,
+        deduplicated=deduplicated,
+        lifecycle=lifecycle,
+    )

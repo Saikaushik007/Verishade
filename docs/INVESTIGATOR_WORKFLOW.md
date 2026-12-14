@@ -142,6 +142,29 @@ Stage 10.7 adds on-demand, case-scoped explainable relationship insights (`GET /
 - **Freshness, performance & privacy:** Derived on demand from a single bounded query (`MAX_INTELLIGENCE_EVIDENCE = 100`, capped at `500` deterministically ordered relationships, offset/limit paginated) using a sanitized projection excluding internal vault storage keys/paths. Always reflects current persisted case evidence without stale caches or N+1 queries.
 - **Scientific limitations:** `trust_score_impact = 0.0`. Heterogeneous signals are never merged into an authenticity score; missing provenance is surfaced as informational completeness context (never as tampering); temporal proximity does not imply causation or common origin.
 
+## Scalable Relationship Lifecycle & Persistent Intelligence (Stage 10.8)
+
+Stage 10.8 evolves relationship intelligence into a persistent, incremental, recoverable subsystem supporting cases larger than the Stage 10.7 on-demand evaluation cap (`MAX_PERSISTENT_CASE_EVIDENCE = 2000`, `INCREMENTAL_BATCH_SIZE = 50`) while preserving full backward compatibility with `GET /api/v1/cases/{case_id}/intelligence/relationships`.
+
+- **Persistent Collections & Index Design (`backend/app/db/indexes.py`):**
+  - `case_evidence_relationships`: Stores sanitized, canonically ordered (`source_id < target_id`) derived relationships with deterministic `_id` (`{case_id}:{category}:{source_id}:{target_id}`), `source_fingerprint`/`target_fingerprint`, `algorithm_version` (`10.8.1`), `freshness_state` (`fresh` | `stale`), `created_at`, and `last_validated_at`. Never stores internal vault storage paths or artifact keys. Indexed by `uq_case_rel_owner_case_cat_pair`, `ix_case_rel_owner_case_order`, `ix_case_rel_owner_case_source`, and `ix_case_rel_owner_case_target`.
+  - `case_intelligence_states`: One document per `(owner_id, case_id)` (`uq_case_intel_owner_case`) tracking computation lifecycle (`pending` | `complete` | `partial` | `stale` | `failed`), worker job state (`idle` | `queued` | `processing` | `retry_wait` | `failed`), bounded invalidation queues (`pending_evidence_ids`, `removed_evidence_ids`), and four-predicate worker lease fencing (`ix_case_intel_dispatch`, `ix_case_intel_processing_lease`). Structurally suppresses duplicate active jobs per case.
+  - Additive case-scoped candidate indexes on `analyses`: `ix_analyses_owner_case_sha256`, `ix_analyses_owner_case_phash_bands` (4x16-bit pigeonhole bands), `ix_analyses_owner_case_prov_manifest` (`provenance.manifest_found == True`), alongside existing `ix_analyses_owner_case_uploaded_id` for bounded 24h temporal window queries.
+- **Incremental Computation & Invalidation Rules:**
+  - Uploading, attaching, detaching, reassigning, or deleting case evidence enqueues only the affected `investigation_id` without full-case recomputation.
+  - Removed/deleted evidence immediately marks referencing persisted relationships `freshness_state = "stale"` until the worker removes them via indexed `source_id`/`target_id` queries.
+  - Algorithm version drift (`algorithm_version != 10.8.1`) automatically flags state `stale` and schedules a deduplicated background upgrade.
+  - Failed or interrupted updates never erase previously valid relationships; stale or partial states are explicitly disclosed via `lifecycle` metadata in API responses and the Case Workspace UI.
+  - Note on category limitations: C2PA `assertions`/`ingredients` are nested variable arrays, so provenance candidate retrieval narrows to `provenance.manifest_found == True` (capped at `MAX_CANDIDATES_PER_SIGNAL = 200`); legacy images lacking `phash_bands` use a bounded fallback (`LEGACY_CASE_PHASH_FALLBACK_LIMIT = 100`).
+- **Durable Worker Integration & Recovery:**
+  - Integrated directly into `ForensicWorkerRunner` (no competing queue; standalone MongoDB compatible without multi-document transactions).
+  - Enforces four-predicate lease fencing (`_id`, `job_status="processing"`, `worker_id`, `lease_token`, `lease_generation`, `lease_expires_at > now`), expired-lease reclamation (`reclaim_expired_intelligence_leases`), bounded exponential backoff (`max_attempts = 5`), and fair FIFO dispatch across cases.
+- **API & Role Boundaries:**
+  - `GET /api/v1/cases/{case_id}/intelligence/relationships` (`case_viewer` minimum): Serves persisted relationships with `lifecycle` metadata and query-time temporal window filtering (`60..86400`s) without recomputation; falls back cleanly to Stage 10.7 on-demand derivation for legacy uninitialized cases <= 100 items.
+  - `POST /api/v1/cases/{case_id}/intelligence/relationships/recompute` (`case_investigator` minimum; `case_viewer` receives `403`, revoked/outsiders `404`, archived `400`): Enqueues a deduplicated background recomputation (`202 Accepted`) and records `case.recompute_relationship_insights` audit events.
+- **Reproducible Scalability Benchmark (`backend/benchmarks/relationship_scalability_benchmark.py`):**
+  - Measured across synthetic cases (`N = 50, 100, 250, 500`, in-memory indexed store): Stage 10.7 truncates at 100 items (`107` relationships at `N=250`/`500`), whereas Stage 10.8 evaluates all `250`/`500` items (`1,140` / `3,480` persisted relationships) and performs single-evidence incremental updates with a constant **5 bounded candidate queries** (1 per signal category) and **59–392 KB** peak memory. Live MongoDB index enforcement is verified separately in `TestStage108LiveMongoScalableIntelligence`.
+
 ## Scientific Limitations
 
 - Machine-generated signals and derived tasks are investigative aids, not investigator conclusions.

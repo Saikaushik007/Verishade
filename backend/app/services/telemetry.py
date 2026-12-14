@@ -204,4 +204,73 @@ class OperationalMetrics:
         }
 
 
+class IntelligenceOperationalMetrics:
+    """Bounded, zero-PII operational metrics for Stage 10.9 relationship intelligence jobs."""
+
+    def __init__(self, *, window: int = 500) -> None:
+        self._window = window
+        self._lock = Lock()
+        self.reset()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._jobs_completed = 0
+            self._jobs_partial = 0
+            self._jobs_failed = 0
+            self._retries_scheduled = 0
+            self._retries_exhausted = 0
+            self._reclaimed_leases = 0
+            self._duplicate_suppressed = 0
+            self._queue_wait_ms: deque[float] = deque(maxlen=self._window)
+            self._processing_ms: deque[float] = deque(maxlen=self._window)
+
+    def record_completion(
+        self,
+        *,
+        outcome: str,
+        queue_wait_ms: float | None = None,
+        processing_ms: float | None = None,
+    ) -> None:
+        with self._lock:
+            if outcome == "complete":
+                self._jobs_completed += 1
+            elif outcome == "partial":
+                self._jobs_partial += 1
+            elif outcome == "retry_wait":
+                self._retries_scheduled += 1
+            elif outcome == "failed":
+                self._jobs_failed += 1
+                self._retries_exhausted += 1
+            if queue_wait_ms is not None:
+                self._queue_wait_ms.append(max(0.0, float(queue_wait_ms)))
+            if processing_ms is not None:
+                self._processing_ms.append(max(0.0, float(processing_ms)))
+
+    def record_lease_reclaim(self, *, reclaimed: int = 0, failed_exhausted: int = 0) -> None:
+        with self._lock:
+            self._reclaimed_leases += max(0, int(reclaimed))
+            if failed_exhausted > 0:
+                self._jobs_failed += int(failed_exhausted)
+                self._retries_exhausted += int(failed_exhausted)
+
+    def record_duplicate_suppressed(self) -> None:
+        with self._lock:
+            self._duplicate_suppressed += 1
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "jobs_completed": self._jobs_completed,
+                "jobs_partial": self._jobs_partial,
+                "jobs_failed": self._jobs_failed,
+                "retries_scheduled": self._retries_scheduled,
+                "retries_exhausted": self._retries_exhausted,
+                "reclaimed_leases": self._reclaimed_leases,
+                "duplicate_suppressed": self._duplicate_suppressed,
+                "queue_wait_ms": _compute_latency_summary(list(self._queue_wait_ms)),
+                "processing_duration_ms": _compute_latency_summary(list(self._processing_ms)),
+            }
+
+
 operational_metrics = OperationalMetrics()
+intelligence_metrics = IntelligenceOperationalMetrics()

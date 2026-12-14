@@ -30,7 +30,7 @@ import re
 import secrets
 from typing import Any
 
-from pymongo import ReturnDocument
+from pymongo import ReturnDocument, UpdateOne
 
 from app.core.security import utc_now
 from app.db.mongodb import DB_EXCEPTIONS
@@ -48,6 +48,7 @@ from app.services.image_similarity import (
     normalize_phash,
     safe_phash_bands,
 )
+from app.services.telemetry import intelligence_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -562,11 +563,16 @@ def state_doc_to_lifecycle_metadata(
     )
     last_err = state_doc.get("last_error")
     err_msg = str(last_err.get("message"))[:300] if isinstance(last_err, dict) and last_err.get("message") else None
+    attempt = int(state_doc.get("attempt", 0))
+    max_attempts = int(state_doc.get("max_attempts", INTELLIGENCE_JOB_MAX_ATTEMPTS))
+    retries_exhausted = job_status == "failed" and attempt >= max_attempts
+    last_computed = _normalize_dt(state_doc.get("last_computed_at"))
+    total_rels = int(state_doc.get("total_relationships", 0))
     return RelationshipLifecycleMetadata(
         status=status,  # type: ignore[arg-type]
         job_status=job_status,  # type: ignore[arg-type]
         algorithm_version=alg_ver,
-        last_computed_at=_normalize_dt(state_doc.get("last_computed_at")),
+        last_computed_at=last_computed,
         last_invalidated_at=_normalize_dt(state_doc.get("last_invalidated_at")),
         invalidation_reason=state_doc.get("invalidation_reason"),
         pending_evidence_count=len(pending_ids),
@@ -575,6 +581,12 @@ def state_doc_to_lifecycle_metadata(
         recompute_pending=recompute_pending,
         is_persistent=is_persistent,
         last_error_message=err_msg,
+        attempt=attempt,
+        max_attempts=max_attempts,
+        retries_exhausted=retries_exhausted,
+        last_duration_ms=state_doc.get("last_duration_ms"),
+        queue_wait_ms=state_doc.get("queue_wait_ms"),
+        previous_results_available=bool(last_computed is not None or total_rels > 0),
     )
 
 
@@ -623,6 +635,7 @@ async def invalidate_case_relationships_for_evidence_added(
                         "attempt": 0,
                         "max_attempts": INTELLIGENCE_JOB_MAX_ATTEMPTS,
                         "next_retry_at": ts,
+                        "queued_at": ts,
                         "last_error": None,
                         "removed_evidence_ids": [],
                     },
@@ -646,9 +659,12 @@ async def invalidate_case_relationships_for_evidence_added(
         }
         if existing.get("job_status") not in ("queued", "processing"):
             update_set["job_status"] = "queued"
+            update_set["queued_at"] = ts
             update_set["next_retry_at"] = ts
             update_set["attempt"] = 0
             update_set["last_error"] = None
+        else:
+            intelligence_metrics.record_duplicate_suppressed()
 
         await db.case_intelligence_states.update_one(
             {"_id": case_id, "owner_id": owner_id},
@@ -707,9 +723,12 @@ async def invalidate_case_relationships_for_evidence_removed(
         }
         if existing.get("job_status") not in ("queued", "processing"):
             update_set["job_status"] = "queued"
+            update_set["queued_at"] = ts
             update_set["next_retry_at"] = ts
             update_set["attempt"] = 0
             update_set["last_error"] = None
+        else:
+            intelligence_metrics.record_duplicate_suppressed()
 
         await db.case_intelligence_states.update_one(
             {"_id": case_id, "owner_id": owner_id},
@@ -772,6 +791,7 @@ async def schedule_case_relationship_recompute(
             "lease_expires_at": None,
             "attempt": 0,
             "max_attempts": INTELLIGENCE_JOB_MAX_ATTEMPTS,
+            "queued_at": ts,
             "next_retry_at": ts,
             "last_error": None,
         }
@@ -797,9 +817,12 @@ async def schedule_case_relationship_recompute(
         update_set["status"] = "stale"
     if not already_active:
         update_set["job_status"] = "queued"
+        update_set["queued_at"] = ts
         update_set["next_retry_at"] = ts
         update_set["attempt"] = 0
         update_set["last_error"] = None
+    else:
+        intelligence_metrics.record_duplicate_suppressed()
 
     updated = await db.case_intelligence_states.find_one_and_update(
         {"_id": case_id, "owner_id": owner_id},
@@ -898,6 +921,8 @@ async def reclaim_expired_intelligence_leases(
             )
             if getattr(res, "modified_count", 0) > 0:
                 reclaimed += 1
+    if reclaimed or failed:
+        intelligence_metrics.record_lease_reclaim(reclaimed=reclaimed, failed_exhausted=failed)
     return {"reclaimed": reclaimed, "failed": failed}
 
 
@@ -929,6 +954,7 @@ async def claim_next_intelligence_job(
                 "worker_id": worker_id,
                 "lease_token": lease_token,
                 "lease_expires_at": ts + timedelta(seconds=max(5, int(lease_seconds))),
+                "started_at": ts,
                 "updated_at": ts,
             },
             "$inc": {"attempt": 1, "lease_generation": 1},
@@ -946,6 +972,7 @@ async def _fetch_indexed_candidates_for_item(
     case_id: str,
     item: dict[str, Any],
     query_metrics: dict[str, int] | None = None,
+    check_legacy_phash: bool = True,
 ) -> tuple[dict[str, dict[str, Any]], bool]:
     """Retrieve bounded same-case candidates for `item` using indexed queries per signal category.
 
@@ -997,7 +1024,7 @@ async def _fetch_indexed_candidates_for_item(
             MAX_CANDIDATES_PER_SIGNAL,
             "phash_band_queries",
         )
-    if item["is_image"] and item["phash"]:
+    if item["is_image"] and item["phash"] and check_legacy_phash:
         # Bounded legacy fallback for same-case images without persisted `phash_bands`
         await _ingest_cursor(
             {
@@ -1064,11 +1091,20 @@ async def _upsert_relationships_for_item(
     item: dict[str, Any],
     candidates: dict[str, dict[str, Any]],
     now: datetime,
+    only_canonical_forward: bool = False,
 ) -> int:
     """Derive and idempotently upsert persisted relationships between `item` and `candidates`."""
     upserted = 0
     valid_doc_ids: set[str] = set()
+    bulk_ops: list[UpdateOne] = []
+    fallback_docs: list[tuple[str, dict[str, Any]]] = []
+    use_bulk = callable(getattr(db.case_evidence_relationships, "bulk_write", None))
+
     for cand in candidates.values():
+        if only_canonical_forward and cand["id"] < item["id"]:
+            # During full-case recomputation, (cand, item) is evaluated when `cand` is processed,
+            # avoiding redundant 2x derivation and MongoDB writes per pair.
+            continue
         pair_insights = derive_pair_relationships(
             item,
             cand,
@@ -1087,29 +1123,50 @@ async def _upsert_relationships_for_item(
             )
             valid_doc_ids.add(doc["_id"])
             doc_no_id = {k: v for k, v in doc.items() if k != "_id"}
+            if use_bulk:
+                bulk_ops.append(
+                    UpdateOne(
+                        {"_id": doc["_id"]},
+                        {"$set": doc_no_id, "$setOnInsert": {"created_at": now}},
+                        upsert=True,
+                    )
+                )
+            else:
+                fallback_docs.append((doc["_id"], doc_no_id))
+            upserted += 1
+
+    if use_bulk and bulk_ops:
+        await db.case_evidence_relationships.bulk_write(bulk_ops, ordered=False)
+    elif fallback_docs:
+        for doc_id, doc_no_id in fallback_docs:
             await db.case_evidence_relationships.update_one(
-                {"_id": doc["_id"]},
+                {"_id": doc_id},
                 {"$set": doc_no_id, "$setOnInsert": {"created_at": now}},
                 upsert=True,
             )
-            upserted += 1
 
-    # Remove any previously persisted relationships for `item` that are no longer valid
-    # (e.g., if source observations changed on re-evaluation) without touching unrelated pairs.
-    existing_cursor = db.case_evidence_relationships.find(
-        {"owner_id": owner_id, "case_id": case_id, "source_id": item["id"]},
-        {"_id": 1},
-    )
-    for row in await existing_cursor.to_list(length=MAX_CANDIDATES_PER_SIGNAL * 4):
-        if row["_id"] not in valid_doc_ids:
-            await db.case_evidence_relationships.delete_one({"_id": row["_id"], "owner_id": owner_id, "case_id": case_id})
-    existing_target_cursor = db.case_evidence_relationships.find(
-        {"owner_id": owner_id, "case_id": case_id, "target_id": item["id"]},
-        {"_id": 1},
-    )
-    for row in await existing_target_cursor.to_list(length=MAX_CANDIDATES_PER_SIGNAL * 4):
-        if row["_id"] not in valid_doc_ids:
-            await db.case_evidence_relationships.delete_one({"_id": row["_id"], "owner_id": owner_id, "case_id": case_id})
+    if not only_canonical_forward:
+        # Remove any previously persisted relationships for `item` that are no longer valid
+        # (e.g., if source observations changed on incremental re-evaluation) without touching unrelated pairs.
+        stale_ids: list[str] = []
+        existing_cursor = db.case_evidence_relationships.find(
+            {"owner_id": owner_id, "case_id": case_id, "source_id": item["id"]},
+            {"_id": 1},
+        )
+        for row in await existing_cursor.to_list(length=MAX_CANDIDATES_PER_SIGNAL * 4):
+            if row["_id"] not in valid_doc_ids:
+                stale_ids.append(row["_id"])
+        existing_target_cursor = db.case_evidence_relationships.find(
+            {"owner_id": owner_id, "case_id": case_id, "target_id": item["id"]},
+            {"_id": 1},
+        )
+        for row in await existing_target_cursor.to_list(length=MAX_CANDIDATES_PER_SIGNAL * 4):
+            if row["_id"] not in valid_doc_ids:
+                stale_ids.append(row["_id"])
+        if stale_ids:
+            await db.case_evidence_relationships.delete_many(
+                {"_id": {"$in": stale_ids}, "owner_id": owner_id, "case_id": case_id}
+            )
 
     return upserted
 
@@ -1229,6 +1286,20 @@ async def execute_claimed_intelligence_job(
         candidate_truncated = False
         processed_pending_ids: list[str] = []
 
+        # Single bounded check to skip legacy pHash fallback scans when all case images have phash_bands
+        has_legacy_phash = (
+            await db.analyses.find_one(
+                {
+                    "owner_id": owner_id,
+                    "case_id": case_id,
+                    "metadata.forensics.phash_bands": {"$exists": False},
+                    "metadata.forensics.perceptual_hash": {"$exists": True},
+                },
+                {"_id": 1},
+            )
+            is not None
+        )
+
         if do_full:
             # Mark existing relationships stale BEFORE recomputing so failures never erase valid history.
             await db.case_evidence_relationships.update_many(
@@ -1254,6 +1325,7 @@ async def execute_claimed_intelligence_job(
                     case_id=case_id,
                     item=rec,
                     query_metrics=query_metrics,
+                    check_legacy_phash=has_legacy_phash,
                 )
                 if trunc:
                     candidate_truncated = True
@@ -1264,6 +1336,7 @@ async def execute_claimed_intelligence_job(
                     item=rec,
                     candidates=candidates,
                     now=ts,
+                    only_canonical_forward=True,
                 )
                 processed_pending_ids.append(rec["id"])
 
@@ -1311,6 +1384,7 @@ async def execute_claimed_intelligence_job(
                                 case_id=case_id,
                                 item=rec,
                                 query_metrics=query_metrics,
+                                check_legacy_phash=has_legacy_phash,
                             )
                             if trunc:
                                 candidate_truncated = True
@@ -1354,6 +1428,14 @@ async def execute_claimed_intelligence_job(
         next_job_status = "queued" if more_work else "idle"
 
         finished_at = now or utc_now()
+        started_dt = _normalize_dt(state_doc.get("started_at")) or ts
+        queued_dt = _normalize_dt(state_doc.get("queued_at"))
+        duration_ms = round(max(0.0, (finished_at - started_dt).total_seconds() * 1000.0), 2)
+        queue_wait_ms = (
+            round(max(0.0, (started_dt - queued_dt).total_seconds() * 1000.0), 2)
+            if queued_dt is not None
+            else None
+        )
         updated = await db.case_intelligence_states.find_one_and_update(
             _active_intel_lease_filter(
                 case_id,
@@ -1375,12 +1457,15 @@ async def execute_claimed_intelligence_job(
                     "incomplete_warnings": warnings,
                     "truncation_disclosure": trunc_text,
                     "last_computed_at": finished_at,
+                    "last_duration_ms": duration_ms,
+                    "queue_wait_ms": queue_wait_ms,
                     "updated_at": finished_at,
                     "worker_id": None,
                     "lease_token": None,
                     "lease_expires_at": None,
                     "attempt": 0,
                     "next_retry_at": finished_at if more_work else None,
+                    "queued_at": finished_at if more_work else None,
                     "last_error": None,
                 },
                 "$pull": {
@@ -1393,10 +1478,17 @@ async def execute_claimed_intelligence_job(
         )
         if updated is None:
             return "lease_lost"
+        intelligence_metrics.record_completion(
+            outcome=final_status,
+            queue_wait_ms=queue_wait_ms,
+            processing_ms=duration_ms,
+        )
         return final_status
 
     except Exception as exc:
         err_now = now or utc_now()
+        started_dt = _normalize_dt(state_doc.get("started_at")) or ts
+        duration_ms = round(max(0.0, (err_now - started_dt).total_seconds() * 1000.0), 2)
         sanitized_msg = "Temporary database error during relationship computation." if isinstance(exc, DB_EXCEPTIONS) else "Unexpected error during relationship computation."
         err_code = "DATABASE_UNAVAILABLE" if isinstance(exc, DB_EXCEPTIONS) else "COMPUTATION_ERROR"
         if attempt >= max_attempts:
@@ -1415,12 +1507,14 @@ async def execute_claimed_intelligence_job(
                         "worker_id": None,
                         "lease_token": None,
                         "lease_expires_at": None,
+                        "last_duration_ms": duration_ms,
                         "updated_at": err_now,
                         "last_error": {"code": err_code, "message": sanitized_msg, "at": err_now},
                     },
                     "$inc": {"lease_generation": 1},
                 },
             )
+            intelligence_metrics.record_completion(outcome="failed", processing_ms=duration_ms)
             return "failed"
 
         backoff = min(INTELLIGENCE_RETRY_MAX_SECONDS, INTELLIGENCE_RETRY_BASE_SECONDS * (2 ** max(0, attempt - 1)))
@@ -1440,12 +1534,14 @@ async def execute_claimed_intelligence_job(
                     "lease_token": None,
                     "lease_expires_at": None,
                     "next_retry_at": err_now + timedelta(seconds=backoff),
+                    "last_duration_ms": duration_ms,
                     "updated_at": err_now,
                     "last_error": {"code": err_code, "message": sanitized_msg, "at": err_now},
                 },
                 "$inc": {"lease_generation": 1},
             },
         )
+        intelligence_metrics.record_completion(outcome="retry_wait", processing_ms=duration_ms)
         return "retry_wait"
 
 
@@ -1517,3 +1613,74 @@ async def read_persistent_case_relationships(
         is_persistent=True,
     )
     return insights, summary, total_filtered, has_more, lifecycle
+
+
+async def get_intelligence_queue_metrics(db: Any) -> dict[str, Any]:
+    """Return bounded, zero-PII operational diagnostics for relationship intelligence queues."""
+    telemetry_snap = intelligence_metrics.snapshot()
+    fallback = {
+        "persistent_enabled": False,
+        "queue_depth": {
+            "queued": 0,
+            "processing": 0,
+            "retry_wait": 0,
+            "failed_exhausted": 0,
+        },
+        "case_states": {
+            "pending": 0,
+            "complete": 0,
+            "partial": 0,
+            "stale": 0,
+            "failed": 0,
+        },
+        "stale_relationships": 0,
+        "last_successful_computation_at": None,
+        "telemetry": telemetry_snap,
+    }
+    if not has_persistent_intelligence_collections(db):
+        return fallback
+
+    try:
+        states = db.case_intelligence_states
+        rels = db.case_evidence_relationships
+        queued = await states.count_documents({"job_status": "queued"})
+        processing = await states.count_documents({"job_status": "processing"})
+        retry_wait = await states.count_documents({"job_status": "retry_wait"})
+        failed_exhausted = await states.count_documents({"job_status": "failed"})
+
+        pending_cases = await states.count_documents({"status": "pending"})
+        complete_cases = await states.count_documents({"status": "complete"})
+        partial_cases = await states.count_documents({"status": "partial"})
+        stale_cases = await states.count_documents({"status": "stale"})
+        failed_cases = await states.count_documents({"status": "failed"})
+
+        stale_rels = await rels.count_documents({"freshness_state": "stale"})
+        latest_row = await (
+            states.find({"last_computed_at": {"$ne": None}}, {"last_computed_at": 1})
+            .sort([("last_computed_at", -1)])
+            .limit(1)
+            .to_list(length=1)
+        )
+        latest_dt = _normalize_dt(latest_row[0].get("last_computed_at")) if latest_row else None
+    except Exception:
+        return fallback
+
+    return {
+        "persistent_enabled": True,
+        "queue_depth": {
+            "queued": int(queued),
+            "processing": int(processing),
+            "retry_wait": int(retry_wait),
+            "failed_exhausted": int(failed_exhausted),
+        },
+        "case_states": {
+            "pending": int(pending_cases),
+            "complete": int(complete_cases),
+            "partial": int(partial_cases),
+            "stale": int(stale_cases),
+            "failed": int(failed_cases),
+        },
+        "stale_relationships": int(stale_rels),
+        "last_successful_computation_at": latest_dt.isoformat().replace("+00:00", "Z") if latest_dt else None,
+        "telemetry": telemetry_snap,
+    }

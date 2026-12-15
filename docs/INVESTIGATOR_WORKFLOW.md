@@ -185,6 +185,17 @@ Stage 10.8 evolves relationship intelligence into a persistent, incremental, rec
 - **Supporting-Observation Drill-Down:**
   - Each relationship card in `CaseEvidenceGraphPanel` displays its `Fresh`/`Stale` pill and an `Inspect observations` toggle revealing exact compared `field_path`, `source_value` vs `target_value`, `detail`, and `missing_information` caveats without exposing internal storage keys.
 
+## Legacy Provenance Backfill CLI & Dossier Lifecycle Alignment (Stage 10.11)
+
+- **Backfill CLI (`backend/scripts/backfill_provenance_ref_keys.py`):**
+  - Dry-run by default; requires `--apply` for writes. Reuses `compute_provenance_ref_keys()` and modifies **only** `provenance.normalized_ref_keys` (never overwrites existing normalized keys, verdicts, hashes, trust scores, or original provenance metadata).
+  - Supports `--batch-size` (1..500), `--max-records` (1..50000), and `--checkpoint-file` for deterministic `_id`-ordered restart/resume. Improves indexed provenance lookup coverage; does **not** establish the truth of provenance claims.
+  - Examples:
+    - `PYTHONPATH=backend python backend/scripts/backfill_provenance_ref_keys.py`
+    - `PYTHONPATH=backend python backend/scripts/backfill_provenance_ref_keys.py --apply --batch-size 100 --max-records 1000 --checkpoint-file /tmp/prov_backfill.json`
+- **Case Forensic Dossier PDF (`case_report.py`):**
+  - Section 3 now includes a bounded **Persisted Relationship Lifecycle** summary (`status`, `job_status`, `last_computed_at`, `stale_relationship_count`, `pending_evidence_count`, `previous_results_available`, `retries_exhausted`, sanitized `last_error_message`, and `truncation_disclosure`), or explicitly reports `Unavailable` on legacy cases without persisted lifecycle metadata.
+
 ## Scientific Limitations
 
 - Machine-generated signals and derived tasks are investigative aids, not investigator conclusions.

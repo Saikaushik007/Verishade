@@ -114,6 +114,8 @@ class CaseDossierData:
     timeline: CaseTimelineResponse
     validation_summary: ForensicValidationSummaryResponse | None
     signing_status: PackageSigningStatusResponse | None
+    relationship_lifecycle: Any = None
+    relationship_truncation_disclosure: str | None = None
     max_rendered_evidence: int = MAX_DOSSIER_RENDERED_EVIDENCE_ROWS
     max_rendered_edges: int = MAX_DOSSIER_RENDERED_GRAPH_EDGES
     max_rendered_timeline_events: int = MAX_DOSSIER_RENDERED_TIMELINE_EVENTS
@@ -441,6 +443,60 @@ def create_case_pdf_report(data: CaseDossierData) -> bytes:
     )
     if data.graph.truncation.disclosure:
         content.append(Paragraph(_pdf_escape(data.graph.truncation.disclosure, max_len=400), note_style))
+
+    # Persisted Relationship Lifecycle Summary (Stage 10.11)
+    lc = data.relationship_lifecycle
+    if lc is None:
+        content.append(
+            Paragraph(
+                "<b>Persisted Relationship Lifecycle:</b> Unavailable (legacy case without persisted relationship lifecycle metadata).",
+                note_style,
+            )
+        )
+    else:
+        lc_status = _pdf_escape(str(getattr(lc, "status", "unknown")), max_len=40)
+        lc_job = _pdf_escape(str(getattr(lc, "job_status", "idle")), max_len=40)
+        lc_last = _format_ts(getattr(lc, "last_computed_at", None))
+        lc_stale = int(getattr(lc, "stale_relationship_count", 0))
+        lc_pending = int(getattr(lc, "pending_evidence_count", 0))
+        lc_exhausted = bool(getattr(lc, "retries_exhausted", False))
+        lc_prev = bool(getattr(lc, "previous_results_available", False))
+        content.append(
+            Paragraph(
+                f"<b>Persisted Relationship Lifecycle:</b> Status: <b>{lc_status}</b> · "
+                f"Worker job: {lc_job} · Last computed: {_pdf_escape(lc_last, max_len=64)} · "
+                f"Stale relationships: <b>{lc_stale}</b> · Pending items: <b>{lc_pending}</b> · "
+                f"Previous results available: {'Yes' if lc_prev else 'No'}"
+                + (" · <b>Retries exhausted</b>" if lc_exhausted else ""),
+                body_style,
+            )
+        )
+        if lc_status in ("stale", "failed") and lc_prev:
+            content.append(
+                Paragraph(
+                    "Notice: Previously computed relationships remain available for reference but are NOT marked current.",
+                    note_style,
+                )
+            )
+        if getattr(lc, "last_error_message", None):
+            content.append(
+                Paragraph(
+                    f"<b>Last Lifecycle Error:</b> {_pdf_escape(str(lc.last_error_message), max_len=240)}",
+                    note_style,
+                )
+            )
+        if data.relationship_truncation_disclosure:
+            content.append(
+                Paragraph(_pdf_escape(data.relationship_truncation_disclosure, max_len=360), note_style)
+            )
+    content.append(
+        Paragraph(
+            "Epistemic Note: Verified facts (exact SHA-256), analytical observations (pHash), declared provenance (C2PA), "
+            "and unverified hypotheses (temporal proximity) are strictly separated with 0.0 trust-score impact. "
+            "Temporal correlation is not proof of causation, and shared provenance declarations do not establish authorship.",
+            note_style,
+        )
+    )
 
     if not data.graph.edges:
         content.append(Paragraph("No case-scoped graph relationships derived among attached investigations.", note_style))
@@ -808,6 +864,31 @@ async def build_case_dossier_pdf(
     except Exception:
         signing_status = None
 
+    relationship_lifecycle = None
+    relationship_truncation_disclosure = None
+    try:
+        from app.services.relationship_lifecycle import (
+            has_persistent_intelligence_collections,
+            state_doc_to_lifecycle_metadata,
+        )
+
+        if has_persistent_intelligence_collections(db):
+            state_doc = await db.case_intelligence_states.find_one(
+                {"_id": clean_case_id, "owner_id": access.owner_id}
+            )
+            if state_doc is not None:
+                stale_cnt = await db.case_evidence_relationships.count_documents(
+                    {"owner_id": access.owner_id, "case_id": clean_case_id, "freshness_state": "stale"}
+                )
+                relationship_lifecycle = state_doc_to_lifecycle_metadata(
+                    state_doc,
+                    stale_relationship_count=int(stale_cnt),
+                    is_persistent=True,
+                )
+                relationship_truncation_disclosure = state_doc.get("truncation_disclosure")
+    except Exception:
+        relationship_lifecycle = None
+
     hold_active = case_has_active_hold(case_doc)
     raw_hold = case_doc.get("retention_hold") if isinstance(case_doc.get("retention_hold"), dict) else {}
 
@@ -828,6 +909,8 @@ async def build_case_dossier_pdf(
         timeline=timeline,
         validation_summary=validation_summary,
         signing_status=signing_status,
+        relationship_lifecycle=relationship_lifecycle,
+        relationship_truncation_disclosure=relationship_truncation_disclosure,
         max_rendered_evidence=max_rendered_evidence,
         max_rendered_edges=max_rendered_edges,
         max_rendered_timeline_events=max_rendered_timeline_events,

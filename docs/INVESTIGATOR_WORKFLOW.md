@@ -174,6 +174,17 @@ Stage 10.8 evolves relationship intelligence into a persistent, incremental, rec
   - `RelationshipLifecycleMetadata` surfaces `attempt`, `max_attempts`, `retries_exhausted`, `last_duration_ms`, `queue_wait_ms`, and `previous_results_available`.
   - When retries are exhausted (`status = "failed"`, `retries_exhausted = true`), previously valid relationships remain visible with explicit warning that they are **not** marked current; `case_owner` / `case_investigator` users can trigger safe recovery via `POST /api/v1/cases/{case_id}/intelligence/relationships/recompute` (resets `attempt = 0` and re-queues cleanly), while `case_viewer` remains read-only (`403`).
 
+## Provenance Indexing, Scale Validation & Observation Drill-Down (Stage 10.10)
+
+- **Selective Provenance Candidate Retrieval (`ix_analyses_owner_case_prov_ref_keys`):**
+  - `compute_provenance_ref_keys` deterministically normalizes offline C2PA `signer` (`signer:<lowercase_trimmed_120>`), `assertions` (`assertion:<label>`), and `ingredients` (`ingredient:<title_or_id>`) into `provenance.normalized_ref_keys` (capped at 50 keys).
+  - Queries use the partial multikey index `ix_analyses_owner_case_prov_ref_keys` (`(owner_id, case_id, provenance.normalized_ref_keys, _id)`) rather than scanning all `manifest_found == True` documents, followed by exact signer/assertion intersection in `derive_pair_relationships`.
+  - Legacy records lacking `normalized_ref_keys` are handled via a bounded fallback (`LEGACY_CASE_PROV_FALLBACK_LIMIT = 100`), which is automatically skipped when all case records have normalized keys.
+- **Scale & Concurrency Validation (`TestStage1010LiveMongoScaleAndConcurrency`):**
+  - Live MongoDB 7 benchmarks validate `N = 250, 500, 1000` with `explain("executionStats")` comparing `provenance_ref_keys_selective` vs `provenance_manifest_legacy`, plus concurrent evidence invalidations, duplicate recompute suppression, and sustained multi-case worker throughput.
+- **Supporting-Observation Drill-Down:**
+  - Each relationship card in `CaseEvidenceGraphPanel` displays its `Fresh`/`Stale` pill and an `Inspect observations` toggle revealing exact compared `field_path`, `source_value` vs `target_value`, `detail`, and `missing_information` caveats without exposing internal storage keys.
+
 ## Scientific Limitations
 
 - Machine-generated signals and derived tasks are investigative aids, not investigator conclusions.

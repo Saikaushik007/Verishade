@@ -136,6 +136,20 @@ async def ensure_security_indexes(db: Any) -> bool:
                 "provenance.manifest_found": True,
             },
         )
+        # Stage 10.10 selective multikey index on normalized provenance signer/assertion/ingredient keys
+        await db.analyses.create_index(
+            [
+                ("owner_id", ASCENDING),
+                ("case_id", ASCENDING),
+                ("provenance.normalized_ref_keys", ASCENDING),
+                ("_id", ASCENDING),
+            ],
+            name="ix_analyses_owner_case_prov_ref_keys",
+            partialFilterExpression={
+                "case_id": {"$type": "string"},
+                "provenance.normalized_ref_keys": {"$exists": True},
+            },
+        )
 
         await db.cases.create_index(
             [("owner_id", ASCENDING), ("updated_at", DESCENDING)],

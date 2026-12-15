@@ -60,6 +60,7 @@ export default function CaseEvidenceGraphPanel({ caseId, caseStatus, onOpenInves
   const [insightsError, setInsightsError] = useState('');
   const [recomputingInsights, setRecomputingInsights] = useState(false);
   const [recomputeNotice, setRecomputeNotice] = useState('');
+  const [expandedInsightId, setExpandedInsightId] = useState(null);
 
   const isArchived = caseStatus === 'archived';
 
@@ -560,6 +561,8 @@ export default function CaseEvidenceGraphPanel({ caseId, caseStatus, onOpenInves
                         <div className="field-hint">
                           <span className="intel-pill">{EPISTEMIC_LABELS[rel.epistemic_class] || rel.epistemic_class}</span>
                           {' · '}
+                          <span className="intel-pill">{rel.freshness_state === 'stale' ? 'Stale' : 'Fresh'}</span>
+                          {' · '}
                           <span>Score impact: {Number(rel.score_impact || 0).toFixed(1)}</span>
                         </div>
                       </div>
@@ -586,6 +589,33 @@ export default function CaseEvidenceGraphPanel({ caseId, caseStatus, onOpenInves
                     {rel.supporting_observations?.length > 0 && (
                       <div className="field-hint">
                         Supporting observations: {rel.supporting_observations.map((o) => o.detail).join(' · ')}
+                        {' '}
+                        <button
+                          type="button"
+                          className="button-secondary"
+                          onClick={() => setExpandedInsightId(expandedInsightId === rel.id ? null : rel.id)}
+                        >
+                          {expandedInsightId === rel.id ? 'Hide observations' : 'Inspect observations'}
+                        </button>
+                      </div>
+                    )}
+                    {expandedInsightId === rel.id && rel.supporting_observations?.length > 0 && (
+                      <div className="intel-subcard" aria-label="Supporting observation details">
+                        {rel.supporting_observations.map((obs, idx) => (
+                          <div key={idx} className="field-hint">
+                            <b>{obs.signal_type}</b> (<code>{obs.field_path}</code>): {obs.detail}
+                            {(obs.source_value || obs.target_value) && (
+                              <div>
+                                Source: <code>{obs.source_value ?? '—'}</code> · Target: <code>{obs.target_value ?? '—'}</code>
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                        {rel.missing_information?.length > 0 && (
+                          <div className="field-hint">
+                            Missing evidence fields: {rel.missing_information.join(', ')}
+                          </div>
+                        )}
                       </div>
                     )}
                     <small className="field-hint">Limitation: {rel.limitations}</small>

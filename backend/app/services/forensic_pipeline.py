@@ -318,7 +318,13 @@ async def run_forensic_pipeline(
             ),
         }
 
+        from app.services.relationship_lifecycle import compute_provenance_ref_keys
         from app.services.web_image_discovery import discovery_configuration
+
+        if isinstance(provenance, dict):
+            ref_keys = compute_provenance_ref_keys(provenance)
+            if ref_keys:
+                provenance["normalized_ref_keys"] = ref_keys
 
         result = AnalysisResult(
             _id=file_id,

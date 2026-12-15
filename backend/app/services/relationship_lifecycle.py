@@ -57,6 +57,7 @@ MAX_PERSISTENT_CASE_EVIDENCE = 2000
 INCREMENTAL_BATCH_SIZE = 50
 MAX_CANDIDATES_PER_SIGNAL = 200
 LEGACY_CASE_PHASH_FALLBACK_LIMIT = 100
+LEGACY_CASE_PROV_FALLBACK_LIMIT = 100
 MAX_PERSISTED_TEMPORAL_WINDOW_SECONDS = 86400
 INTELLIGENCE_JOB_LEASE_SECONDS = 60
 INTELLIGENCE_JOB_MAX_ATTEMPTS = 5
@@ -89,6 +90,7 @@ LIFECYCLE_ANALYSIS_PROJECTION: dict[str, int] = {
     "metadata.forensics.phash_bands": 1,
     "metadata.forensics.similarity_matches": 1,
     "provenance.manifest_found": 1,
+    "provenance.normalized_ref_keys": 1,
     "provenance.state": 1,
     "provenance.signature": 1,
     "provenance.assertions": 1,
@@ -190,6 +192,19 @@ def _extract_provenance_signals(doc: dict[str, Any]) -> tuple[str | None, set[st
     return signer, refs
 
 
+def compute_provenance_ref_keys(provenance_doc: dict[str, Any] | None) -> list[str]:
+    """Return deterministic, bounded normalized provenance reference keys for multikey indexing."""
+    if not isinstance(provenance_doc, dict) or not provenance_doc.get("manifest_found"):
+        return []
+    signer, refs = _extract_provenance_signals({"provenance": provenance_doc})
+    keys: list[str] = []
+    if signer:
+        keys.append(f"signer:{signer.lower()[:120]}")
+    for ref in sorted(refs):
+        keys.append(ref[:128])
+    return keys[:50]
+
+
 def _extract_exif_timestamp(doc: dict[str, Any]) -> datetime | None:
     meta = doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {}
     exif = meta.get("exif") if isinstance(meta.get("exif"), dict) else {}
@@ -214,6 +229,13 @@ def extract_evidence_signal_record(doc: dict[str, Any]) -> dict[str, Any] | None
     phash_bands = _extract_phash_bands(doc, phash) if phash else []
     sim_map = _extract_stored_sim_map(doc)
     signer, prov_refs = _extract_provenance_signals(doc)
+    raw_prov = doc.get("provenance") if isinstance(doc.get("provenance"), dict) else {}
+    stored_ref_keys = raw_prov.get("normalized_ref_keys")
+    prov_ref_keys = (
+        [str(k) for k in stored_ref_keys[:50] if isinstance(k, str) and k]
+        if isinstance(stored_ref_keys, list)
+        else compute_provenance_ref_keys(raw_prov)
+    )
     upload_ts = _normalize_dt(doc.get("upload_timestamp"))
     exif_ts = _extract_exif_timestamp(doc)
 
@@ -249,6 +271,7 @@ def extract_evidence_signal_record(doc: dict[str, Any]) -> dict[str, Any] | None
         "sim_map": sim_map,
         "signer": signer,
         "prov_refs": prov_refs,
+        "prov_ref_keys": prov_ref_keys,
         "upload_ts": upload_ts,
         "exif_ts": exif_ts,
         "missing_parts": missing_parts,
@@ -973,6 +996,7 @@ async def _fetch_indexed_candidates_for_item(
     item: dict[str, Any],
     query_metrics: dict[str, int] | None = None,
     check_legacy_phash: bool = True,
+    check_legacy_prov: bool = True,
 ) -> tuple[dict[str, dict[str, Any]], bool]:
     """Retrieve bounded same-case candidates for `item` using indexed queries per signal category.
 
@@ -1050,18 +1074,30 @@ async def _fetch_indexed_candidates_for_item(
                 "stored_sim_queries",
             )
 
-    # 3. Offline C2PA Provenance candidates (uses ix_analyses_owner_case_prov_manifest)
-    if item["signer"] or item["prov_refs"]:
+    # 3. Offline C2PA Provenance candidates (uses ix_analyses_owner_case_prov_ref_keys + bounded legacy fallback)
+    if item["prov_ref_keys"]:
         await _ingest_cursor(
             {
                 "owner_id": owner_id,
                 "case_id": case_id,
-                "provenance.manifest_found": True,
+                "provenance.normalized_ref_keys": {"$in": item["prov_ref_keys"]},
                 "_id": {"$ne": eid},
             },
             MAX_CANDIDATES_PER_SIGNAL,
             "provenance_queries",
         )
+        if check_legacy_prov:
+            await _ingest_cursor(
+                {
+                    "owner_id": owner_id,
+                    "case_id": case_id,
+                    "provenance.manifest_found": True,
+                    "provenance.normalized_ref_keys": {"$exists": False},
+                    "_id": {"$ne": eid},
+                },
+                LEGACY_CASE_PROV_FALLBACK_LIMIT,
+                "legacy_provenance_queries",
+            )
 
     # 4. Bounded temporal window candidates (uses ix_analyses_owner_case_uploaded_id)
     if item["upload_ts"] is not None:
@@ -1286,7 +1322,7 @@ async def execute_claimed_intelligence_job(
         candidate_truncated = False
         processed_pending_ids: list[str] = []
 
-        # Single bounded check to skip legacy pHash fallback scans when all case images have phash_bands
+        # Single bounded checks to skip legacy fallback scans when all case items have normalized keys
         has_legacy_phash = (
             await db.analyses.find_one(
                 {
@@ -1294,6 +1330,18 @@ async def execute_claimed_intelligence_job(
                     "case_id": case_id,
                     "metadata.forensics.phash_bands": {"$exists": False},
                     "metadata.forensics.perceptual_hash": {"$exists": True},
+                },
+                {"_id": 1},
+            )
+            is not None
+        )
+        has_legacy_prov = (
+            await db.analyses.find_one(
+                {
+                    "owner_id": owner_id,
+                    "case_id": case_id,
+                    "provenance.manifest_found": True,
+                    "provenance.normalized_ref_keys": {"$exists": False},
                 },
                 {"_id": 1},
             )
@@ -1326,6 +1374,7 @@ async def execute_claimed_intelligence_job(
                     item=rec,
                     query_metrics=query_metrics,
                     check_legacy_phash=has_legacy_phash,
+                    check_legacy_prov=has_legacy_prov,
                 )
                 if trunc:
                     candidate_truncated = True
@@ -1385,6 +1434,7 @@ async def execute_claimed_intelligence_job(
                                 item=rec,
                                 query_metrics=query_metrics,
                                 check_legacy_phash=has_legacy_phash,
+                                check_legacy_prov=has_legacy_prov,
                             )
                             if trunc:
                                 candidate_truncated = True

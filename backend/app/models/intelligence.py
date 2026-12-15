@@ -90,6 +90,12 @@ class RelationshipLifecycleMetadata(BaseModel):
     recompute_pending: bool = False
     is_persistent: bool = False
     last_error_message: str | None = None
+    attempt: int = 0
+    max_attempts: int = 5
+    retries_exhausted: bool = False
+    last_duration_ms: float | None = None
+    queue_wait_ms: float | None = None
+    previous_results_available: bool = False
 
 
 class RelationshipRecomputeResponse(BaseModel):

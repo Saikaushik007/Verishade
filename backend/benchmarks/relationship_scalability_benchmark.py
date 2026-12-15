@@ -1,20 +1,23 @@
-"""Stage 10.8 Reproducible Relationship Intelligence Scalability Benchmark.
+"""Stage 10.8 & Stage 10.9 Reproducible Relationship Intelligence Scalability Benchmark.
 
-Compares Stage 10.7 on-demand bounded O(N^2) derivation against Stage 10.8 persistent
-incremental relationship computation across synthetic evidence cases (N = 50, 100, 250, 500).
+Supports two clearly separated benchmark modes:
+1. `in_memory_synthetic`: Deterministic synthetic metadata documents in an in-memory indexed store
+   (measures Python CPU/memory and algorithmic scaling; NOT production MongoDB performance).
+2. `real_mongodb`: Actual MongoDB (`AsyncIOMotorClient` + `ensure_security_indexes`) measuring
+   initial build, incremental one-item update, worker processing latency, relationship persistence
+   volume, `tracemalloc` peak memory, and MongoDB `explain("executionStats")` (`totalDocsExamined`,
+   `nReturned`, index stage).
 
-Important scientific & measurement limitations:
-- Uses deterministic synthetic metadata documents in an in-memory indexed store (not live
-  networked MongoDB disk I/O), so absolute millisecond timings measure Python CPU/memory and
-  algorithmic scaling rather than network latency.
-- Live MongoDB index enforcement is verified separately in `TestStage108LiveMongoScalableIntelligence`.
-
-Run with:
+Run in-memory synthetic benchmark:
     PYTHONPATH=backend python backend/benchmarks/relationship_scalability_benchmark.py
+
+Run real MongoDB benchmark:
+    PYTHONPATH=backend python backend/benchmarks/relationship_scalability_benchmark.py --mongodb-url mongodb://127.0.0.1:27017
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
@@ -22,6 +25,7 @@ import time
 import tracemalloc
 from typing import Any
 
+from app.db.indexes import ensure_security_indexes
 from app.services.image_similarity import compute_phash_bands
 from app.services.investigation_intelligence import (
     MAX_INTELLIGENCE_EVIDENCE,
@@ -77,6 +81,14 @@ class _IndexedAnalysesCollection:
     def add_doc(self, d: dict[str, Any]) -> None:
         self.docs.append(d)
         self._index_doc(d)
+
+    async def find_one(self, query: dict[str, Any], projection: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        rows = await self.find(query, projection).limit(1).to_list(length=1)
+        return rows[0] if rows else None
+
+    async def count_documents(self, query: dict[str, Any]) -> int:
+        rows = await self.find(query).to_list(length=len(self.docs) + 1)
+        return len(rows)
 
     def find(self, query: dict[str, Any], projection: dict[str, Any] | None = None):
         from tests.test_stage10_8_scalable_intelligence import _FakeCursor
@@ -223,16 +235,168 @@ async def benchmark_size(n: int) -> dict[str, Any]:
     }
 
 
+async def _explain_query(db: Any, query: dict[str, Any]) -> dict[str, Any]:
+    """Run MongoDB `explain('executionStats')` on a candidate query and extract bounded stats."""
+    try:
+        raw = await db.command(
+            {
+                "explain": {"find": "analyses", "filter": query},
+                "verbosity": "executionStats",
+            }
+        )
+        stats = raw.get("executionStats") or {}
+        plan = (raw.get("queryPlanner") or {}).get("winningPlan") or {}
+        return {
+            "n_returned": int(stats.get("nReturned", 0)),
+            "total_docs_examined": int(stats.get("totalDocsExamined", 0)),
+            "total_keys_examined": int(stats.get("totalKeysExamined", 0)),
+            "execution_time_ms": int(stats.get("executionTimeMillis", 0)),
+            "winning_stage": str(plan.get("stage") or "unknown"),
+        }
+    except Exception as exc:
+        return {"error_type": type(exc).__name__}
+
+
+async def benchmark_size_mongodb(
+    mongodb_url: str,
+    n: int,
+    *,
+    db_name: str = "verishade_stage10_9_bench",
+) -> dict[str, Any]:
+    """Run reproducible Stage 10.9 benchmark against a real MongoDB instance with explain stats."""
+    from motor.motor_asyncio import AsyncIOMotorClient
+
+    client = AsyncIOMotorClient(mongodb_url)
+    db = client[db_name]
+    try:
+        await client.drop_database(db_name)
+        await ensure_security_indexes(db)
+        owner_id = "bench-owner-mongo"
+        case_id = f"bench-case-{n}"
+        now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+        docs = _generate_synthetic_case(n, owner_id=owner_id, case_id=case_id)
+        await db.cases.insert_one(
+            {"_id": case_id, "owner_id": owner_id, "title": f"Mongo Bench {n}", "status": "open", "created_at": now, "updated_at": now}
+        )
+        if docs:
+            await db.analyses.insert_many(docs)
+
+        # 1. Real MongoDB initial persistent build
+        init_metrics: dict[str, int] = {}
+        tracemalloc.start()
+        t0 = time.perf_counter()
+        await schedule_case_relationship_recompute(db, owner_id, case_id, force_full=True, now=now)
+        claimed = await claim_next_intelligence_job(db, "mongo-bench-worker", now=now)
+        await execute_claimed_intelligence_job(
+            db, claimed, worker_id="mongo-bench-worker", now=now, query_metrics=init_metrics
+        )
+        init_ms = (time.perf_counter() - t0) * 1000.0
+        _, init_peak_bytes = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        persisted_initial = await db.case_evidence_relationships.count_documents({"owner_id": owner_id, "case_id": case_id})
+
+        # 2. Real MongoDB incremental add-one
+        new_doc = _generate_synthetic_case(1, owner_id=owner_id, case_id=case_id)[0]
+        new_doc["_id"] = f"ev-{n:05d}"
+        new_doc["filename"] = f"evidence_{n:05d}.jpg"
+        await db.analyses.insert_one(new_doc)
+
+        inc_metrics: dict[str, int] = {}
+        tracemalloc.start()
+        t1 = time.perf_counter()
+        await invalidate_case_relationships_for_evidence_added(
+            db, owner_id, case_id, new_doc["_id"], now=now + timedelta(seconds=1)
+        )
+        claimed_inc = await claim_next_intelligence_job(db, "mongo-bench-worker", now=now + timedelta(seconds=2))
+        await execute_claimed_intelligence_job(
+            db, claimed_inc, worker_id="mongo-bench-worker", now=now + timedelta(seconds=2), query_metrics=inc_metrics
+        )
+        inc_ms = (time.perf_counter() - t1) * 1000.0
+        _, inc_peak_bytes = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        persisted_after = await db.case_evidence_relationships.count_documents({"owner_id": owner_id, "case_id": case_id})
+
+        # 3. Real MongoDB explain("executionStats") for each indexed candidate query
+        sha_val = new_doc["metadata"]["hashes"]["sha256"]
+        bands_val = new_doc["metadata"]["forensics"]["phash_bands"]
+        win = timedelta(seconds=86400)
+        explain_stats = {
+            "exact_hash": await _explain_query(
+                db, {"owner_id": owner_id, "case_id": case_id, "metadata.hashes.sha256": sha_val, "_id": {"$ne": new_doc["_id"]}}
+            ),
+            "phash_bands": await _explain_query(
+                db, {"owner_id": owner_id, "case_id": case_id, "metadata.forensics.phash_bands": {"$in": bands_val}, "_id": {"$ne": new_doc["_id"]}}
+            ),
+            "provenance_manifest": await _explain_query(
+                db, {"owner_id": owner_id, "case_id": case_id, "provenance.manifest_found": True, "_id": {"$ne": new_doc["_id"]}}
+            ),
+            "temporal_window": await _explain_query(
+                db,
+                {
+                    "owner_id": owner_id,
+                    "case_id": case_id,
+                    "upload_timestamp": {"$gte": new_doc["upload_timestamp"] - win, "$lte": new_doc["upload_timestamp"] + win},
+                    "_id": {"$ne": new_doc["_id"]},
+                },
+            ),
+        }
+
+        return {
+            "case_size": n,
+            "initial_build": {
+                "duration_ms": round(init_ms, 2),
+                "peak_memory_kb": round(init_peak_bytes / 1024.0, 1),
+                "persisted_relationships": int(persisted_initial),
+                "query_counts": init_metrics,
+            },
+            "incremental_add_one": {
+                "duration_ms": round(inc_ms, 2),
+                "peak_memory_kb": round(inc_peak_bytes / 1024.0, 1),
+                "persisted_relationships_after": int(persisted_after),
+                "query_counts": inc_metrics,
+            },
+            "explain_execution_stats": explain_stats,
+        }
+    finally:
+        await client.drop_database(db_name)
+        client.close()
+
+
 async def run_all(sizes: tuple[int, ...] = (50, 100, 250, 500)) -> dict[str, Any]:
     results = []
     for n in sizes:
         results.append(await benchmark_size(n))
     return {
-        "benchmark": "stage10_8_relationship_scalability",
-        "methodology": "Deterministic synthetic cases comparing Stage 10.7 bounded O(N^2) on-demand derivation vs Stage 10.8 indexed persistent initial build and single-item incremental update (in-memory indexed store).",
+        "benchmark": "stage10_8_in_memory_synthetic",
+        "mode": "in_memory_synthetic",
+        "methodology": "Deterministic synthetic cases comparing Stage 10.7 bounded O(N^2) on-demand derivation vs Stage 10.9-optimized indexed persistent initial build and single-item incremental update (in-memory indexed store).",
         "results": results,
     }
 
 
+async def run_mongodb_all(mongodb_url: str, sizes: tuple[int, ...] = (50, 100, 250, 500)) -> dict[str, Any]:
+    results = []
+    for n in sizes:
+        results.append(await benchmark_size_mongodb(mongodb_url, n))
+    return {
+        "benchmark": "stage10_9_real_mongodb",
+        "mode": "real_mongodb",
+        "methodology": "Deterministic synthetic cases executed against live MongoDB with ensure_security_indexes(), bulk_write persistence, and explain('executionStats') query plan verification.",
+        "results": results,
+    }
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="VeriShade Stage 10.8/10.9 Relationship Scalability Benchmark")
+    parser.add_argument("--mongodb-url", default=None, help="Run against a real MongoDB instance instead of in-memory store.")
+    parser.add_argument("--sizes", default="50,100,250,500", help="Comma-separated synthetic case sizes.")
+    return parser.parse_args(argv)
+
+
 if __name__ == "__main__":
-    print(json.dumps(asyncio.run(run_all()), indent=2))
+    args = _parse_args()
+    sizes_tuple = tuple(int(s.strip()) for s in args.sizes.split(",") if s.strip())
+    if args.mongodb_url:
+        print(json.dumps(asyncio.run(run_mongodb_all(args.mongodb_url, sizes_tuple)), indent=2))
+    else:
+        print(json.dumps(asyncio.run(run_all(sizes_tuple)), indent=2))

@@ -445,11 +445,24 @@ export default function CaseEvidenceGraphPanel({ caseId, caseStatus, onOpenInves
                     Last computed: {new Date(insights.lifecycle.last_computed_at).toLocaleString()}
                   </span>
                 )}
+                {typeof insights.lifecycle.last_duration_ms === 'number' && (
+                  <span className="intel-chip">
+                    Compute time: {Math.round(insights.lifecycle.last_duration_ms)} ms
+                  </span>
+                )}
                 <span className="intel-chip">
                   Mode: {insights.lifecycle.is_persistent ? 'Persistent index' : 'On-demand fallback'}
                 </span>
-                {insights.lifecycle.recompute_pending && (
+                {insights.lifecycle.job_status === 'processing' && (
+                  <span className="intel-chip">Recomputation running</span>
+                )}
+                {insights.lifecycle.recompute_pending && insights.lifecycle.job_status !== 'processing' && (
                   <span className="intel-chip">Recomputation pending</span>
+                )}
+                {insights.lifecycle.attempt > 0 && (
+                  <span className="intel-chip">
+                    Attempt: {insights.lifecycle.attempt}/{insights.lifecycle.max_attempts || 5}
+                  </span>
                 )}
               </div>
             )}
@@ -480,7 +493,11 @@ export default function CaseEvidenceGraphPanel({ caseId, caseStatus, onOpenInves
 
             {insights?.lifecycle?.status === 'failed' && (
               <div className="error-banner" role="alert">
+                {insights.lifecycle.retries_exhausted ? 'Retries exhausted: ' : ''}
                 {insights.lifecycle.last_error_message || 'Relationship computation failed after retry attempts.'}
+                {insights.lifecycle.previous_results_available && (
+                  <> Previously computed relationships remain visible below and are NOT marked current.</>
+                )}
                 {insights.access_role !== 'case_viewer' && (
                   <>
                     {' '}

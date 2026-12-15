@@ -1317,6 +1317,10 @@ async def get_async_pipeline_status(db: Any) -> dict[str, Any]:
     except Exception:
         return fallback
 
+    from app.services.relationship_lifecycle import get_intelligence_queue_metrics
+
+    intel_metrics = await get_intelligence_queue_metrics(db)
+
     return {
         "worker_available": active_workers > 0,
         "active_workers": int(active_workers),
@@ -1326,4 +1330,5 @@ async def get_async_pipeline_status(db: Any) -> dict[str, Any]:
             "processing": int(processing_count),
             "retry_wait": int(retry_wait_count),
         },
+        "intelligence_queue": intel_metrics,
     }

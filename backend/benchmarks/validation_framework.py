@@ -1,0 +1,438 @@
+"""Phase 11, Stage 11.0: Independent Forensic Validation Framework & Benchmark Corpus.
+
+Provides:
+- Workstream A: Machine-readable Dataset Registry & SHA-256 Manifest Governance
+  (strictly separating `independent_external`, `user_supplied`, and `internal_synthetic`).
+- Workstream B: Deterministic, group-aware, leakage-resistant evaluation splits with
+  SHA-256 exact-duplicate and 64-bit pHash near-duplicate detection.
+- Workstream C: Read-only Forensic Evaluation Harness integrating existing VeriShade
+  analyzers without modifying production trust scores or verdicts.
+- Workstream D: Scientific binary & stratified metrics (TP/FP/TN/FN, Precision, Recall,
+  Specificity, F1, Balanced Accuracy, ROC-AUC, PR-AUC, Wilson 95% CIs) with honest
+  `None` handling for undefined denominators.
+- Workstream E: Deterministic, verifiable Experiment Manifests.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+from pathlib import Path
+import random
+from typing import Any, Literal
+
+from PIL import Image
+
+from app.core.config import get_settings
+from app.services.image_forensics import analyze_image
+from app.services.image_similarity import (
+    SIMILARITY_HAMMING_THRESHOLD,
+    hamming_distance,
+    perceptual_hash_from_image,
+)
+from app.services.metadata_analyzer import inspect_image_metadata
+
+DatasetSourceKind = Literal["independent_external", "user_supplied", "internal_synthetic"]
+GroundTruthLabel = Literal["authentic", "manipulated", "ai_generated", "recompressed", "ambiguous", "missing"]
+
+
+def _canonical_json_sha256(payload: Any) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+@dataclass(frozen=True)
+class DatasetRegistryEntry:
+    dataset_id: str
+    version: str
+    source_kind: DatasetSourceKind
+    source_url: str
+    citation: str
+    license_id: str
+    usage_restrictions: str
+    acquisition_date: str
+    acquisition_method: str
+    documentation_url: str
+    inclusion_criteria: str
+    exclusion_criteria: str
+    known_limitations: list[str] = field(default_factory=list)
+    annotation_availability: str = "image_level"
+
+
+@dataclass
+class DatasetItemRecord:
+    item_id: str
+    relative_path: str
+    sha256: str
+    size_bytes: int
+    image_format: str
+    width: int | None
+    height: int | None
+    phash: str | None
+    label: GroundTruthLabel
+    manipulation_category: str | None = None
+    source_group_id: str | None = None
+
+
+@dataclass
+class DatasetManifest:
+    registry: DatasetRegistryEntry
+    items: list[DatasetItemRecord]
+    file_count: int
+    manifest_sha256: str
+    generated_at: str
+
+
+def generate_dataset_manifest(
+    root_dir: Path,
+    registry: DatasetRegistryEntry,
+    labels_by_relpath: dict[str, dict[str, Any]] | None = None,
+) -> DatasetManifest:
+    """Scan `root_dir` read-only and build a deterministic SHA-256 dataset manifest."""
+    labels_map = labels_by_relpath or {}
+    items: list[DatasetItemRecord] = []
+    for path in sorted(root_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root_dir).as_posix()
+        raw = path.read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        fmt = path.suffix.lstrip(".").lower() or "unknown"
+        width: int | None = None
+        height: int | None = None
+        phash: str | None = None
+        try:
+            with Image.open(path) as img:
+                width, height = img.size
+                fmt = (img.format or fmt).lower()
+                phash = perceptual_hash_from_image(img)
+        except Exception:
+            pass
+
+        meta = labels_map.get(rel, {})
+        raw_label = str(meta.get("label") or "missing").strip().lower()
+        label: GroundTruthLabel = raw_label if raw_label in (
+            "authentic", "manipulated", "ai_generated", "recompressed", "ambiguous", "missing"
+        ) else "missing"  # type: ignore[assignment]
+        items.append(
+            DatasetItemRecord(
+                item_id=hashlib.sha256(f"{registry.dataset_id}:{rel}".encode("utf-8")).hexdigest()[:16],
+                relative_path=rel,
+                sha256=sha,
+                size_bytes=len(raw),
+                image_format=fmt,
+                width=width,
+                height=height,
+                phash=phash,
+                label=label,
+                manipulation_category=meta.get("manipulation_category"),
+                source_group_id=meta.get("source_group_id"),
+            )
+        )
+
+    manifest_hash = _canonical_json_sha256(
+        {"registry": asdict(registry), "items": [asdict(i) for i in items]}
+    )
+    return DatasetManifest(
+        registry=registry,
+        items=items,
+        file_count=len(items),
+        manifest_sha256=manifest_hash,
+        generated_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    )
+
+
+def verify_dataset_manifest(root_dir: Path, manifest: DatasetManifest) -> dict[str, Any]:
+    """Verify every file in `manifest` against disk SHA-256 without modifying files."""
+    mismatches: list[str] = []
+    missing_files: list[str] = []
+    for item in manifest.items:
+        target = root_dir / item.relative_path
+        if not target.is_file():
+            missing_files.append(item.relative_path)
+            continue
+        actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+        if actual_sha != item.sha256:
+            mismatches.append(item.relative_path)
+    expected_hash = _canonical_json_sha256(
+        {"registry": asdict(manifest.registry), "items": [asdict(i) for i in manifest.items]}
+    )
+    manifest_tampered = expected_hash != manifest.manifest_sha256
+    return {
+        "valid": not mismatches and not missing_files and not manifest_tampered,
+        "mismatches": mismatches,
+        "missing_files": missing_files,
+        "manifest_tampered": manifest_tampered,
+    }
+
+
+@dataclass
+class SplitResult:
+    dataset_id: str
+    dataset_manifest_sha256: str
+    seed: int
+    ratios: dict[str, float]
+    train: list[DatasetItemRecord]
+    validation: list[DatasetItemRecord]
+    test: list[DatasetItemRecord]
+    excluded: list[dict[str, str]]
+    exact_duplicates: list[tuple[str, str]]
+    near_duplicates: list[tuple[str, str, int]]
+    leakage_disclosures: list[str]
+    split_manifest_sha256: str
+
+
+def generate_leakage_resistant_splits(
+    manifest: DatasetManifest,
+    *,
+    seed: int = 42,
+    train_ratio: float = 0.6,
+    val_ratio: float = 0.2,
+    test_ratio: float = 0.2,
+) -> SplitResult:
+    """Create deterministic, group-aware train/validation/test splits."""
+    if abs((train_ratio + val_ratio + test_ratio) - 1.0) > 1e-6:
+        raise ValueError("Split ratios must sum to 1.0.")
+
+    excluded: list[dict[str, str]] = []
+    eligible: list[DatasetItemRecord] = []
+    seen_sha: dict[str, str] = {}
+    exact_duplicates: list[tuple[str, str]] = []
+    near_duplicates: list[tuple[str, str, int]] = []
+    missing_group_count = 0
+
+    for item in manifest.items:
+        if item.label in ("ambiguous", "missing") or item.width is None:
+            excluded.append({"relative_path": item.relative_path, "reason": f"label={item.label}"})
+            continue
+        if item.sha256 in seen_sha:
+            exact_duplicates.append((seen_sha[item.sha256], item.relative_path))
+        else:
+            seen_sha[item.sha256] = item.relative_path
+        if not item.source_group_id:
+            missing_group_count += 1
+        eligible.append(item)
+
+    for i in range(len(eligible)):
+        if not eligible[i].phash:
+            continue
+        for j in range(i + 1, len(eligible)):
+            if not eligible[j].phash:
+                continue
+            d = hamming_distance(eligible[i].phash, eligible[j].phash)  # type: ignore[arg-type]
+            if d <= SIMILARITY_HAMMING_THRESHOLD and eligible[i].sha256 != eligible[j].sha256:
+                near_duplicates.append((eligible[i].relative_path, eligible[j].relative_path, d))
+
+    # Group by source_group_id (or sha256 fallback) so variants never cross split boundaries
+    groups: dict[str, list[DatasetItemRecord]] = {}
+    for item in eligible:
+        gkey = item.source_group_id or f"sha256:{item.sha256}"
+        groups.setdefault(gkey, []).append(item)
+
+    group_keys = sorted(groups.keys())
+    rng = random.Random(seed)
+    rng.shuffle(group_keys)
+
+    n_groups = len(group_keys)
+    n_train = int(round(n_groups * train_ratio))
+    n_val = int(round(n_groups * val_ratio))
+    train_keys = set(group_keys[:n_train])
+    val_keys = set(group_keys[n_train : n_train + n_val])
+
+    train, val, test = [], [], []
+    for gk in sorted(groups.keys()):
+        target = train if gk in train_keys else (val if gk in val_keys else test)
+        target.extend(groups[gk])
+
+    disclosures: list[str] = []
+    if missing_group_count > 0:
+        disclosures.append(
+            f"{missing_group_count} item(s) lacked source_group_id; fell back to SHA-256 grouping (transformed variants may still share splits)."
+        )
+    if exact_duplicates:
+        disclosures.append(f"Detected {len(exact_duplicates)} exact SHA-256 duplicate pair(s).")
+    if near_duplicates:
+        disclosures.append(f"Detected {len(near_duplicates)} pHash near-duplicate pair(s) (d <= {SIMILARITY_HAMMING_THRESHOLD}).")
+
+    split_hash = _canonical_json_sha256(
+        {
+            "dataset_manifest_sha256": manifest.manifest_sha256,
+            "seed": seed,
+            "train": [i.item_id for i in train],
+            "validation": [i.item_id for i in val],
+            "test": [i.item_id for i in test],
+        }
+    )
+    return SplitResult(
+        dataset_id=manifest.registry.dataset_id,
+        dataset_manifest_sha256=manifest.manifest_sha256,
+        seed=seed,
+        ratios={"train": train_ratio, "validation": val_ratio, "test": test_ratio},
+        train=train,
+        validation=val,
+        test=test,
+        excluded=excluded,
+        exact_duplicates=exact_duplicates,
+        near_duplicates=near_duplicates,
+        leakage_disclosures=disclosures,
+        split_manifest_sha256=split_hash,
+    )
+
+
+def wilson_ci(successes: int, total: int, z: float = 1.96) -> tuple[float, float] | None:
+    """95% Wilson score confidence interval; returns None when total == 0."""
+    if total <= 0:
+        return None
+    p = successes / total
+    denom = 1.0 + (z * z) / total
+    center = (p + (z * z) / (2.0 * total)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * total)) / total)) / denom
+    return (round(max(0.0, center - half), 4), round(min(1.0, center + half), 4))
+
+
+def _compute_auc(scores: list[float], labels: list[int], *, pr: bool = False) -> float | None:
+    if not scores or len(set(labels)) < 2:
+        return None
+    paired = sorted(zip(scores, labels), key=lambda x: x[0], reverse=True)
+    total_pos = sum(labels)
+    total_neg = len(labels) - total_pos
+    if total_pos == 0 or total_neg == 0:
+        return None
+
+    tp = 0
+    fp = 0
+    prev_tpr = 0.0
+    prev_fpr = 0.0
+    prev_rec = 0.0
+    prev_prec = 1.0
+    auc = 0.0
+    for _, y in paired:
+        if y == 1:
+            tp += 1
+        else:
+            fp += 1
+        tpr = tp / total_pos
+        fpr = fp / total_neg
+        prec = tp / (tp + fp)
+        if pr:
+            auc += (tpr - prev_rec) * ((prec + prev_prec) / 2.0)
+            prev_rec, prev_prec = tpr, prec
+        else:
+            auc += (fpr - prev_fpr) * ((tpr + prev_tpr) / 2.0)
+            prev_tpr, prev_fpr = tpr, fpr
+    return round(max(0.0, min(1.0, auc)), 4)
+
+
+def compute_binary_metrics(y_true: list[int], y_pred: list[int], y_score: list[float] | None = None) -> dict[str, Any]:
+    """Compute binary forensic metrics with honest None for undefined denominators."""
+    tp = sum(1 for yt, yp in zip(y_true, y_pred) if yt == 1 and yp == 1)
+    fp = sum(1 for yt, yp in zip(y_true, y_pred) if yt == 0 and yp == 1)
+    tn = sum(1 for yt, yp in zip(y_true, y_pred) if yt == 0 and yp == 0)
+    fn = sum(1 for yt, yp in zip(y_true, y_pred) if yt == 1 and yp == 0)
+
+    precision = round(tp / (tp + fp), 4) if (tp + fp) > 0 else None
+    recall = round(tp / (tp + fn), 4) if (tp + fn) > 0 else None
+    specificity = round(tn / (tn + fp), 4) if (tn + fp) > 0 else None
+    f1 = (
+        round(2 * precision * recall / (precision + recall), 4)
+        if precision is not None and recall is not None and (precision + recall) > 0
+        else None
+    )
+    balanced_accuracy = (
+        round((recall + specificity) / 2.0, 4)
+        if recall is not None and specificity is not None
+        else None
+    )
+    return {
+        "sample_count": len(y_true),
+        "positive_count": tp + fn,
+        "negative_count": tn + fp,
+        "tp": tp,
+        "fp": fp,
+        "tn": tn,
+        "fn": fn,
+        "confusion_matrix": [[tn, fp], [fn, tp]],
+        "precision": precision,
+        "precision_ci95": wilson_ci(tp, tp + fp),
+        "recall": recall,
+        "recall_ci95": wilson_ci(tp, tp + fn),
+        "specificity": specificity,
+        "specificity_ci95": wilson_ci(tn, tn + fp),
+        "f1": f1,
+        "balanced_accuracy": balanced_accuracy,
+        "roc_auc": _compute_auc(y_score, y_true, pr=False) if y_score else None,
+        "pr_auc": _compute_auc(y_score, y_true, pr=True) if y_score else None,
+    }
+
+
+def evaluate_dataset_split(
+    root_dir: Path,
+    manifest: DatasetManifest,
+    split: SplitResult,
+    *,
+    partition: Literal["train", "validation", "test"] = "test",
+    ela_threshold: float = 0.5,
+) -> dict[str, Any]:
+    """Run read-only forensic evaluation on `partition` and produce a verifiable Experiment Manifest."""
+    items: list[DatasetItemRecord] = getattr(split, partition)
+    y_true: list[int] = []
+    y_pred: list[int] = []
+    y_score: list[float] = []
+    by_format: dict[str, tuple[list[int], list[int], list[float]]] = {}
+    failures: list[dict[str, str]] = []
+
+    for item in items:
+        target = root_dir / item.relative_path
+        try:
+            content = target.read_bytes()
+            forensics = analyze_image(content, item.sha256, [], include_data_uris=False)
+            _ = inspect_image_metadata(content)
+            ela_score = float((forensics.get("ela") or {}).get("score", 0.0)) if isinstance(forensics, dict) else 0.0
+            truth = 0 if item.label == "authentic" else 1
+            pred = 1 if ela_score >= ela_threshold else 0
+
+            y_true.append(truth)
+            y_pred.append(pred)
+            y_score.append(ela_score)
+            bucket = by_format.setdefault(item.image_format, ([], [], []))
+            bucket[0].append(truth)
+            bucket[1].append(pred)
+            bucket[2].append(ela_score)
+        except Exception as exc:
+            failures.append({"relative_path": item.relative_path, "error_type": type(exc).__name__})
+
+    cfg = get_settings()
+    overall = compute_binary_metrics(y_true, y_pred, y_score)
+    stratified_format = {
+        fmt: compute_binary_metrics(yt, yp, ys)
+        for fmt, (yt, yp, ys) in sorted(by_format.items())
+    }
+    experiment_payload = {
+        "dataset_id": manifest.registry.dataset_id,
+        "source_kind": manifest.registry.source_kind,
+        "license_id": manifest.registry.license_id,
+        "dataset_manifest_sha256": manifest.manifest_sha256,
+        "split_manifest_sha256": split.split_manifest_sha256,
+        "partition": partition,
+        "seed": split.seed,
+        "software_version": cfg.VERSION,
+        "thresholds": {"ela_score": ela_threshold},
+        "evaluated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "sample_counts": {"evaluated": len(y_true), "excluded": len(split.excluded), "failed": len(failures)},
+        "metrics": overall,
+        "stratified_by_format": stratified_format,
+        "leakage_disclosures": split.leakage_disclosures,
+        "known_limitations": list(manifest.registry.known_limitations)
+        + [
+            "ELA score is a recompression/artifact indicator only and does not prove manipulation or authenticity.",
+            "External validation requires independently sourced, ground-truthed corpora; synthetic fixtures are non-authoritative.",
+        ],
+        "trust_score_impact": 0.0,
+    }
+    experiment_payload["experiment_sha256"] = _canonical_json_sha256(
+        {k: v for k, v in experiment_payload.items() if k != "evaluated_at"}
+    )
+    return experiment_payload

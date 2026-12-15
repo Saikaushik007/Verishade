@@ -33,6 +33,7 @@ from app.services.investigation_intelligence import (
 )
 from app.services.relationship_lifecycle import (
     claim_next_intelligence_job,
+    compute_provenance_ref_keys,
     execute_claimed_intelligence_job,
     invalidate_case_relationships_for_evidence_added,
     schedule_case_relationship_recompute,
@@ -136,6 +137,17 @@ def _generate_synthetic_case(n: int, *, owner_id: str = "bench-owner", case_id: 
         phash = f"{phash_val & ((1 << 64) - 1):016x}"
         has_prov = (i % 10 == 0)
         ts = base_ts + timedelta(hours=(i * 12) if (i % 15 != 0) else (i * 12 - 11))
+        prov = (
+            {
+                "manifest_found": True,
+                "signature": {"common_name": f"Studio-{i % 3}"},
+                "assertions": [{"label": "c2pa.actions"}],
+            }
+            if has_prov
+            else {"manifest_found": False}
+        )
+        if has_prov:
+            prov["normalized_ref_keys"] = compute_provenance_ref_keys(prov)
         docs.append(
             {
                 "_id": f"ev-{i:05d}",
@@ -151,11 +163,7 @@ def _generate_synthetic_case(n: int, *, owner_id: str = "bench-owner", case_id: 
                         "phash_bands": compute_phash_bands(phash),
                     },
                 },
-                "provenance": (
-                    {"manifest_found": True, "signature": {"common_name": f"Studio-{i % 3}"}, "assertions": [{"label": "c2pa.actions"}]}
-                    if has_prov
-                    else {"manifest_found": False}
-                ),
+                "provenance": prov,
             }
         )
     return docs
@@ -319,6 +327,7 @@ async def benchmark_size_mongodb(
         # 3. Real MongoDB explain("executionStats") for each indexed candidate query
         sha_val = new_doc["metadata"]["hashes"]["sha256"]
         bands_val = new_doc["metadata"]["forensics"]["phash_bands"]
+        prov_keys = (new_doc.get("provenance") or {}).get("normalized_ref_keys") or ["signer:studio-0"]
         win = timedelta(seconds=86400)
         explain_stats = {
             "exact_hash": await _explain_query(
@@ -327,7 +336,10 @@ async def benchmark_size_mongodb(
             "phash_bands": await _explain_query(
                 db, {"owner_id": owner_id, "case_id": case_id, "metadata.forensics.phash_bands": {"$in": bands_val}, "_id": {"$ne": new_doc["_id"]}}
             ),
-            "provenance_manifest": await _explain_query(
+            "provenance_ref_keys_selective": await _explain_query(
+                db, {"owner_id": owner_id, "case_id": case_id, "provenance.normalized_ref_keys": {"$in": prov_keys}, "_id": {"$ne": new_doc["_id"]}}
+            ),
+            "provenance_manifest_legacy": await _explain_query(
                 db, {"owner_id": owner_id, "case_id": case_id, "provenance.manifest_found": True, "_id": {"$ne": new_doc["_id"]}}
             ),
             "temporal_window": await _explain_query(

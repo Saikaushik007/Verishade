@@ -21,3 +21,45 @@ Stage 11.0 establishes a reproducible, read-only forensic validation framework (
 
 - Reports `tp`, `fp`, `tn`, `fn`, `precision`, `recall`, `specificity`, `f1`, `balanced_accuracy`, `roc_auc`, `pr_auc`, `confusion_matrix`, and 95% Wilson score confidence intervals (`wilson_ci`), returning `None` when denominators are zero or single-class.
 - Every run emits a deterministic `experiment_sha256` binding `dataset_manifest_sha256`, `split_manifest_sha256`, `seed`, `software_version`, and `thresholds`.
+
+## Stage 11.1 validation CLI
+
+`PYTHONPATH=backend python backend/benchmarks/run_validation.py --help` describes the read-only CLI. Supply either a Stage 11.0 manifest JSON (`--manifest`) or a `DatasetRegistryEntry` JSON (`--registry`) and an optional labels JSON keyed by dataset-relative path. Each label value may contain `label`, `manipulation_category`, and `source_group_id`; allowed labels are those in the Stage 11.0 schema. Missing/ambiguous labels are excluded by its split builder. Manifest integrity is checked before evaluation. Synthetic corpora require `--allow-synthetic` and remain marked `internal_synthetic` in the output.
+
+Example for a locally prepared dataset:
+
+```powershell
+$env:PYTHONPATH = "backend"
+python backend/benchmarks/run_validation.py `
+  --dataset-root .\my-local-corpus `
+  --registry .\my-dataset-registry.json `
+  --labels .\my-labels.json `
+  --analyzers ela metadata `
+  --partition test --seed 42 --ela-threshold 0.5 `
+  --output-json .\reports\experiment.json `
+  --output-markdown .\reports\experiment.md
+```
+
+A registry entry must document source URL, citation, license/usage terms, acquisition details, inclusion/exclusion criteria, and limitations. The CLI does not fetch datasets or certify that a user-supplied license statement is valid; users must establish permitted use and ground-truth provenance before evaluating. Keep data in its authorized local location. Generated manifest includes hashes and metadata, not image copies.
+
+Supported score evaluation currently maps Stage 11.0's ELA score to manipulated when it meets the explicit research threshold; this is an evaluation convention, not a production verdict. Metadata analysis is emitted as descriptive-only because its API returns EXIF observations, not a calibrated binary score. `stage11` is an alias for the Stage 11.0 evaluation harness. Outputs include dataset identity/classification, split/exclusion and duplicate disclosures, per-format ELA metrics, threshold source, reproducibility configuration hash, registry schema version, and `trust_score_impact: 0.0`. The production validation registry contains signal cards and drift gates, not a persisted experiment catalog; Stage 11.1 does not mutate it or alter production thresholds.
+
+The Stage 11.0 split builder exposes one held-out test partition plus train/validation partitions; it does not stratify by manipulation class. This CLI preserves that split contract and reports format-stratified measurements from the harness. It does not claim category/resolution-stratified metrics. Invalid image analysis failures remain counted by the Stage 11.0 harness; users should inspect them before interpreting metrics. No external corpora or results are bundled, and a successful run is not independent scientific validation.
+
+### Manifest artifacts and exit codes (Stage 11.1)
+
+When creating a manifest, pass `--manifest-output .\dataset-manifest.json`. The file is a JSON wrapper with `schema_version: "11.0.0"` and the complete Stage 11.0 manifest (`registry`, `items`, `file_count`, `manifest_sha256`, `generated_at`). It can be supplied later with `--manifest` and is rechecked against all dataset file hashes before evaluation. Existing manifest/report outputs are refused; the CLI never overwrites them. Use a fresh path for each run.
+
+Stable CLI exit codes: `0` evaluation/report success; `2` invalid CLI syntax or configuration (argparse uses 2 for invalid choices); `3` missing dataset/input file; `4` manifest integrity verification failure; `5` reserved unsupported analyzer/evaluation mode (currently analyzer choices are rejected by argparse with 2); `6` runtime evaluation or report-writing failure. Errors are written to stderr with the operation identified. No file contents are printed.
+
+Example manifest generation and evaluation:
+
+```powershell
+python backend/benchmarks/run_validation.py --dataset-root .\my-local-corpus --registry .\registry.json --labels .\labels.json --manifest-output .\dataset-manifest.json --output-json .\reports\experiment.json --output-markdown .\reports\experiment.md
+```
+
+To reload and verify the persisted artifact in a later run, provide `--manifest .\dataset-manifest.json` and new, unused report output paths.
+
+Binary evaluation labels are deliberately restricted to recognized `authentic`/`real`/`unaltered` (negative) and `manipulated`/`tampered`/`forged` (positive) values. Other Stage 11.0 labels, including `ai_generated`, `recompressed`, missing, ambiguous, and unrecognized values, are excluded from this ELA binary path with an explicit exclusion reason; they are not silently treated as manipulated. Persisted manifests retain their original source labels.
+
+Stage 11.1 first groups records by connected components over source-group IDs and exact SHA-256 nodes. Thus exact duplicate bytes are guaranteed to remain within one split, including transitive links where a source group connects multiple duplicate hashes. pHash near-duplicate pairs remain warnings only. The report's `experiment_config_sha256` and Stage 11.0 `experiment_sha256` are deterministic identity fields; `generated_at` and `evaluated_at` are run metadata and intentionally vary.

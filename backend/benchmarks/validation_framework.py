@@ -16,10 +16,12 @@ Provides:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import asyncio
 from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import mimetypes
 from pathlib import Path
 import random
 from typing import Any, Literal
@@ -34,6 +36,7 @@ from app.services.image_similarity import (
     perceptual_hash_from_image,
 )
 from app.services.metadata_analyzer import inspect_image_metadata
+from app.services.provenance_verifier import verify_provenance
 
 DatasetSourceKind = Literal["independent_external", "user_supplied", "internal_synthetic"]
 GroundTruthLabel = Literal["authentic", "manipulated", "ai_generated", "recompressed", "ambiguous", "missing"]
@@ -436,3 +439,218 @@ def evaluate_dataset_split(
         {k: v for k, v in experiment_payload.items() if k != "evaluated_at"}
     )
     return experiment_payload
+
+
+SIGNAL_EVALUATION_CONTRACTS: dict[str, dict[str, Any]] = {
+    "ela": {
+        "signal_id": "ela",
+        "output_type": "binary_score",
+        "classification_metrics_valid": True,
+        "valid_labels": ["authentic", "manipulated"],
+        "measured": "JPEG Error Level Analysis (ELA) recompression residual score.",
+        "limitations": "High ELA scores reflect recompression/quantization differences, not proof of tampering.",
+    },
+    "exif_metadata": {
+        "signal_id": "exif_metadata",
+        "output_type": "descriptive_only",
+        "classification_metrics_valid": False,
+        "valid_labels": ["authentic", "manipulated", "ai_generated", "recompressed"],
+        "measured": "Observable EXIF presence, camera make/model, and software tags.",
+        "limitations": "Absent, stripped, or modified metadata is NOT proof of manipulation; binary accuracy is undefined.",
+    },
+    "phash_similarity": {
+        "signal_id": "phash_similarity",
+        "output_type": "similarity_retrieval",
+        "classification_metrics_valid": False,
+        "valid_labels": ["authentic", "manipulated", "ai_generated", "recompressed"],
+        "measured": f"64-bit DCT pHash pairwise Hamming distance (threshold <= {SIMILARITY_HAMMING_THRESHOLD}) within source_group_id.",
+        "limitations": "Perceptual similarity retrieval does not prove common authorship or derivative alteration.",
+    },
+    "c2pa_provenance": {
+        "signal_id": "c2pa_provenance",
+        "output_type": "provenance_availability",
+        "classification_metrics_valid": False,
+        "valid_labels": ["authentic", "manipulated", "ai_generated", "recompressed"],
+        "measured": "Offline C2PA manifest presence, cryptographic signature state, and declared assertions.",
+        "limitations": "Valid provenance declarations do not establish the truth of assertions or prove media authenticity.",
+    },
+}
+
+
+def _c2pa_category_observation(result: dict[str, Any]) -> dict[str, Any]:
+    """Keep C2PA availability, validation, signature, trust, and declarations distinct."""
+    assertions = result.get("assertions")
+    assertion_labels: dict[str, int] = {}
+    if isinstance(assertions, list):
+        for assertion in assertions:
+            if isinstance(assertion, dict):
+                label = str(assertion.get("label") or "unlabeled")[:160]
+                assertion_labels[label] = assertion_labels.get(label, 0) + 1
+    return {
+        "state": str(result.get("state", "unknown")),
+        "manifest_found": result.get("manifest_found"),
+        "signature_status": str(result.get("signature_status", "not_reported")),
+        "signer_trust": str(result.get("signer_trust", "unestablished")),
+        "assertion_labels": assertion_labels,
+    }
+
+
+def evaluate_multi_signal_split(
+    root_dir: Path,
+    manifest: DatasetManifest,
+    split: SplitResult,
+    *,
+    partition: Literal["train", "validation", "test"] = "test",
+    ela_threshold: float = 0.5,
+) -> dict[str, Any]:
+    """Evaluate EXIF/metadata, JPEG ELA, pHash similarity, and C2PA provenance with signal-specific contracts."""
+    items: list[DatasetItemRecord] = getattr(split, partition)
+    ela_y_true: list[int] = []
+    ela_y_pred: list[int] = []
+    ela_y_score: list[float] = []
+    ela_unsupported = 0
+    ela_by_category: dict[str, list[float]] = {}
+
+    exif_by_category: dict[str, dict[str, int]] = {}
+    c2pa_by_category: dict[str, dict[str, Any]] = {}
+    phash_records: list[tuple[str, str | None, str | None]] = []
+    failures: list[dict[str, str]] = []
+
+    for item in items:
+        cat = item.label
+        exif_cat = exif_by_category.setdefault(cat, {"total": 0, "exif_present": 0, "software_tag": 0, "missing_observation": 0})
+        c2pa_cat = c2pa_by_category.setdefault(cat, {"total": 0, "manifest_found": 0, "missing_observation": 0, "states": {}, "signature_statuses": {}, "signer_trust": {}, "assertion_labels": {}})
+        exif_cat["total"] += 1
+        c2pa_cat["total"] += 1
+
+        target = root_dir / item.relative_path
+        try:
+            content = target.read_bytes()
+            forensics = analyze_image(content, item.sha256, [], include_data_uris=False)
+            meta = inspect_image_metadata(content)
+
+            # 1. ELA
+            ela_block = forensics.get("ela") if isinstance(forensics, dict) else None
+            if isinstance(ela_block, dict) and isinstance(ela_block.get("score"), (int, float)):
+                ela_score = float(ela_block["score"])
+                ela_by_category.setdefault(cat, []).append(ela_score)
+                if cat in ("authentic", "manipulated"):
+                    ela_y_true.append(0 if cat == "authentic" else 1)
+                    ela_y_pred.append(1 if ela_score >= ela_threshold else 0)
+                    ela_y_score.append(ela_score)
+            else:
+                ela_unsupported += 1
+
+            # 2. EXIF / metadata (descriptive only)
+            exif_dict = meta.get("exif") if isinstance(meta, dict) else None
+            if isinstance(exif_dict, dict) and len(exif_dict) > 0:
+                exif_cat["exif_present"] += 1
+                if any(k.lower() == "software" for k in exif_dict.keys()):
+                    exif_cat["software_tag"] += 1
+            else:
+                exif_cat["missing_observation"] += 1
+
+            # 3. pHash
+            phash_records.append((item.item_id, item.phash, item.source_group_id))
+
+            # 4. C2PA provenance (descriptive availability; never mapped to authentic)
+            mime_type = mimetypes.guess_type(item.relative_path)[0] or "application/octet-stream"
+            c2pa = asyncio.run(verify_provenance(content, mime_type))
+            observation = _c2pa_category_observation(c2pa)
+            c2pa_state = observation["state"]
+            c2pa_cat["states"][c2pa_state] = c2pa_cat["states"].get(c2pa_state, 0) + 1
+            signature_status = observation["signature_status"]
+            signer_trust = observation["signer_trust"]
+            c2pa_cat["signature_statuses"][signature_status] = c2pa_cat["signature_statuses"].get(signature_status, 0) + 1
+            c2pa_cat["signer_trust"][signer_trust] = c2pa_cat["signer_trust"].get(signer_trust, 0) + 1
+            for label, count in observation["assertion_labels"].items():
+                c2pa_cat["assertion_labels"][label] = c2pa_cat["assertion_labels"].get(label, 0) + count
+            if observation["manifest_found"] is True:
+                c2pa_cat["manifest_found"] += 1
+            elif observation["manifest_found"] is None:
+                c2pa_cat["missing_observation"] += 1
+        except Exception as exc:
+            failures.append({"relative_path": item.relative_path, "error_type": type(exc).__name__})
+
+    ela_metrics = compute_binary_metrics(ela_y_true, ela_y_pred, ela_y_score)
+    ela_metrics["accuracy"] = (
+        round((ela_metrics["tp"] + ela_metrics["tn"]) / ela_metrics["sample_count"], 4)
+        if ela_metrics["sample_count"] > 0
+        else None
+    )
+
+    same_group_pairs = 0
+    same_group_matched = 0
+    cross_group_matched = 0
+    for i in range(len(phash_records)):
+        _, p1, g1 = phash_records[i]
+        if not p1:
+            continue
+        for j in range(i + 1, len(phash_records)):
+            _, p2, g2 = phash_records[j]
+            if not p2:
+                continue
+            d = hamming_distance(p1, p2)
+            same_grp = bool(g1 and g2 and g1 == g2)
+            if same_grp:
+                same_group_pairs += 1
+                if d <= SIMILARITY_HAMMING_THRESHOLD:
+                    same_group_matched += 1
+            elif d <= SIMILARITY_HAMMING_THRESHOLD:
+                cross_group_matched += 1
+
+    cfg = get_settings()
+    payload: dict[str, Any] = {
+        "schema_version": "stage11_2_multi_signal_v1",
+        "dataset_id": manifest.registry.dataset_id,
+        "source_kind": manifest.registry.source_kind,
+        "license_id": manifest.registry.license_id,
+        "dataset_manifest_sha256": manifest.manifest_sha256,
+        "split_manifest_sha256": split.split_manifest_sha256,
+        "partition": partition,
+        "seed": split.seed,
+        "software_version": cfg.VERSION,
+        "evaluated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "sample_counts": {"evaluated": len(items) - len(failures), "excluded": len(split.excluded), "failed": len(failures)},
+        "signals": {
+            "ela": {
+                "contract": SIGNAL_EVALUATION_CONTRACTS["ela"],
+                "status": "valid_binary" if ela_metrics["sample_count"] > 0 else "insufficient_ground_truth",
+                "threshold": ela_threshold,
+                "unsupported_count": ela_unsupported,
+                "binary_metrics": ela_metrics,
+                "stratified_scores_by_category": {
+                    k: {"count": len(v), "mean_score": round(sum(v) / len(v), 4) if v else None}
+                    for k, v in sorted(ela_by_category.items())
+                },
+            },
+            "exif_metadata": {
+                "contract": SIGNAL_EVALUATION_CONTRACTS["exif_metadata"],
+                "status": "evaluated_descriptive" if any(group["total"] for group in exif_by_category.values()) else "not_evaluated",
+                "binary_metrics": None,
+                "by_category": exif_by_category,
+            },
+            "phash_similarity": {
+                "contract": SIGNAL_EVALUATION_CONTRACTS["phash_similarity"],
+                "status": "valid_similarity_retrieval" if same_group_pairs > 0 else "insufficient_ground_truth",
+                "binary_metrics": None,
+                "same_group_pairs": same_group_pairs,
+                "same_group_matched": same_group_matched,
+                "same_group_recall": round(same_group_matched / same_group_pairs, 4) if same_group_pairs > 0 else None,
+                "cross_group_false_matches": cross_group_matched,
+            },
+            "c2pa_provenance": {
+                "contract": SIGNAL_EVALUATION_CONTRACTS["c2pa_provenance"],
+                "status": "evaluated_descriptive" if any(group["states"] for group in c2pa_by_category.values()) else "not_evaluated",
+                "binary_metrics": None,
+                "by_category": c2pa_by_category,
+                "interpretation": "Reports manifest availability, validator state, signature status, signer trust, and declarations separately; none establish assertion truth or media authenticity.",
+            },
+        },
+        "leakage_disclosures": split.leakage_disclosures,
+        "trust_score_impact": 0.0,
+    }
+    payload["experiment_sha256"] = _canonical_json_sha256(
+        {k: v for k, v in payload.items() if k != "evaluated_at"}
+    )
+    return payload

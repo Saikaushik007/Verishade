@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import math
 from pathlib import Path
 import sys
@@ -111,6 +112,7 @@ def build_validation_cards(
     statistical_report: dict[str, Any] | None = None,
     robustness_report: dict[str, Any] | None = None,
     governed_report: dict[str, Any] | None = None,
+    experiment_manifests: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build auditable Forensic Signal Validation Cards from available reports and live runtime config.
 
@@ -219,7 +221,44 @@ def build_validation_cards(
         "overall_evaluation_status": primary_eval_status or "unavailable",
         "external_evaluation_eligibility": _derive_external_eligibility(primary_eval_status),
         "analyzers": cards,
+        "experiment_evidence": adapt_experiment_manifests(experiment_manifests or []),
     }
+
+
+def adapt_experiment_manifests(manifests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Read-only, source-separated adapter for Stage 11.x experiment manifests."""
+    output: list[dict[str, Any]] = []
+    allowed_sources = {"independent_external", "internal_synthetic", "user_supplied"}
+    for manifest in manifests:
+        if not isinstance(manifest, dict):
+            continue
+        source = manifest.get("source_kind")
+        dataset_hash = manifest.get("dataset_manifest_sha256")
+        experiment_hash = manifest.get("experiment_sha256")
+        if source not in allowed_sources or not isinstance(dataset_hash, str) or not isinstance(experiment_hash, str):
+            continue
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", dataset_hash) or not re.fullmatch(r"[0-9a-fA-F]{64}", experiment_hash):
+            continue
+        reproducibility = manifest.get("reproducibility", {})
+        signals = manifest.get("signals", {})
+        if not isinstance(reproducibility, dict) or not isinstance(signals, dict):
+            continue
+        output.append({
+            "source_kind": source,
+            "evidence_class": {
+                "independent_external": "external_experiment",
+                "internal_synthetic": "synthetic_baseline",
+                "user_supplied": "user_supplied_experiment",
+            }[source],
+            "dataset_id": str(manifest.get("dataset_id", "unknown"))[:160],
+            "dataset_manifest_sha256": dataset_hash,
+            "experiment_sha256": experiment_hash,
+            "experiment_config_sha256": manifest.get("experiment_config_sha256"),
+            "reproducibility": reproducibility,
+            "signals": signals,
+            "trust_score_impact": 0.0,
+        })
+    return output
 
 
 def _extract_condition_analyzer_map(report: dict[str, Any]) -> tuple[str, dict[str, dict[str, Any]]]:

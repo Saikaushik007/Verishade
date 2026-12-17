@@ -17,10 +17,11 @@ if BACKEND not in sys.path:
 
 from benchmarks.validation_framework import (
     DatasetItemRecord, DatasetManifest, DatasetRegistryEntry,
-    evaluate_dataset_split, generate_dataset_manifest,
+    evaluate_dataset_split, evaluate_multi_signal_split, generate_dataset_manifest,
     generate_leakage_resistant_splits, verify_dataset_manifest,
 )
 from benchmarks.validation_registry import VALIDATION_REGISTRY_SCHEMA_VERSION
+from benchmarks.validation_registry import build_validation_cards
 
 SCHEMA = "11.1.0"
 ANALYZERS = ("ela", "metadata", "stage11")
@@ -161,6 +162,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     analyses: dict[str, Any] = {}
     for partition in selected:
         items = partitions[partition]
+        if args.multi_signal:
+            multi = evaluate_multi_signal_split(root, manifest, splits, partition=partition, ela_threshold=args.ela_threshold)
+            analyses[f"multi_signal:{partition}"] = multi
+            continue
         if "stage11" in args.analyzers or "ela" in args.analyzers:
             # Stage 11.0 currently exposes ELA as its only score-to-binary mapping.
             result = evaluate_dataset_split(root, manifest, splits, partition=partition, ela_threshold=args.ela_threshold)
@@ -180,6 +185,22 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "experiment_config_sha256": hashlib.sha256(json.dumps({"seed": args.seed, "partition": args.partition, "analyzers": args.analyzers, "ela_threshold": args.ela_threshold}, sort_keys=True).encode()).hexdigest(),
         "trust_score_impact": 0.0,
     }
+    experiment_manifests = []
+    for result_key, experiment in analyses.items():
+        experiment_manifests.append({
+            "source_kind": manifest.registry.source_kind,
+            "dataset_id": manifest.registry.dataset_id,
+            "dataset_manifest_sha256": manifest.manifest_sha256,
+            "experiment_sha256": experiment.get("experiment_sha256"),
+            "partition": result_key.rsplit(":", 1)[-1],
+            "experiment_config_sha256": hashlib.sha256(json.dumps({"seed": args.seed, "partition": result_key.rsplit(":", 1)[-1], "analyzers": args.analyzers, "ela_threshold": args.ela_threshold, "multi_signal": args.multi_signal}, sort_keys=True).encode()).hexdigest(),
+            "reproducibility": {"seed": args.seed, "split_manifest_sha256": splits.split_manifest_sha256, "software_version": experiment.get("software_version")},
+            "signals": experiment.get("signals", {"ela": experiment.get("metrics")}),
+            "trust_score_impact": 0.0,
+        })
+    if experiment_manifests:
+        payload["experiment_manifests"] = experiment_manifests
+        payload["validation_cards"] = build_validation_cards(experiment_manifests=experiment_manifests)
     payload["_manifest_artifact"] = manifest_artifact
     return payload
 
@@ -195,6 +216,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--ela-threshold", type=float, default=0.5)
     parser.add_argument("--allow-synthetic", action="store_true")
+    parser.add_argument("--multi-signal", action="store_true", help="Evaluate signals independently with descriptive outputs where classification is unsupported")
     parser.add_argument("--manifest-output", type=Path, help="Persist newly generated manifest JSON; never overwrites")
     parser.add_argument("--output-json", type=Path, required=True)
     parser.add_argument("--output-markdown", type=Path, required=True)

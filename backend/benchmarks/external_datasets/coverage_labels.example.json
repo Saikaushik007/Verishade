@@ -1,0 +1,12 @@
+{
+  "REPLACE_WITH_RELATIVE_PATH_TO_ORIGINAL_IMAGE": {
+    "label": "authentic",
+    "manipulation_category": null,
+    "source_group_id": "REPLACE_WITH_VERIFIED_PAIR_ID"
+  },
+  "REPLACE_WITH_RELATIVE_PATH_TO_FORGED_IMAGE": {
+    "label": "manipulated",
+    "manipulation_category": "copy_move",
+    "source_group_id": "REPLACE_WITH_THE_SAME_VERIFIED_PAIR_ID"
+  }
+}

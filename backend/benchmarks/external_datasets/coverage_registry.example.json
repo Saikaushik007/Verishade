@@ -1,0 +1,21 @@
+{
+  "dataset_id": "coverage-copy-move",
+  "version": "author-distributed-release-after-2017-09-27-label-correction",
+  "source_kind": "independent_external",
+  "source_url": "https://github.com/wenbihan/coverage",
+  "citation": "B. Wen, Y. Zhu, R. Subramanian, T. Ng, X. Shen, and S. Winkler, COVERAGE – A Novel Database for Copy-move Forgery Detection, IEEE ICIP, 2016, pp. 161–165, doi:10.1109/ICIP.2016.7532339.",
+  "license_id": "copyrighted-non-commercial-research-only-no-redistribution",
+  "usage_restrictions": "Non-commercial research only; no redistribution; cite the paper; confirm current terms before acquisition or use.",
+  "acquisition_date": "REPLACE_WITH_ACTUAL_LOCAL_ACQUISITION_DATE",
+  "acquisition_method": "REPLACE_WITH_ACTUAL_METHOD_AND_UPSTREAM_RELEASE_REFERENCE",
+  "documentation_url": "https://github.com/wenbihan/coverage",
+  "inclusion_criteria": "REPLACE_WITH_EXACT_LOCAL FILE/PAIR SELECTION RULE",
+  "exclusion_criteria": "REPLACE_WITH_EXACT_EXCLUSIONS_AND_CORRUPT_OR_UNSUPPORTED FILE RULES",
+  "known_limitations": [
+    "Small, deliberately constructed copy-move corpus; does not establish general forensic reliability.",
+    "Pair IDs must be manually verified against the upstream corrected release and recorded as source_group_id.",
+    "Verify actual image formats; ELA is only supported for JPEG in this VeriShade build.",
+    "Local files and license acceptance have not been verified."
+  ],
+  "annotation_availability": "image_pair_and_region_masks"
+}

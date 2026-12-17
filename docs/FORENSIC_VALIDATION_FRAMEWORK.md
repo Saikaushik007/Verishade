@@ -70,4 +70,28 @@ Stage 11.1 first groups records by connected components over source-group IDs an
 
 The Stage 11.1 CLI accepts `--multi-signal` to include these results and an additive validation-card evidence section. The registry adapter (`adapt_experiment_manifests`) accepts only manifests with recognized `source_kind` and SHA-256-shaped dataset and experiment identities. It emits each source class as a separate evidence record (`external_experiment`, `synthetic_baseline`, or `user_supplied_experiment`) and performs no combined averages or production-score writes. Existing analyzer cards and consumers retain their prior fields. Every adapted record has `trust_score_impact: 0.0`.
 
+## Stage 11.3: external dataset intake and reproducible execution
+
+The external dataset research catalog is `backend/benchmarks/external_dataset_catalog.json`. It records the source, publication, terms reviewed, known limitations, acquisition state, and signal eligibility. The selected candidate is **COVERAGE**, for a narrowly scoped pHash similarity retrieval investigation only. The authors' repository describes 100 original/forged pairs, masks, and tampering-factor annotations; its terms restrict use to non-commercial research and prohibit redistribution. The repository also records a correction to original/forged labels dated 2017-09-27. Use an authorized copy matching the corrected release, preserve it outside Git, and record its actual acquisition date/method and exact local manifest hash. The candidate has not been downloaded or evaluated by VeriShade. This is not an external validation result.
+
+The Columbia splicing corpus is retained as an alternative research candidate, not as the selected signal benchmark: its official page describes 1,845 fixed-size 128x128 blocks with 933 authentic and 912 spliced labels, and research-only/no-redistribution terms. Blocks from shared photographs must be grouped by verified source-photo lineage before splitting. The published examples include BMP blocks, while this build's ELA contract only scores JPEG. CASIA is not selected because this review did not establish current authoritative acquisition and license terms. The catalog records that unresolved status rather than relying on mirrors.
+
+No script downloads data or accesses gated links. Obtain the data directly under its current terms, keep it in an access-controlled local directory, and do not commit it. Start with `backend/benchmarks/external_datasets/coverage_registry.example.json` and `coverage_labels.example.json`; replace every `REPLACE_...` marker with facts from the exact acquired archive. Map each original/forged pair to the same verified `source_group_id`; retain explicit `authentic` and `manipulated` labels. Unknown labels remain ambiguous and are excluded. Run with `--multi-signal` to preserve all recognized Stage 11 labels, and use a separate output directory for each run:
+
+```powershell
+$env:PYTHONPATH = "backend"
+python backend/benchmarks/run_validation.py `
+  --dataset-root D:\authorized-data\coverage `
+  --registry backend/benchmarks/external_datasets/coverage.registry.json `
+  --labels D:\authorized-data\coverage-labels.json `
+  --multi-signal --partition all --seed 42 `
+  --manifest-output D:\authorized-data\coverage-manifest.json `
+  --output-json D:\authorized-data\reports\coverage.json `
+  --output-markdown D:\authorized-data\reports\coverage.md
+```
+
+The JSON report records local SHA-256 verification, source provenance, label inventory, missing/invalid labels, unmatched label paths, unsupported image formats, ELA JPEG candidates, source-group coverage, and the exact leakage guarantee. The CLI links source groups and exact SHA-256 values into connected components before splitting. Missing source groups are disclosed as `exact_sha256_components_only; source lineage is incomplete`; this does not guarantee transformed variants stay together. For pHash, same-group pairs are retrieval positives, cross-group matches are reported separately, and recall is shown as both pooled and group-macro values. A percentile interval resamples source groups (2,000 replicates) so dependent within-group pairs are not treated as independent observations; it is omitted with fewer than two contributing groups. This is an exploratory cluster interval, not a population-level reliability guarantee.
+
+In multi-signal mode `ai_generated` and `recompressed` labels are preserved for descriptive stratification. ELA confusion metrics still use only explicit authentic/manipulated labels and JPEG scores; other formats and labels are reported as unsupported/ineligible. EXIF and C2PA remain descriptive. No signal interprets absent metadata or provenance as manipulation, and pHash does not establish authorship or tampering. Reports include deterministic configuration identity; timestamps are execution metadata and vary. Always verify `dataset.manifest_sha256`, file hashes, source-group mapping, and upstream terms before interpreting a result.
+
 Current Stage 11.2 evidence is local implementation and synthetic/unit-test execution only. No independent external corpus evaluation is included or claimed. Metadata consistency remains descriptive because there is no validated binary prediction rule. pHash retrieval measurements depend on supplied source grouping, and C2PA availability/signature status does not prove assertion truth or authenticity.

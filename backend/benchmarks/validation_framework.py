@@ -29,7 +29,7 @@ from typing import Any, Literal
 from PIL import Image
 
 from app.core.config import get_settings
-from app.services.image_forensics import analyze_image
+from app.services.image_forensics import SUPPORTED_IMAGE_FORMATS, analyze_image
 from app.services.image_similarity import (
     SIMILARITY_HAMMING_THRESHOLD,
     hamming_distance,
@@ -208,8 +208,11 @@ def generate_leakage_resistant_splits(
     missing_group_count = 0
 
     for item in manifest.items:
-        if item.label in ("ambiguous", "missing") or item.width is None:
+        if item.label in ("ambiguous", "missing"):
             excluded.append({"relative_path": item.relative_path, "reason": f"label={item.label}"})
+            continue
+        if item.width is None or item.height is None:
+            excluded.append({"relative_path": item.relative_path, "reason": "unsupported_or_unreadable_image"})
             continue
         if item.sha256 in seen_sha:
             exact_duplicates.append((seen_sha[item.sha256], item.relative_path))
@@ -495,6 +498,18 @@ def _c2pa_category_observation(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _cluster_bootstrap_mean_ci(values: list[float], *, seed: int, replicates: int = 2000) -> list[float] | None:
+    """Percentile CI by resampling independent source groups, not dependent image pairs."""
+    if len(values) < 2 or replicates < 100:
+        return None
+    rng = random.Random(seed)
+    n = len(values)
+    means = sorted(sum(values[rng.randrange(n)] for _ in range(n)) / n for _ in range(replicates))
+    low = means[int(0.025 * (replicates - 1))]
+    high = means[int(0.975 * (replicates - 1))]
+    return [round(low, 4), round(high, 4)]
+
+
 def evaluate_multi_signal_split(
     root_dir: Path,
     manifest: DatasetManifest,
@@ -513,8 +528,15 @@ def evaluate_multi_signal_split(
 
     exif_by_category: dict[str, dict[str, int]] = {}
     c2pa_by_category: dict[str, dict[str, Any]] = {}
-    phash_records: list[tuple[str, str | None, str | None]] = []
+    phash_records: list[tuple[str, str | None, str | None, str]] = []
     failures: list[dict[str, str]] = []
+    file_read_failures = 0
+    analyzer_unsupported_count = 0
+    metadata_observations = 0
+    metadata_failures = 0
+    c2pa_observations = 0
+    c2pa_failures = 0
+    phash_missing_count = 0
 
     for item in items:
         cat = item.label
@@ -526,22 +548,44 @@ def evaluate_multi_signal_split(
         target = root_dir / item.relative_path
         try:
             content = target.read_bytes()
-            forensics = analyze_image(content, item.sha256, [], include_data_uris=False)
-            meta = inspect_image_metadata(content)
+        except OSError as exc:
+            file_read_failures += 1
+            failures.append({"relative_path": item.relative_path, "operation": "read", "error_type": type(exc).__name__})
+            exif_cat["missing_observation"] += 1
+            c2pa_cat["missing_observation"] += 1
+            phash_missing_count += int(not item.phash)
+            continue
 
-            # 1. ELA
-            ela_block = forensics.get("ela") if isinstance(forensics, dict) else None
-            if isinstance(ela_block, dict) and isinstance(ela_block.get("score"), (int, float)):
-                ela_score = float(ela_block["score"])
-                ela_by_category.setdefault(cat, []).append(ela_score)
-                if cat in ("authentic", "manipulated"):
-                    ela_y_true.append(0 if cat == "authentic" else 1)
-                    ela_y_pred.append(1 if ela_score >= ela_threshold else 0)
-                    ela_y_score.append(ela_score)
-            else:
+        # 1. ELA is available only for JPEG in this build. Unsupported formats are
+        # recorded explicitly and do not prevent independent descriptive signals.
+        if item.image_format.upper() not in SUPPORTED_IMAGE_FORMATS:
+            analyzer_unsupported_count += 1
+            ela_unsupported += 1
+        elif item.image_format.upper() != "JPEG":
+            ela_unsupported += 1
+        else:
+            try:
+                forensics = analyze_image(content, item.sha256, [], include_data_uris=False)
+                ela_block = forensics.get("ela") if isinstance(forensics, dict) else None
+                if isinstance(ela_block, dict) and isinstance(ela_block.get("score"), (int, float)):
+                    ela_score = float(ela_block["score"])
+                    ela_by_category.setdefault(cat, []).append(ela_score)
+                    if cat in ("authentic", "manipulated"):
+                        ela_y_true.append(0 if cat == "authentic" else 1)
+                        ela_y_pred.append(1 if ela_score >= ela_threshold else 0)
+                        ela_y_score.append(ela_score)
+                    else:
+                        ela_unsupported += 1  # score observed, but binary ground truth is ineligible
+                else:
+                    ela_unsupported += 1
+            except Exception as exc:
+                failures.append({"relative_path": item.relative_path, "operation": "ela_analysis", "error_type": type(exc).__name__})
                 ela_unsupported += 1
 
-            # 2. EXIF / metadata (descriptive only)
+        # 2. Metadata is descriptive only and is attempted independently.
+        try:
+            meta = inspect_image_metadata(content)
+            metadata_observations += 1
             exif_dict = meta.get("exif") if isinstance(meta, dict) else None
             if isinstance(exif_dict, dict) and len(exif_dict) > 0:
                 exif_cat["exif_present"] += 1
@@ -549,14 +593,22 @@ def evaluate_multi_signal_split(
                     exif_cat["software_tag"] += 1
             else:
                 exif_cat["missing_observation"] += 1
+        except Exception as exc:
+            metadata_failures += 1
+            exif_cat["missing_observation"] += 1
+            failures.append({"relative_path": item.relative_path, "operation": "metadata", "error_type": type(exc).__name__})
 
-            # 3. pHash
-            phash_records.append((item.item_id, item.phash, item.source_group_id))
+        # 3. pHash was calculated during manifest creation. It is a retrieval
+        # observation, never a manipulation classifier.
+        phash_records.append((item.item_id, item.phash, item.source_group_id, item.sha256))
+        phash_missing_count += int(not item.phash)
 
-            # 4. C2PA provenance (descriptive availability; never mapped to authentic)
+        # 4. Offline C2PA observations are separate from labels and ELA scores.
+        try:
             mime_type = mimetypes.guess_type(item.relative_path)[0] or "application/octet-stream"
             c2pa = asyncio.run(verify_provenance(content, mime_type))
             observation = _c2pa_category_observation(c2pa)
+            c2pa_observations += 1
             c2pa_state = observation["state"]
             c2pa_cat["states"][c2pa_state] = c2pa_cat["states"].get(c2pa_state, 0) + 1
             signature_status = observation["signature_status"]
@@ -570,7 +622,9 @@ def evaluate_multi_signal_split(
             elif observation["manifest_found"] is None:
                 c2pa_cat["missing_observation"] += 1
         except Exception as exc:
-            failures.append({"relative_path": item.relative_path, "error_type": type(exc).__name__})
+            c2pa_failures += 1
+            c2pa_cat["missing_observation"] += 1
+            failures.append({"relative_path": item.relative_path, "operation": "c2pa", "error_type": type(exc).__name__})
 
     ela_metrics = compute_binary_metrics(ela_y_true, ela_y_pred, ela_y_score)
     ela_metrics["accuracy"] = (
@@ -582,20 +636,28 @@ def evaluate_multi_signal_split(
     same_group_pairs = 0
     same_group_matched = 0
     cross_group_matched = 0
+    exact_hash_pairs_excluded = 0
+    phash_group_counts: dict[str, list[int]] = {}
     for i in range(len(phash_records)):
-        _, p1, g1 = phash_records[i]
+        _, p1, g1, sha1 = phash_records[i]
         if not p1:
             continue
         for j in range(i + 1, len(phash_records)):
-            _, p2, g2 = phash_records[j]
+            _, p2, g2, sha2 = phash_records[j]
             if not p2:
+                continue
+            if sha1 == sha2:
+                exact_hash_pairs_excluded += 1
                 continue
             d = hamming_distance(p1, p2)
             same_grp = bool(g1 and g2 and g1 == g2)
             if same_grp:
                 same_group_pairs += 1
+                group_counts = phash_group_counts.setdefault(str(g1), [0, 0])
+                group_counts[0] += 1
                 if d <= SIMILARITY_HAMMING_THRESHOLD:
                     same_group_matched += 1
+                    group_counts[1] += 1
             elif d <= SIMILARITY_HAMMING_THRESHOLD:
                 cross_group_matched += 1
 
@@ -611,13 +673,32 @@ def evaluate_multi_signal_split(
         "seed": split.seed,
         "software_version": cfg.VERSION,
         "evaluated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "sample_counts": {"evaluated": len(items) - len(failures), "excluded": len(split.excluded), "failed": len(failures)},
+        "sample_counts": {
+            "manifest_items": manifest.file_count,
+            "partition_samples": len(items),
+            "evaluated": len(items) - file_read_failures,
+            "excluded_before_split": len(split.excluded),
+            "failed_file_reads": file_read_failures,
+            "assigned_to_all_partitions": len(split.train) + len(split.validation) + len(split.test),
+            "split_accounting_reconciles": manifest.file_count == len(split.train) + len(split.validation) + len(split.test) + len(split.excluded),
+        },
+        "signal_failures": failures,
+        "observation_counts": {
+            "partition_samples": len(items), "file_read_failures": file_read_failures,
+            "analyzer_unsupported_samples": analyzer_unsupported_count,
+            "ela_binary_observations": len(ela_y_true), "ela_unsupported_or_ineligible": ela_unsupported,
+            "metadata_observations": metadata_observations, "metadata_failures": metadata_failures,
+            "phash_observations": len(phash_records) - phash_missing_count, "phash_missing": phash_missing_count,
+            "c2pa_observations": c2pa_observations, "c2pa_failures": c2pa_failures,
+        },
         "signals": {
             "ela": {
                 "contract": SIGNAL_EVALUATION_CONTRACTS["ela"],
                 "status": "valid_binary" if ela_metrics["sample_count"] > 0 else "insufficient_ground_truth",
                 "threshold": ela_threshold,
                 "unsupported_count": ela_unsupported,
+                "eligible_binary_observation_count": len(ela_y_true),
+                "unsupported_or_ineligible_count": ela_unsupported,
                 "binary_metrics": ela_metrics,
                 "stratified_scores_by_category": {
                     k: {"count": len(v), "mean_score": round(sum(v) / len(v), 4) if v else None}
@@ -637,6 +718,17 @@ def evaluate_multi_signal_split(
                 "same_group_pairs": same_group_pairs,
                 "same_group_matched": same_group_matched,
                 "same_group_recall": round(same_group_matched / same_group_pairs, 4) if same_group_pairs > 0 else None,
+                "exact_sha256_pairs_excluded": exact_hash_pairs_excluded,
+                "source_group_count": len(phash_group_counts),
+                "source_group_recall": {
+                    group: round(matched / total, 4)
+                    for group, (total, matched) in sorted(phash_group_counts.items())
+                },
+                "group_macro_recall": round(sum(matched / total for total, matched in phash_group_counts.values()) / len(phash_group_counts), 4) if phash_group_counts else None,
+                "group_cluster_bootstrap_ci95": _cluster_bootstrap_mean_ci(
+                    [matched / total for total, matched in phash_group_counts.values()], seed=split.seed
+                ),
+                "group_cluster_bootstrap_method": "percentile bootstrap resampling source groups (2000 replicates); pair observations stay clustered within source group; interval unavailable with fewer than two groups",
                 "cross_group_false_matches": cross_group_matched,
             },
             "c2pa_provenance": {

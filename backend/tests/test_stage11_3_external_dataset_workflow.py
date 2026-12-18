@@ -161,7 +161,7 @@ class Stage113ExternalDatasetWorkflowTests(unittest.TestCase):
         self.assertEqual(catalog["selected_candidate"], "coverage-copy-move")
         self.assertEqual(catalog["benchmark_status"], "not_acquired_or_evaluated")
         coverage = next(item for item in catalog["datasets"] if item["dataset_id"] == "coverage-copy-move")
-        self.assertIn("redistribution is prohibited", coverage["terms"].lower())
+        self.assertIn("provides no general redistribution permission", coverage["terms"].lower())
         json.loads((BACKEND / "benchmarks" / "external_datasets" / "coverage_registry.example.json").read_text(encoding="utf-8"))
         json.loads((BACKEND / "benchmarks" / "external_datasets" / "coverage_labels.example.json").read_text(encoding="utf-8"))
 

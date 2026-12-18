@@ -1,0 +1,36 @@
+{
+  "schema_version": "11.4.0",
+  "dataset_id": "coverage-copy-move",
+  "version": "author-distributed-release-after-2017-09-27-label-correction",
+  "corrected_release_confirmed": false,
+  "archive_path": "REPLACE_WITH_ARCHIVE_RELATIVE_PATH",
+  "archive_sha256": "REPLACE_WITH_64_CHARACTER_SHA256",
+  "acquisition_date": "REPLACE_WITH_ACTUAL_DATE",
+  "acquisition_method": "REPLACE_WITH_OFFICIAL_SOURCE_AND_RELEASE_DETAILS",
+  "terms_reviewed_at": "REPLACE_WITH_DATE_CURRENT_TERMS_WERE_REVIEWED",
+  "citation": "B. Wen, Y. Zhu, R. Subramanian, T. Ng, X. Shen, and S. Winkler, COVERAGE – A Novel Database for Copy-move Forgery Detection, IEEE ICIP, 2016, pp. 161–165, doi:10.1109/ICIP.2016.7532339.",
+  "pairs": [
+    {
+      "pair_id": "REPLACE_WITH_UPSTREAM_PAIR_ID",
+      "original_path": "REPLACE_WITH_RELATIVE_ORIGINAL_IMAGE_PATH",
+      "original_sha256": "REPLACE_WITH_64_CHARACTER_SHA256",
+      "original_label": "authentic",
+      "forged_path": "REPLACE_WITH_RELATIVE_FORGED_IMAGE_PATH",
+      "forged_sha256": "REPLACE_WITH_64_CHARACTER_SHA256",
+      "forged_label": "manipulated",
+      "mask_files": [
+        {
+          "role": "duplicated_region",
+          "path": "REPLACE_WITH_DUPLICATED_REGION_MASK_PATH",
+          "sha256": "REPLACE_WITH_64_CHARACTER_SHA256"
+        },
+        {
+          "role": "forged_region",
+          "path": "REPLACE_WITH_FORGED_REGION_MASK_PATH",
+          "sha256": "REPLACE_WITH_64_CHARACTER_SHA256"
+        }
+      ]
+    }
+  ],
+  "notes": "Template only. Replace placeholders with facts verified from an authorized local archive and add all 100 unique pairs. Never distribute the dataset or claim pair mappings that have not been verified against the corrected upstream release."
+}

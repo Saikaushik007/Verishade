@@ -82,6 +82,13 @@ class Stage114CoveragePhashTests(unittest.TestCase):
             self.assertEqual(first["dataset"]["image_count"], 200)
             self.assertEqual(first["dataset"]["mask_count"], 200)
             self.assertEqual(first["results"]["evaluated_queries"], 80)
+            self.assertEqual(first["development_results"]["evaluated_queries"], 20)
+            self.assertEqual(
+                {query["pair_id"] for query in first["development_results"]["per_query"]}
+                & {query["pair_id"] for query in first["results"]["per_query"]},
+                set(),
+            )
+            self.assertEqual(first["development_results"], second["development_results"])
             self.assertEqual(first["experiment"]["configuration_sha256"], second["experiment"]["configuration_sha256"])
             self.assertNotEqual(first["experiment"]["generated_at"], "")
             self.assertTrue(first["split"]["source_groups_disjoint"])

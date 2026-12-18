@@ -1,0 +1,209 @@
+{
+  "configuration": {
+    "confidence_interval_reason": "Queries share a curated gallery and pair/source dependencies; finite-corpus descriptive results are reported instead of independence-assuming intervals.",
+    "confidence_intervals": null,
+    "development_pair_count": 20,
+    "development_partition": "validation",
+    "gallery": "forged images within the same partition only",
+    "held_out_pair_count": 80,
+    "phash_threshold_hamming_64bit": 8,
+    "seed": 42,
+    "threshold_tuned_on_results": false,
+    "top_k": [
+      1,
+      5
+    ]
+  },
+  "dataset": {
+    "acquisition_date": "2026-12-18",
+    "acquisition_method": "Public OneDrive folder linked by the official maintainer repository; browser access required no sign-in or click-through acceptance.",
+    "all_tiff_files_decoded": 500,
+    "annotation_mat_files": [
+      "FEA.mat",
+      "TFlabel.mat",
+      "Tlevel.mat",
+      "fPSNR.mat"
+    ],
+    "archive_member_count": 505,
+    "archive_size_bytes": 148013280,
+    "corrected_release_evidence": "The downloaded author README is dated 2017-09-27 and states that original/tempered label errors were fixed on that date. Pair IDs 1-100 follow its numbered original image and t-suffixed tempered image convention.",
+    "dataset_id": "coverage-copy-move",
+    "image_count": 200,
+    "mapped_mask_count": 200,
+    "mask_count_total": 300,
+    "official_download_share": "https://1drv.ms/f/s!AggVhXcCj1FLhUUyUrqSpV_yI_GH",
+    "official_repository": "https://github.com/wenbihan/coverage",
+    "pair_count": 100,
+    "provenance_limitations": "The maintainer share README documents the 2017-09-27 correction, but the maintainer does not publish a reference archive SHA-256; the locally recorded SHA proves byte integrity/reproducibility, not provenance independently.",
+    "source_kind": "independent_external",
+    "supplementary_sgo_masks_hashed_but_not_scored": 100,
+    "terms": "Copyrighted; non-commercial research only; cite the COVERAGE ICIP 2016 paper; no data redistribution permission is stated.",
+    "tf_label_code_counts": {
+      "1": 16,
+      "2": 16,
+      "3": 16,
+      "4": 16,
+      "5": 16,
+      "6": 20
+    },
+    "version": "author-distributed-release-after-2017-09-27-label-correction",
+    "zip_crc_check": "passed"
+  },
+  "development_results": {
+    "all_candidate_distance_count": 400,
+    "all_candidate_hamming_distance_histogram": {
+      "0": 4,
+      "10": 1,
+      "2": 4,
+      "20": 3,
+      "22": 8,
+      "24": 12,
+      "26": 29,
+      "28": 35,
+      "30": 67,
+      "32": 77,
+      "34": 78,
+      "36": 53,
+      "38": 14,
+      "4": 5,
+      "40": 3,
+      "42": 1,
+      "6": 5,
+      "8": 1
+    },
+    "positive_hamming_distance_histogram": {
+      "0": 4,
+      "10": 1,
+      "2": 4,
+      "4": 5,
+      "6": 5,
+      "8": 1
+    },
+    "queries": 20,
+    "retrieval_precision_recall_at_k": {
+      "1": {
+        "hits": 19,
+        "precision_among_returned": 1.0,
+        "precision_at_k": 0.95,
+        "queries": 20,
+        "recall": 0.95,
+        "retrieved_candidates": 19
+      },
+      "5": {
+        "hits": 19,
+        "precision_among_returned": 1.0,
+        "precision_at_k": 0.19,
+        "queries": 20,
+        "recall": 0.95,
+        "retrieved_candidates": 19
+      }
+    }
+  },
+  "experiment_name": "coverage_phash_original_to_forgery_retrieval",
+  "ground_truth": {
+    "classification": "not evaluated",
+    "mapping": "Original/tempered naming and pair range from the downloaded author README; TFlabel.mat encodes tampering type only and is not the authentic/manipulated label.",
+    "negative": "forged image with a different verified pair ID",
+    "positive": "forged t-suffixed image with same verified pair ID",
+    "query": "numbered original image, label authentic"
+  },
+  "held_out_results": {
+    "all_candidate_distance_count": 6400,
+    "all_candidate_hamming_distance_histogram": {
+      "0": 6,
+      "10": 6,
+      "12": 3,
+      "14": 3,
+      "16": 6,
+      "18": 5,
+      "2": 19,
+      "20": 20,
+      "22": 92,
+      "24": 201,
+      "26": 485,
+      "28": 858,
+      "30": 1154,
+      "32": 1221,
+      "34": 1073,
+      "36": 693,
+      "38": 344,
+      "4": 20,
+      "40": 121,
+      "42": 30,
+      "44": 13,
+      "46": 2,
+      "6": 17,
+      "8": 8
+    },
+    "positive_hamming_distance_histogram": {
+      "0": 6,
+      "10": 6,
+      "12": 3,
+      "14": 1,
+      "2": 19,
+      "4": 20,
+      "6": 17,
+      "8": 8
+    },
+    "queries": 80,
+    "retrieval_precision_recall_at_k": {
+      "1": {
+        "hits": 70,
+        "precision_among_returned": 1.0,
+        "precision_at_k": 0.875,
+        "queries": 80,
+        "recall": 0.875,
+        "retrieved_candidates": 70
+      },
+      "5": {
+        "hits": 70,
+        "precision_among_returned": 1.0,
+        "precision_at_k": 0.175,
+        "queries": 80,
+        "recall": 0.875,
+        "retrieved_candidates": 70
+      }
+    }
+  },
+  "leakage_checks": {
+    "byte_identical_pair_exclusions": [],
+    "candidate_exact_hash_exclusions": 0,
+    "cross_partition_exact_hash_components": 0,
+    "exact_hash_components_dev": 20,
+    "exact_hash_components_test": 80,
+    "exact_hash_grouping": "transitive connected components merged before split",
+    "near_duplicate_policy": "warning only; not grouped or excluded",
+    "near_duplicate_warnings_at_threshold": 0,
+    "same_component_candidate_exclusions": 0,
+    "source_groups_disjoint": true
+  },
+  "production_scoring_changed": false,
+  "reproducibility": {
+    "archive_sha256": "777bbc13c8fcb9f2131ff0837ca1e6d14b0991c766bae7545fa7a096771ea104",
+    "environment": {
+      "pillow": "12.1.1",
+      "platform": "Windows",
+      "python": "3.14.2"
+    },
+    "experiment_configuration_sha256": "20a0232125b87e62f88789da98f7c6f747588f1636f67e9fa8c3f17ae2bf810b",
+    "full_archive_inventory_sha256": "0592e98902c52062f7e530dd8467be25e29d9470c0c0ae68e2c3b3513f622851",
+    "full_report_sha256": "812bca0cfaedd8ba996819a47ea5eb984038a73c85a8f7be9a44ba744df757b0",
+    "pair_map_sha256": "8c2212f59649e489157a3e2c8f6df557a5a7309bef574e990a61722ef3120a23",
+    "report_generated_at": "2026-12-18T14:11:56.299314Z",
+    "runner_source_sha256": "8ed97cd3e9c8528dec97027fa3e4cb73afe393c6fe13a83a590cd184e7d14009",
+    "seed": 42,
+    "split_manifest_sha256": "8f989fc9b19a005618dcd090903e9d881420888107ff532088149e801beb8e9f",
+    "variable_metadata": "generated_at varies per run; all configuration, split, dataset, and result content was reproduced identically."
+  },
+  "research_question": "How effectively does existing VeriShade pHash retrieve the paired forged image for each original?",
+  "schema_version": "11.5.0",
+  "scientific_limitations": [
+    "This is narrow pHash similarity retrieval for a curated copy-move corpus, not manipulation-classification accuracy.",
+    "The 100 pairs share dataset construction and the queries share a finite forged-image gallery; results do not establish general forensic reliability.",
+    "Precision@k counts unreturned slots as misses; precision_among_returned is reported separately.",
+    "The threshold is the existing production comparator threshold (8/64) and was not adjusted after observing held-out outcomes.",
+    "The 100 SGO masks were included in the full-file hash inventory but not used by the retrieval metric; the 200 duplicated-region and forged-region masks were mapped and decoded.",
+    "No external results are combined with synthetic or user-supplied evidence."
+  ],
+  "trust_score_impact": 0.0
+}

@@ -2,7 +2,7 @@
   "catalog_schema_version": "11.3.0",
   "research_reviewed_at": "2026-12-18",
   "selected_candidate": "coverage-copy-move",
-  "benchmark_status": "not_acquired_or_evaluated",
+  "benchmark_status": "acquired_locally_and_evaluated_stage_11_5",
   "datasets": [
     {
       "dataset_id": "coverage-copy-move",
@@ -14,7 +14,7 @@
       "paper_url": "https://doi.org/10.1109/ICIP.2016.7532339",
       "citation": "B. Wen, Y. Zhu, R. Subramanian, T. Ng, X. Shen, and S. Winkler, COVERAGE – A Novel Database for Copy-move Forgery Detection, IEEE ICIP, 2016, pp. 161–165, doi:10.1109/ICIP.2016.7532339.",
       "terms": "The author-maintained repository states that the dataset is copyrighted and for non-commercial research only, and asks users to cite the paper. It provides no general redistribution permission; keep acquired files local and confirm current terms before use.",
-      "acquisition_state": "user_must_obtain_under_terms",
+      "acquisition_state": "acquired_locally_and_evaluated_stage_11_5; copyrighted data remains outside the repository",
       "reported_structure": "100 original/forged image pairs; the paper says each original contains similar-but-genuine objects and provides duplicated/forged-region masks and tampering-factor annotations.",
       "eligible_signal_scope": {
         "phash_similarity": "candidate only after user maps each original/forged pair to one source_group_id; retrieval/similarity observations only",
@@ -25,8 +25,9 @@
       "limitations": [
         "Small, deliberately constructed copy-move corpus; results do not generalize to arbitrary manipulation, social-media pipelines, or contemporary generative edits.",
         "Pairs are dependent observations; report uncertainty by resampling source-pair groups, not individual pairwise comparisons.",
-        "The author repository records a correction to original/tampered labels on 2017-09-27; older local copies must not be used without verifying the corrected release.",
-        "Local acquisition, exact file list, formats, labels, source groups, and SHA-256 hashes have not been verified by VeriShade."
+        "The author repository records a correction to original/tempered labels on 2017-09-27; the Stage 11.5 local copy's README documents that corrected release, but no publisher reference archive checksum is available.",
+        "Stage 11.5 verified the local archive CRC and SHA-256, exact expected image/mask filenames, labels described by the README, decoded all images and masks, and hashed every archive member. Local integrity does not independently prove upstream provenance.",
+        "Finite-corpus retrieval observations are not manipulation-classification accuracy or evidence of general forensic reliability; see the Stage 11.5 summary for the protocol, measured results, and reproducibility hashes."
       ]
     },
     {

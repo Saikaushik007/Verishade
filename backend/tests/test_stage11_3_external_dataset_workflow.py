@@ -156,12 +156,14 @@ class Stage113ExternalDatasetWorkflowTests(unittest.TestCase):
             self.assertTrue(result["sample_counts"]["split_accounting_reconciles"])
             self.assertEqual(result["trust_score_impact"], 0.0)
 
-    def test_research_catalog_and_templates_are_valid_json_and_do_not_claim_acquisition(self):
+    def test_research_catalog_and_templates_reflect_stage_11_5_acquisition(self):
         catalog = json.loads((BACKEND / "benchmarks" / "external_dataset_catalog.json").read_text(encoding="utf-8"))
         self.assertEqual(catalog["selected_candidate"], "coverage-copy-move")
-        self.assertEqual(catalog["benchmark_status"], "not_acquired_or_evaluated")
+        self.assertEqual(catalog["benchmark_status"], "acquired_locally_and_evaluated_stage_11_5")
         coverage = next(item for item in catalog["datasets"] if item["dataset_id"] == "coverage-copy-move")
         self.assertIn("provides no general redistribution permission", coverage["terms"].lower())
+        self.assertIn("copyrighted data remains outside the repository", coverage["acquisition_state"])
+        self.assertIn("does not independently prove upstream provenance", " ".join(coverage["limitations"]).lower())
         json.loads((BACKEND / "benchmarks" / "external_datasets" / "coverage_registry.example.json").read_text(encoding="utf-8"))
         json.loads((BACKEND / "benchmarks" / "external_datasets" / "coverage_labels.example.json").read_text(encoding="utf-8"))
 

@@ -141,6 +141,101 @@ def _validate_pair_map(payload: Any) -> tuple[dict[str, Any], list[dict[str, Any
     return payload, pairs
 
 
+def _evaluate_partition(
+    pairs: list[dict[str, Any]],
+    partition_name: str,
+    pair_partition: dict[str, str],
+    gallery: list[dict[str, Any]],
+    image_info: dict[str, tuple[str, tuple[int, int]]],
+    component_by_path: dict[str, str | None],
+) -> dict[str, Any]:
+    """Evaluate one fixed split with the existing pHash threshold and ranking."""
+    partition_pairs = [pair for pair in pairs if pair_partition.get(pair["pair_id"]) == partition_name]
+    exact_self_pairs = [
+        pair["pair_id"] for pair in partition_pairs
+        if pair["original_sha256"] == pair["forged_sha256"]
+    ]
+    eval_pairs = [
+        pair for pair in partition_pairs
+        if pair["original_sha256"] != pair["forged_sha256"]
+    ]
+    all_distances: list[int] = []
+    positive_distances: list[int] = []
+    exact_excluded = 0
+    cross_group_near: list[dict[str, Any]] = []
+    same_component_excluded = 0
+    per_query: list[dict[str, Any]] = []
+    for pair in eval_pairs:
+        query_path = pair["original_path"]
+        query_hash = image_info[query_path][0]
+        eligible_gallery = []
+        scored: list[tuple[int, str, str]] = []
+        for candidate in gallery:
+            if pair_partition.get(candidate["pair_id"]) != partition_name:
+                continue
+            if candidate["sha"] == pair["original_sha256"]:
+                exact_excluded += 1
+                continue
+            if candidate["pair_id"] != pair["pair_id"] and component_by_path[candidate["path"]] == component_by_path[query_path]:
+                # An exact-hash connected component makes the cross-pair relevance ambiguous.
+                same_component_excluded += 1
+                continue
+            distance = hamming_distance(query_hash, candidate["phash"])
+            eligible_gallery.append(candidate)
+            scored.append((distance, candidate["path"], candidate["pair_id"]))
+            all_distances.append(distance)
+            if candidate["pair_id"] == pair["pair_id"]:
+                positive_distances.append(distance)
+            elif distance <= SIMILARITY_HAMMING_THRESHOLD:
+                cross_group_near.append({
+                    "query_pair_id": pair["pair_id"],
+                    "candidate_pair_id": candidate["pair_id"],
+                    "hamming_distance": distance,
+                })
+        production_records = [{
+            "_id": candidate["path"], "filename": candidate["path"],
+            "metadata": {"hashes": {"sha256": candidate["sha"]}, "forensics": {"perceptual_hash": candidate["phash"]}},
+        } for candidate in eligible_gallery]
+        ranked_matches = compare_with_records(
+            query_hash, pair["original_sha256"], production_records,
+            max_matches=max(TOP_K), max_hamming_distance=SIMILARITY_HAMMING_THRESHOLD,
+        )
+        positive_rank = next((i + 1 for i, match in enumerate(ranked_matches) if match["investigation_id"] == pair["forged_path"]), None)
+        per_query.append({
+            "pair_id": pair["pair_id"], "gallery_size": len(eligible_gallery),
+            "positive_hamming_distance": next((d for d, _, group in scored if group == pair["pair_id"]), None),
+            "positive_rank": positive_rank, "returned_matches": ranked_matches,
+        })
+
+    n = len(per_query)
+    top_k: dict[str, dict[str, Any]] = {}
+    for k in TOP_K:
+        hits = sum(1 for query in per_query if query["positive_rank"] is not None and query["positive_rank"] <= k)
+        retrieved = sum(min(k, len(query["returned_matches"])) for query in per_query)
+        top_k[str(k)] = {
+            "hits": hits, "queries": n, "retrieved_candidates": retrieved,
+            "precision_at_k": (hits / (k * n) if n else None),
+            "precision_among_returned": (hits / retrieved if retrieved else None),
+            "recall": (hits / n if n else None),
+        }
+    # Finite-corpus counts are reported; no binomial CI because queries share a curated gallery
+    # and pair/group dependencies make a naive independence assumption inappropriate.
+    results = {
+        "evaluated_queries": n,
+        "retrieval_precision_recall_at_k": top_k,
+        "positive_hamming_distance": {"count": len(positive_distances), "values": sorted(positive_distances)},
+        "all_candidate_hamming_distance": {"count": len(all_distances), "values": sorted(all_distances)},
+        "cross_group_similarity_warnings": cross_group_near,
+        "per_query": per_query,
+        "exact_hash_matches_excluded_from_phash_scoring": exact_excluded,
+        "same_component_other_pair_candidates_excluded": same_component_excluded,
+        "exact_byte_identical_pair_exclusions": exact_self_pairs,
+        "confidence_intervals": None,
+        "confidence_interval_reason": "not reported: the curated pairs and shared gallery induce dependence; these finite-corpus descriptive results are not population estimates",
+    }
+    return results
+
+
 def run_study(dataset_root: Path, pair_map_path: Path, *, seed: int = 42) -> dict[str, Any]:
     """Verify an authorized local pair map and produce finite-corpus retrieval observations."""
     try:
@@ -227,62 +322,12 @@ def run_study(dataset_root: Path, pair_map_path: Path, *, seed: int = 42) -> dic
     # Any exact bytes shared across different pair IDs cause transitive group merging.
     # Retrieve against forged images only; exact-byte matches are excluded from scoring.
     gallery = [entry for entry in image_entries if entry["role"] == "forged"]
-    eval_pairs = [pair for pair in pairs if pair_partition.get(pair["pair_id"]) == "test"]
-    exact_self_pairs = [pair["pair_id"] for pair in eval_pairs if pair["original_sha256"] == pair["forged_sha256"]]
-    eval_pairs = [pair for pair in eval_pairs if pair["original_sha256"] != pair["forged_sha256"]]
-    all_distances: list[int] = []
-    positive_distances: list[int] = []
-    exact_excluded = 0
-    cross_group_near: list[dict[str, Any]] = []
-    same_component_excluded = 0
-    per_query: list[dict[str, Any]] = []
-    for pair in eval_pairs:
-        query_path = pair["original_path"]
-        query_hash = image_info[query_path][0]
-        eligible_gallery = []
-        scored: list[tuple[int, str, str]] = []
-        for candidate in gallery:
-            if pair_partition.get(candidate["pair_id"]) != "test":
-                continue
-            if candidate["sha"] == pair["original_sha256"]:
-                exact_excluded += 1
-                continue
-            if candidate["pair_id"] != pair["pair_id"] and component_by_path[candidate["path"]] == component_by_path[query_path]:
-                # An exact-hash connected component makes the cross-pair relevance ambiguous.
-                same_component_excluded += 1
-                continue
-            distance = hamming_distance(query_hash, candidate["phash"])
-            eligible_gallery.append(candidate)
-            scored.append((distance, candidate["path"], candidate["pair_id"]))
-            all_distances.append(distance)
-            if candidate["pair_id"] == pair["pair_id"]:
-                positive_distances.append(distance)
-            elif distance <= SIMILARITY_HAMMING_THRESHOLD:
-                cross_group_near.append({"query_pair_id": pair["pair_id"], "candidate_pair_id": candidate["pair_id"], "hamming_distance": distance})
-        production_records = [{
-            "_id": candidate["path"], "filename": candidate["path"],
-            "metadata": {"hashes": {"sha256": candidate["sha"]}, "forensics": {"perceptual_hash": candidate["phash"]}},
-        } for candidate in eligible_gallery]
-        ranked_matches = compare_with_records(
-            query_hash, pair["original_sha256"], production_records,
-            max_matches=max(TOP_K), max_hamming_distance=SIMILARITY_HAMMING_THRESHOLD,
-        )
-        positive_rank = next((i + 1 for i, match in enumerate(ranked_matches) if match["investigation_id"] == pair["forged_path"]), None)
-        per_query.append({"pair_id": pair["pair_id"], "gallery_size": len(eligible_gallery), "positive_hamming_distance": next((d for d, _, g in scored if g == pair["pair_id"]), None), "positive_rank": positive_rank, "returned_matches": ranked_matches})
-
-    n = len(per_query)
-    top_k: dict[str, dict[str, Any]] = {}
-    for k in TOP_K:
-        hits = sum(1 for query in per_query if query["positive_rank"] is not None and query["positive_rank"] <= k)
-        retrieved = sum(min(k, len(query["returned_matches"])) for query in per_query)
-        top_k[str(k)] = {
-            "hits": hits, "queries": n, "retrieved_candidates": retrieved,
-            "precision_at_k": (hits / (k * n) if n else None),
-            "precision_among_returned": (hits / retrieved if retrieved else None),
-            "recall": (hits / n if n else None),
-        }
-    # Finite-corpus counts are reported; no binomial CI because queries share a curated gallery
-    # and pair/group dependencies make a naive independence assumption inappropriate.
+    development_results = _evaluate_partition(
+        pairs, "validation", pair_partition, gallery, image_info, component_by_path,
+    )
+    results = _evaluate_partition(
+        pairs, "test", pair_partition, gallery, image_info, component_by_path,
+    )
     return {
         "schema_version": "11.4.0",
         "experiment": {
@@ -295,8 +340,9 @@ def run_study(dataset_root: Path, pair_map_path: Path, *, seed: int = 42) -> dic
         },
         "dataset": {"dataset_id": EXPECTED_DATASET_ID, "version": payload["version"], "source_kind": "independent_external", "image_count": len(image_entries), "pair_count": len(pairs), "mask_count": sum(len(p["mask_files"]) for p in pairs), "verified_file_count": len(all_file_hashes), "file_hashes_sha256": _canonical_sha256(all_file_hashes), "source_url": "https://github.com/wenbihan/coverage"},
         "labels": {"positive_relevance": "candidate forged image has the same verified pair_id as the authentic original query", "negative_relevance": "forged image has a different verified pair_id", "classification": "not evaluated"},
-        "split": {"development_pair_count": sum(1 for p in pairs if pair_partition.get(p["pair_id"]) == "validation"), "held_out_pair_count": sum(1 for p in pairs if pair_partition.get(p["pair_id"]) == "test"), "development_exact_hash_components": len({component_by_path[p["original_path"]] for p in pairs if pair_partition.get(p["pair_id"]) == "validation"}), "held_out_exact_hash_components": len({component_by_path[p["original_path"]] for p in pairs if pair_partition.get(p["pair_id"]) == "test"}), "source_groups_disjoint": leaking_component_count == 0, "cross_partition_exact_hash_components": leaking_component_count, "exact_sha256_grouping": "transitive connected components merged before split", "exact_hash_matches_excluded_from_phash_scoring": exact_excluded, "same_component_other_pair_candidates_excluded": same_component_excluded, "exact_byte_identical_pair_exclusions": exact_self_pairs, "near_duplicate_cross_group_warning_count": len(cross_group_near), "near_duplicate_policy": "warning only; not grouped or excluded", "split_manifest_sha256": split.split_manifest_sha256},
-        "results": {"evaluated_queries": n, "retrieval_precision_recall_at_k": top_k, "positive_hamming_distance": {"count": len(positive_distances), "values": sorted(positive_distances)}, "all_candidate_hamming_distance": {"count": len(all_distances), "values": sorted(all_distances)}, "cross_group_similarity_warnings": cross_group_near, "per_query": per_query, "confidence_intervals": None, "confidence_interval_reason": "not reported: the curated pairs and shared gallery induce dependence; these finite-corpus descriptive results are not population estimates"},
+        "split": {"development_pair_count": sum(1 for p in pairs if pair_partition.get(p["pair_id"]) == "validation"), "held_out_pair_count": sum(1 for p in pairs if pair_partition.get(p["pair_id"]) == "test"), "development_exact_hash_components": len({component_by_path[p["original_path"]] for p in pairs if pair_partition.get(p["pair_id"]) == "validation"}), "held_out_exact_hash_components": len({component_by_path[p["original_path"]] for p in pairs if pair_partition.get(p["pair_id"]) == "test"}), "source_groups_disjoint": leaking_component_count == 0, "cross_partition_exact_hash_components": leaking_component_count, "exact_sha256_grouping": "transitive connected components merged before split", "exact_hash_matches_excluded_from_phash_scoring": results["exact_hash_matches_excluded_from_phash_scoring"], "same_component_other_pair_candidates_excluded": results["same_component_other_pair_candidates_excluded"], "exact_byte_identical_pair_exclusions": results["exact_byte_identical_pair_exclusions"], "near_duplicate_cross_group_warning_count": len(results["cross_group_similarity_warnings"]), "near_duplicate_policy": "warning only; not grouped or excluded", "split_manifest_sha256": split.split_manifest_sha256},
+        "development_results": development_results,
+        "results": results,
         "limitations": ["Retrieval of the paired copy-move image is not manipulation-classification accuracy.", "The 100-pair corpus is curated and narrow; findings do not establish general forensic reliability.", "Pair identities and corrected labels must be verified against the authorized exact release by the operator.", "Masks are SHA-256 verified and decode-checked but do not affect retrieval metrics.", "Near-duplicate warnings do not guarantee leakage prevention for transformed variants."],
         "trust_score_impact": 0.0,
     }

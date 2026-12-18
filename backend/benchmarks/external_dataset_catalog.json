@@ -1,0 +1,65 @@
+{
+  "catalog_schema_version": "11.3.0",
+  "research_reviewed_at": "2026-12-17",
+  "selected_candidate": "coverage-copy-move",
+  "benchmark_status": "not_acquired_or_evaluated",
+  "datasets": [
+    {
+      "dataset_id": "coverage-copy-move",
+      "title": "COVERAGE: Copy-Move Forgery Database with Similar but Genuine Objects",
+      "version": "author-distributed-release-after-2017-09-27-label-correction",
+      "source_kind": "independent_external",
+      "official_source_url": "https://github.com/wenbihan/coverage",
+      "download_url": "https://1drv.ms/f/s!AggVhXcCj1FLhUUyUrqSpV_yI_GH",
+      "paper_url": "https://doi.org/10.1109/ICIP.2016.7532339",
+      "citation": "B. Wen, Y. Zhu, R. Subramanian, T. Ng, X. Shen, and S. Winkler, COVERAGE – A Novel Database for Copy-move Forgery Detection, IEEE ICIP, 2016, pp. 161–165, doi:10.1109/ICIP.2016.7532339.",
+      "terms": "Copyrighted data; non-commercial research use only; redistribution is prohibited by the author-maintained repository notice; cite the paper. Confirm current terms before use.",
+      "acquisition_state": "user_must_obtain_under_terms",
+      "reported_structure": "100 original/forged image pairs; the paper says each original contains similar-but-genuine objects and provides duplicated/forged-region masks and tampering-factor annotations.",
+      "eligible_signal_scope": {
+        "phash_similarity": "candidate only after user maps each original/forged pair to one source_group_id; retrieval/similarity observations only",
+        "ela": "not eligible for TIFF/non-JPEG inputs; inspect actual local formats before running",
+        "exif_metadata": "descriptive only",
+        "c2pa_provenance": "descriptive only; no authenticity inference"
+      },
+      "limitations": [
+        "Small, deliberately constructed copy-move corpus; results do not generalize to arbitrary manipulation, social-media pipelines, or contemporary generative edits.",
+        "Pairs are dependent observations; report uncertainty by resampling source-pair groups, not individual pairwise comparisons.",
+        "The author repository records a correction to original/tampered labels on 2017-09-27; older local copies must not be used without verifying the corrected release.",
+        "Local acquisition, exact file list, formats, labels, source groups, and SHA-256 hashes have not been verified by VeriShade."
+      ]
+    },
+    {
+      "dataset_id": "columbia-image-splicing-blocks",
+      "title": "Columbia Image Splicing Detection Evaluation Dataset",
+      "source_kind": "independent_external",
+      "official_source_url": "https://www.ee.columbia.edu/ln/dvmm/downloads/AuthSplicedDataSet/AuthSplicedDataSet.htm",
+      "documentation_url": "https://www.ee.columbia.edu/ln/dvmm/downloads/AuthSplicedDataSet/detailed.htm",
+      "terms": "Research purpose only; redistribution prohibited; acknowledgements to DVMM Laboratory, CalPhotos, and credited photographers are required; verify current access terms.",
+      "acquisition_state": "request_and_user_acceptance_required",
+      "reported_structure": "1,845 image blocks, each 128x128; 933 authentic and 912 spliced; blocks are extracted from source photographs.",
+      "eligible_signal_scope": {
+        "phash_similarity": "candidate only with source-photograph groups reconstructed from the official naming/documentation; similarity retrieval only",
+        "ela": "not eligible for non-JPEG blocks; reported examples use BMP",
+        "exif_metadata": "descriptive only; block exports do not preserve capture metadata",
+        "c2pa_provenance": "descriptive only"
+      },
+      "limitations": [
+        "Small, older, fixed-size block corpus focused on splicing; source photographs produce dependent blocks.",
+        "The source photographer group mapping must be documented before a leakage-resistant split can be claimed.",
+        "No downloadable local copy or source-group mapping has been inspected by VeriShade."
+      ]
+    },
+    {
+      "dataset_id": "casia-itde",
+      "title": "CASIA Image Tampering Detection Evaluation Database",
+      "source_kind": "independent_external",
+      "official_source_url": "https://ieeexplore.ieee.org/document/6694139",
+      "acquisition_state": "not_selected_terms_and_current_official_access_unverified",
+      "limitations": [
+        "Searches found mirrors and third-party references but did not establish current official acquisition terms or redistribution rights.",
+        "Do not use mirrors or redistribute samples until an authoritative license and provenance are confirmed."
+      ]
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 {
   "catalog_schema_version": "11.3.0",
-  "research_reviewed_at": "2026-12-17",
+  "research_reviewed_at": "2026-12-18",
   "selected_candidate": "coverage-copy-move",
   "benchmark_status": "not_acquired_or_evaluated",
   "datasets": [
@@ -13,7 +13,7 @@
       "download_url": "https://1drv.ms/f/s!AggVhXcCj1FLhUUyUrqSpV_yI_GH",
       "paper_url": "https://doi.org/10.1109/ICIP.2016.7532339",
       "citation": "B. Wen, Y. Zhu, R. Subramanian, T. Ng, X. Shen, and S. Winkler, COVERAGE – A Novel Database for Copy-move Forgery Detection, IEEE ICIP, 2016, pp. 161–165, doi:10.1109/ICIP.2016.7532339.",
-      "terms": "Copyrighted data; non-commercial research use only; redistribution is prohibited by the author-maintained repository notice; cite the paper. Confirm current terms before use.",
+      "terms": "The author-maintained repository states that the dataset is copyrighted and for non-commercial research only, and asks users to cite the paper. It provides no general redistribution permission; keep acquired files local and confirm current terms before use.",
       "acquisition_state": "user_must_obtain_under_terms",
       "reported_structure": "100 original/forged image pairs; the paper says each original contains similar-but-genuine objects and provides duplicated/forged-region masks and tampering-factor annotations.",
       "eligible_signal_scope": {

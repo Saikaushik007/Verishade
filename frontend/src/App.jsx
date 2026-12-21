@@ -1,12 +1,14 @@
-import { createElement, useCallback, useEffect, useState } from 'react';
+import { createElement, lazy, useCallback, useEffect, useState } from 'react';
 import { Activity, ArrowUpRight, BadgeCheck, CircleCheck, CircleX, Database, Fingerprint, Globe2, LoaderCircle, RefreshCw, Server, ShieldCheck } from 'lucide-react';
 import Layout from './components/Layout';
+import LazyLoadBoundary from './components/LazyLoadBoundary';
 import ResultsView from './components/ResultsView';
 import AuthView from './pages/AuthView';
-import CasesView from './pages/CasesView';
 import Dashboard from './pages/Dashboard';
-import LogsView from './pages/LogsView';
-import ProfileView from './pages/ProfileView';
+
+const CasesView = lazy(() => import('./pages/CasesView'));
+const LogsView = lazy(() => import('./pages/LogsView'));
+const ProfileView = lazy(() => import('./pages/ProfileView'));
 import {
   apiDocsUrl,
   getDiscoveryConfig,
@@ -255,12 +257,18 @@ export default function App() {
           <div className="error-banner" role="alert"><span>{recordError}</span></div>
         </div>
       )}
-      <CasesView onOpenInvestigation={openArchiveRecord} user={session.user}/>
+      <LazyLoadBoundary label="evidence cases">
+        <CasesView onOpenInvestigation={openArchiveRecord} user={session.user}/>
+      </LazyLoadBoundary>
     </>
   ) : activeTab === 'logs' ? (
-    <LogsView onSelect={openArchiveRecord} user={session.user}/>
+    <LazyLoadBoundary label="evidence archive">
+      <LogsView onSelect={openArchiveRecord} user={session.user}/>
+    </LazyLoadBoundary>
   ) : activeTab === 'profile' ? (
-    <ProfileView session={session} onSessionUpdate={setSession} onLogout={handleLogout}/>
+    <LazyLoadBoundary label="account &amp; security">
+      <ProfileView session={session} onSessionUpdate={setSession} onLogout={handleLogout}/>
+    </LazyLoadBoundary>
   ) : activeTab === 'settings' ? (
     <SystemStatus/>
   ) : (

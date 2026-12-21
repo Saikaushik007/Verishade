@@ -1,11 +1,13 @@
-import { createElement, useCallback, useEffect, useMemo, useState } from 'react';
+import { createElement, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { Archive, ArrowLeft, ArrowUpRight, ClipboardCheck, Clock3, Download, FileText, Files, FolderKanban, FolderPlus, GitBranch, GitCompareArrows, Link2, LoaderCircle, LockKeyhole, PackageCheck, ShieldAlert, ShieldCheck, Trash2, Unlink } from 'lucide-react';
-import CaseBatchWorkspace from '../components/CaseBatchWorkspace';
-import CaseComparisonPanel from '../components/CaseComparisonPanel';
-import CaseEvidenceGraphPanel from '../components/CaseEvidenceGraphPanel';
-import CasePackageExportPanel from '../components/CasePackageExportPanel';
-import CaseReviewWorkspace from '../components/CaseReviewWorkspace';
-import CaseTimelinePanel from '../components/CaseTimelinePanel';
+import LazyLoadBoundary from '../components/LazyLoadBoundary';
+
+const CaseBatchWorkspace = lazy(() => import('../components/CaseBatchWorkspace'));
+const CaseComparisonPanel = lazy(() => import('../components/CaseComparisonPanel'));
+const CaseEvidenceGraphPanel = lazy(() => import('../components/CaseEvidenceGraphPanel'));
+const CasePackageExportPanel = lazy(() => import('../components/CasePackageExportPanel'));
+const CaseReviewWorkspace = lazy(() => import('../components/CaseReviewWorkspace'));
+const CaseTimelinePanel = lazy(() => import('../components/CaseTimelinePanel'));
 import {
   applyCaseRetentionHold,
   attachScanToCase,
@@ -381,25 +383,29 @@ export default function CasesView({ onOpenInvestigation, user }) {
         </div>
 
         {workspaceTab === 'review' && (
-          <CaseReviewWorkspace
-            caseId={caseId}
-            caseStatus={activeCase.status}
-            currentUserId={user?.id || null}
-            investigations={activeCase.investigations || []}
-            onOpenInvestigation={handleOpenCaseInvestigation}
-            onNavigateTab={setWorkspaceTab}
-            onCaseUpdated={() => refreshActiveCase(caseId)}
-          />
+          <LazyLoadBoundary label="review &amp; notes">
+            <CaseReviewWorkspace
+              caseId={caseId}
+              caseStatus={activeCase.status}
+              currentUserId={user?.id || null}
+              investigations={activeCase.investigations || []}
+              onOpenInvestigation={handleOpenCaseInvestigation}
+              onNavigateTab={setWorkspaceTab}
+              onCaseUpdated={() => refreshActiveCase(caseId)}
+            />
+          </LazyLoadBoundary>
         )}
 
         {workspaceTab === 'batch' && (
           isCaseOwner ? (
-            <CaseBatchWorkspace
-              caseId={caseId}
-              caseStatus={activeCase.status}
-              onOpenInvestigation={onOpenInvestigation}
-              onCaseUpdated={() => refreshActiveCase(caseId)}
-            />
+            <LazyLoadBoundary label="batch intake">
+              <CaseBatchWorkspace
+                caseId={caseId}
+                caseStatus={activeCase.status}
+                onOpenInvestigation={onOpenInvestigation}
+                onCaseUpdated={() => refreshActiveCase(caseId)}
+              />
+            </LazyLoadBoundary>
           ) : (
             <section className="panel intel-panel" aria-label="Owner-only batch intake notice">
               <div className="intel-banner intel-banner-warn" role="status">
@@ -410,37 +416,45 @@ export default function CasesView({ onOpenInvestigation, user }) {
         )}
 
         {workspaceTab === 'graph' && (
-          <CaseEvidenceGraphPanel
-            caseId={caseId}
-            caseStatus={activeCase.status}
-            onOpenInvestigation={handleOpenCaseInvestigation}
-          />
+          <LazyLoadBoundary label="evidence graph">
+            <CaseEvidenceGraphPanel
+              caseId={caseId}
+              caseStatus={activeCase.status}
+              onOpenInvestigation={handleOpenCaseInvestigation}
+            />
+          </LazyLoadBoundary>
         )}
 
         {workspaceTab === 'timeline' && (
-          <CaseTimelinePanel
-            caseId={caseId}
-            caseStatus={activeCase.status}
-            onOpenInvestigation={handleOpenCaseInvestigation}
-          />
+          <LazyLoadBoundary label="forensic timeline">
+            <CaseTimelinePanel
+              caseId={caseId}
+              caseStatus={activeCase.status}
+              onOpenInvestigation={handleOpenCaseInvestigation}
+            />
+          </LazyLoadBoundary>
         )}
 
         {workspaceTab === 'compare' && (
-          <CaseComparisonPanel
-            caseId={caseId}
-            caseStatus={activeCase.status}
-            investigations={activeCase.investigations || []}
-          />
+          <LazyLoadBoundary label="pairwise comparison">
+            <CaseComparisonPanel
+              caseId={caseId}
+              caseStatus={activeCase.status}
+              investigations={activeCase.investigations || []}
+            />
+          </LazyLoadBoundary>
         )}
 
         {workspaceTab === 'export' && (
           isCaseOwner ? (
-            <CasePackageExportPanel
-              caseId={caseId}
-              caseTitle={activeCase.title}
-              caseStatus={activeCase.status}
-              investigationCount={activeCase.investigations?.length || 0}
-            />
+            <LazyLoadBoundary label="evidence package export">
+              <CasePackageExportPanel
+                caseId={caseId}
+                caseTitle={activeCase.title}
+                caseStatus={activeCase.status}
+                investigationCount={activeCase.investigations?.length || 0}
+              />
+            </LazyLoadBoundary>
           ) : (
             <section className="panel intel-panel" aria-label="Owner-only package export notice">
               <div className="intel-banner intel-banner-warn" role="status">

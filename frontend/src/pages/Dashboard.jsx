@@ -20,9 +20,9 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
-  Sparkles,
   Upload,
   Video,
+  X,
   XCircle,
 } from 'lucide-react';
 import { getHealth, getScan, listCases, listScansPage, scanFile } from '../services/api';
@@ -44,7 +44,11 @@ const kinds = [
   { icon: FileText, label: 'Documents', ext: 'PDF · DOCX', tint: 'mint' },
 ];
 
-const formatBytes = (bytes = 0) => (bytes > 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`);
+const formatBytes = (bytes = 0) => (
+  bytes > 1024 * 1024
+    ? `${(bytes / 1024 / 1024).toFixed(1)} MB`
+    : `${Math.max(1, Math.round(bytes / 1024))} KB`
+);
 
 function dedupeScans(existing, incoming) {
   const seen = new Set();
@@ -238,60 +242,74 @@ export default function Dashboard({ onAction, onOpenRecord, user }) {
   }
 
   const combinedError = error || jobQueue.error;
+  const activeJobCount = jobQueue.jobs.filter((job) => ACTIVE_JOB_STATUSES.has(job.status)).length;
 
   return (
     <div className="page-wrap dashboard">
       <div className="welcome-row">
         <div>
-          <div className="eyebrow"><span className="eyebrow-dot" /> DIGITAL EVIDENCE INTELLIGENCE</div>
-          <h1>Truth has a <span>paper trail.</span></h1>
-          <p className="lead">Record a file’s authoritative SHA-256 fingerprint, verify C2PA provenance, examine forensic indicators, and correlate what the evidence can establish.</p>
+          <div className="eyebrow"><span className="eyebrow-dot" /> COMMAND CENTER · DIGITAL EVIDENCE WORKSPACE</div>
+          <h1>Evidence intake &amp; <span>triage.</span></h1>
+          <p className="lead">
+            Record an asset’s authoritative SHA-256 fingerprint, inspect offline C2PA Content Credentials, examine
+            forensic signal layers, and organize findings inside owner-isolated cases.
+          </p>
         </div>
-        <div className="date-chip">
+        <div className="date-chip" role="status">
           <span className={`status-dot ${health}`} />
-          {health === 'online' ? 'Engine & storage ready' : health === 'offline' ? 'Persistence unavailable' : 'Checking readiness'}
+          <span>{health === 'online' ? 'Engine & storage ready' : health === 'offline' ? 'Persistence unavailable' : 'Checking readiness'}</span>
         </div>
       </div>
 
       <div className="dashboard-grid">
-        <section className="panel upload-panel">
+        <section className="panel upload-panel" aria-labelledby="intake-heading">
           <div className="section-heading">
-            <div><div className="eyebrow">01 / NEW INVESTIGATION</div><h2>Bring your evidence</h2></div>
+            <div>
+              <div className="eyebrow">01 / EVIDENCE INTAKE</div>
+              <h2 id="intake-heading">Submit asset for examination</h2>
+            </div>
             <div className="secure-chip"><LockKeyhole size={14} /> PRIVATE TO {user?.full_name?.toUpperCase() || 'YOU'}</div>
           </div>
 
-          <div className="mode-toggle-row">
-            <span className="mode-label"><Layers size={14}/> Processing mode</span>
-            <div className="filter-tabs" role="group" aria-label="Investigation processing mode">
-              <button
-                type="button"
-                className={submissionMode === 'async' ? 'selected' : ''}
-                onClick={() => setSubmissionMode('async')}
-                disabled={busy}
-              >
-                Durable async queue
-              </button>
-              <button
-                type="button"
-                className={submissionMode === 'sync' ? 'selected' : ''}
-                onClick={() => setSubmissionMode('sync')}
-                disabled={busy}
-              >
-                Direct sync scan
-              </button>
+          <div className="intake-controls-grid">
+            <div className="mode-toggle-row">
+              <span className="mode-label"><Layers size={14} /> Processing mode</span>
+              <div className="filter-tabs" role="group" aria-label="Investigation processing mode">
+                <button
+                  type="button"
+                  className={submissionMode === 'async' ? 'selected' : ''}
+                  onClick={() => setSubmissionMode('async')}
+                  disabled={busy}
+                >
+                  Durable async queue
+                </button>
+                <button
+                  type="button"
+                  className={submissionMode === 'sync' ? 'selected' : ''}
+                  onClick={() => setSubmissionMode('sync')}
+                  disabled={busy}
+                >
+                  Direct sync scan
+                </button>
+              </div>
             </div>
-          </div>
 
-          <div className="case-assign-bar">
-            <FolderKanban size={15}/>
-            <select value={selectedCaseId} onChange={(e) => handleCaseChange(e.target.value)} disabled={busy}>
-              <option value="">Standalone investigation (assign to a case optionally)</option>
-              {cases.map((c) => {
-                const cid = c.id || c._id;
-                return <option key={cid} value={cid}>Case: {c.title}</option>;
-              })}
-            </select>
-            <button type="button" className="text-button" onClick={() => onAction?.('cases')}>Manage cases</button>
+            <div className="case-assign-bar">
+              <FolderKanban size={15} />
+              <select
+                aria-label="Assign investigation to case"
+                value={selectedCaseId}
+                onChange={(e) => handleCaseChange(e.target.value)}
+                disabled={busy}
+              >
+                <option value="">Standalone investigation (optional case assignment)</option>
+                {cases.map((c) => {
+                  const cid = c.id || c._id;
+                  return <option key={cid} value={cid}>Case: {c.title}</option>;
+                })}
+              </select>
+              <button type="button" className="text-button" onClick={() => onAction?.('cases')}>Manage cases</button>
+            </div>
           </div>
 
           <div
@@ -302,19 +320,41 @@ export default function Dashboard({ onAction, onOpenRecord, user }) {
             onClick={() => picker.current?.click()}
             role="button"
             tabIndex={0}
-            onKeyDown={(e) => e.key === 'Enter' && picker.current?.click()}
+            aria-label={file ? `Selected file ${file.name}. Click to replace.` : 'Drop a file or browse your device to upload evidence'}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                picker.current?.click();
+              }
+            }}
           >
             <input ref={picker} type="file" accept={ACCEPT} hidden onChange={(e) => chooseFile(e.target.files?.[0])} />
-            <div className="upload-orbit"><div className="upload-icon">{file ? <BadgeCheck size={25} /> : <Upload size={25} />}</div><span className="orbit orbit-one"/><span className="orbit orbit-two"/></div>
+            <div className="upload-orbit" aria-hidden="true">
+              <div className="upload-icon">{file ? <BadgeCheck size={24} /> : <Upload size={24} />}</div>
+              <span className="orbit orbit-one" />
+              <span className="orbit orbit-two" />
+            </div>
             {file ? (
               <>
                 <div className="drop-title">{file.name}</div>
-                <div className="drop-subtitle">{formatBytes(file.size)} · Ready for {submissionMode === 'async' ? 'durable background queue' : 'direct synchronous examination'}</div>
+                <div className="drop-subtitle">
+                  <span className="tabular-nums">{formatBytes(file.size)}</span> · Ready for {submissionMode === 'async' ? 'durable background queue' : 'direct synchronous examination'}
+                </div>
+                <button
+                  type="button"
+                  className="drop-clear-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    clearSelectedFile();
+                  }}
+                >
+                  <X size={13} /> Clear selection
+                </button>
               </>
             ) : (
               <>
-                <div className="drop-title">Drop a file to begin</div>
-                <div className="drop-subtitle">or <span>browse your device</span> · max 25 MB</div>
+                <div className="drop-title">Drop an evidence file to begin</div>
+                <div className="drop-subtitle">or <span>browse your device</span> · max 25 MB per file</div>
               </>
             )}
             <div className="format-list">
@@ -326,14 +366,24 @@ export default function Dashboard({ onAction, onOpenRecord, user }) {
               ))}
             </div>
           </div>
-          {combinedError && <div className="error-banner"><ShieldAlert size={17}/><span>{combinedError}</span></div>}
+
+          {combinedError && (
+            <div className="error-banner" role="alert">
+              <ShieldAlert size={16} />
+              <span>{combinedError}</span>
+            </div>
+          )}
+
           <div className="upload-footer">
-            <div className="privacy-note"><LockKeyhole size={14}/> Original SHA-256 recorded · originals not retained by default</div>
-            <button className="button-primary" onClick={investigate} disabled={!file || busy}>
+            <div className="privacy-note">
+              <LockKeyhole size={14} />
+              <span>Original SHA-256 recorded on intake · originals not retained by default</span>
+            </div>
+            <button type="button" className="button-primary" onClick={investigate} disabled={!file || busy}>
               {busy ? (
-                <><LoaderCircle size={17} className="spin"/> {submissionMode === 'async' ? 'Enqueueing job' : 'Examining evidence'}</>
+                <><LoaderCircle size={16} className="spin" /> {submissionMode === 'async' ? 'Enqueueing job…' : 'Examining evidence…'}</>
               ) : (
-                <>{submissionMode === 'async' ? 'Queue background job' : 'Run sync investigation'} <ArrowRight size={17}/></>
+                <>{submissionMode === 'async' ? 'Queue background job' : 'Run sync investigation'} <ArrowRight size={16} /></>
               )}
             </button>
           </div>
@@ -341,40 +391,71 @@ export default function Dashboard({ onAction, onOpenRecord, user }) {
 
         <aside className="side-stack">
           <div className="trust-card">
-            <div className="trust-glow"/>
-            <div className="trust-top"><div className="eyebrow">A CLEARER KIND OF CERTAINTY</div><Sparkles size={18}/></div>
-            <h3>One file.<br/><span>Evidence in context.</span></h3>
-            <p>Correlate SHA-256 integrity, EXIF &amp; ELA indicators, C2PA Content Credentials, and consent-gated web discovery without overclaiming.</p>
-            <div className="trust-steps">
-              <div><Fingerprint size={16}/><span>Fingerprint</span><ArrowRight size={13}/></div>
-              <div><FileSearch2 size={16}/><span>Forensics &amp; C2PA</span><ArrowRight size={13}/></div>
-              <div><ShieldCheck size={16}/><span>Correlate</span></div>
+            <div className="trust-top">
+              <div className="eyebrow">INVESTIGATION PIPELINE</div>
+              <ShieldCheck size={17} />
             </div>
-            <button className="text-button" onClick={() => onAction?.('cases')}>Open case workspace <ArrowRight size={15}/></button>
+            <h3>One file.<br /><span>Evidence in context.</span></h3>
+            <p>
+              Correlate SHA-256 integrity, EXIF &amp; ELA indicators, offline C2PA Content Credentials, and consent-gated
+              web discovery without overclaiming.
+            </p>
+            <div className="trust-steps">
+              <div><Fingerprint size={14} /><span>Fingerprint</span><ArrowRight size={12} /></div>
+              <div><FileSearch2 size={14} /><span>Forensics &amp; C2PA</span><ArrowRight size={12} /></div>
+              <div><ShieldCheck size={14} /><span>Correlate</span></div>
+            </div>
+            <button type="button" className="text-button" onClick={() => onAction?.('cases')}>
+              Open case workspace <ArrowRight size={14} />
+            </button>
           </div>
-          <div className="panel signal-panel">
-            <div className="signal-heading"><div className="eyebrow">THE VERISHADE METHOD</div><span className="signal-spark">✳</span></div>
-            <div className="signal-copy">Trust is a trail<br/>of <span>independent evidence.</span></div>
-            <div className="signal-bars"><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/></div>
-            <div className="signal-caption"><Activity size={14}/> Uncalibrated heuristic indicator (50 = neutral)</div>
+
+          <div className="panel signal-panel" aria-label="Current workspace session summary">
+            <div className="signal-heading">
+              <div className="eyebrow">WORKSPACE SNAPSHOT</div>
+              <Activity size={15} className="signal-accent-icon" />
+            </div>
+            <div className="snapshot-ledger">
+              <div className="snapshot-row">
+                <span>Active background jobs</span>
+                <b className="tabular-nums">{activeJobCount}</b>
+              </div>
+              <div className="snapshot-row">
+                <span>Loaded cases</span>
+                <b className="tabular-nums">{cases.length}</b>
+              </div>
+              <div className="snapshot-row">
+                <span>Recent investigations</span>
+                <b className="tabular-nums">{history.length}</b>
+              </div>
+            </div>
+            <div className="signal-caption">
+              <ShieldCheck size={14} />
+              <span>Uncalibrated heuristic indicator (50 = neutral baseline)</span>
+            </div>
           </div>
         </aside>
       </div>
 
-      {/* Stage 6.4: Durable Background Job Monitor */}
+      {/* Durable Background Job Monitor */}
       <div className="section-heading recent-heading">
         <div>
           <div className="eyebrow">DURABLE ASYNC PIPELINE</div>
           <h2>Background forensic jobs</h2>
         </div>
         <button type="button" className="text-button" onClick={jobQueue.refreshJobs} disabled={jobQueue.loadingList}>
-          <RefreshCw size={14} className={jobQueue.hasActiveJobs ? 'spin' : ''}/> Refresh jobs
+          <RefreshCw size={14} className={jobQueue.hasActiveJobs ? 'spin' : ''} /> Refresh jobs
         </button>
       </div>
-      {jobQueue.pollWarning && <div className="status-note"><Clock3 size={15}/><span>{jobQueue.pollWarning}</span></div>}
+      {jobQueue.pollWarning && (
+        <div className="status-note" role="status">
+          <Clock3 size={15} />
+          <span>{jobQueue.pollWarning}</span>
+        </div>
+      )}
       <div className="recent-list job-queue-list">
         {jobQueue.loadingList ? (
-          <div className="empty-recent"><LoaderCircle size={16} className="spin"/> Loading background job queue…</div>
+          <div className="empty-recent"><LoaderCircle size={16} className="spin" /> Loading background job queue…</div>
         ) : jobQueue.jobs.length ? jobQueue.jobs.map((job) => {
           const isActive = ACTIVE_JOB_STATUSES.has(job.status);
           const canCancel = CANCELLABLE_JOB_STATUSES.has(job.status);
@@ -384,11 +465,11 @@ export default function Dashboard({ onAction, onOpenRecord, user }) {
             <div className="job-row" key={job.job_id}>
               <div className="job-row-top">
                 <div className="recent-file-icon">
-                  {isActive ? <LoaderCircle size={17} className="spin"/> : job.status === 'completed' ? <CheckCircle2 size={17}/> : <XCircle size={17}/>}
+                  {isActive ? <LoaderCircle size={17} className="spin" /> : job.status === 'completed' ? <CheckCircle2 size={17} /> : <XCircle size={17} />}
                 </div>
                 <div className="recent-name">
                   <b>{job.filename}</b>
-                  <small>
+                  <small className="tabular-nums">
                     Stage: {JOB_STAGE_LABELS[job.stage] || job.stage} · Attempt {job.attempt}/{job.max_attempts} · {new Date(job.created_at).toLocaleString()}
                   </small>
                 </div>
@@ -411,7 +492,7 @@ export default function Dashboard({ onAction, onOpenRecord, user }) {
                       disabled={openingJobId === job.job_id}
                       onClick={() => openCompletedJob(job)}
                     >
-                      {openingJobId === job.job_id ? 'Opening…' : <>Open result <ArrowRight size={14}/></>}
+                      {openingJobId === job.job_id ? 'Opening…' : <>Open result <ArrowRight size={14} /></>}
                     </button>
                   )}
                 </div>
@@ -430,45 +511,56 @@ export default function Dashboard({ onAction, onOpenRecord, user }) {
               )}
               {job.error?.message && (
                 <div className="job-error-note">
-                  <ShieldAlert size={13}/> <span><b>{job.error.code}:</b> {job.error.message}</span>
+                  <ShieldAlert size={14} /> <span><b>{job.error.code}:</b> {job.error.message}</span>
                 </div>
               )}
             </div>
           );
         }) : (
-          <div className="empty-recent"><Layers size={17}/> Queued background forensic jobs will appear here with live stage progress.</div>
+          <div className="empty-recent"><Layers size={16} /> Queued background forensic jobs will appear here with live stage progress.</div>
         )}
       </div>
 
       <div className="section-heading recent-heading">
-        <div><div className="eyebrow">YOUR PRIVATE WORKSPACE</div><h2>Recent investigations</h2></div>
-        <button className="text-button" onClick={() => onAction?.('logs')}>View archive <ArrowRight size={15}/></button>
+        <div>
+          <div className="eyebrow">YOUR PRIVATE WORKSPACE</div>
+          <h2>Recent investigations</h2>
+        </div>
+        <button type="button" className="text-button" onClick={() => onAction?.('logs')}>
+          View archive <ArrowRight size={14} />
+        </button>
       </div>
-      {historyNotice && <div className="status-note"><Clock3 size={15}/><span>{historyNotice}</span></div>}
+      {historyNotice && (
+        <div className="status-note" role="status">
+          <Clock3 size={15} />
+          <span>{historyNotice}</span>
+        </div>
+      )}
       <div className="recent-list">
         {history.length ? history.map((item) => (
           <button
+            type="button"
             className="recent-row"
             key={item.id || item._id}
             onClick={() => onOpenRecord?.(item)}
           >
-            <div className="recent-file-icon"><ImageIcon size={18}/></div>
+            <div className="recent-file-icon"><ImageIcon size={17} /></div>
             <div className="recent-name">
               <b>{item.filename}</b>
-              <small>{new Date(item.upload_timestamp).toLocaleString()} · {item.file_type}</small>
+              <small className="tabular-nums">{new Date(item.upload_timestamp).toLocaleString()} · {item.file_type}</small>
             </div>
             <span className={`verdict-chip ${item.trust_score >= 80 ? 'good' : item.trust_score >= 50 ? 'mid' : 'flag'}`}>{item.verdict}</span>
-            <span className="recent-score">{Math.round(item.trust_score)}<small>/100</small></span>
-            <ArrowDownLeft className="recent-arrow" size={17}/>
+            <span className="recent-score tabular-nums">{Math.round(item.trust_score)}<small>/100</small></span>
+            <ArrowDownLeft className="recent-arrow" size={16} />
           </button>
         )) : (
-          <div className="empty-recent"><History size={18}/> Investigations you run in your account will appear here.</div>
+          <div className="empty-recent"><History size={16} /> Investigations you run in your account will appear here.</div>
         )}
       </div>
       {historyCursor && (
         <div className="pagination-row">
           <button type="button" className="text-button" onClick={loadMoreRecent} disabled={loadingMoreHistory}>
-            {loadingMoreHistory ? <><LoaderCircle size={14} className="spin"/> Loading next page…</> : <>Load more investigations <ArrowRight size={14}/></>}
+            {loadingMoreHistory ? <><LoaderCircle size={14} className="spin" /> Loading next page…</> : <>Load more investigations <ArrowRight size={14} /></>}
           </button>
         </div>
       )}

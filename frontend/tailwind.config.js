@@ -26,6 +26,9 @@ export default {
                 border: "hsl(var(--border))",
                 input: "hsl(var(--input))",
                 ring: "hsl(var(--ring))",
+                obsidian: "#070b0a",
+                forest: "#0e241d",
+                jade: "#34d399",
             },
             borderRadius: {
                 lg: "var(--radius)",
@@ -33,7 +36,9 @@ export default {
                 sm: "calc(var(--radius) - 4px)",
             },
             fontFamily: {
-                sans: ["Inter", "sans-serif"],
+                display: ["Manrope", "IBM Plex Sans", "system-ui", "sans-serif"],
+                sans: ["IBM Plex Sans", "system-ui", "-apple-system", "sans-serif"],
+                mono: ["IBM Plex Mono", "ui-monospace", "SFMono-Regular", "monospace"],
             },
         },
     },

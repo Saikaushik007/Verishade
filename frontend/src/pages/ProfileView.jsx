@@ -126,8 +126,8 @@ export default function ProfileView({ session, onSessionUpdate, onLogout }) {
         </button>
       </div>
 
-      {error && <div className="error-banner"><ShieldAlert size={16}/><span>{error}</span></div>}
-      {message && <div className="auth-banner success"><CheckCircle2 size={16}/><span>{message}</span></div>}
+      {error && <div className="error-banner" role="alert"><ShieldAlert size={16}/><span>{error}</span></div>}
+      {message && <div className="auth-banner success" role="status"><CheckCircle2 size={16}/><span>{message}</span></div>}
 
       <div className="result-metrics">
         <article className="metric-card">
@@ -145,13 +145,13 @@ export default function ProfileView({ session, onSessionUpdate, onLogout }) {
         <article className="metric-card">
           <div className="metric-icon blue"><KeyRound size={17}/></div>
           <small>Idle session timeout</small>
-          <strong>{session.idle_timeout_minutes || 30} min</strong>
+          <strong className="tabular-nums">{session.idle_timeout_minutes || 30} min</strong>
           <span>Server-enforced inactivity cap</span>
         </article>
         <article className="metric-card">
           <div className="metric-icon lavender"><Shield size={17}/></div>
           <small>Session valid until</small>
-          <strong>{session.session_expires_at ? new Date(session.session_expires_at).toLocaleTimeString() : 'Active'}</strong>
+          <strong className="tabular-nums">{session.session_expires_at ? new Date(session.session_expires_at).toLocaleTimeString() : 'Active'}</strong>
           <span>HttpOnly cookie · CSRF bound</span>
         </article>
       </div>
@@ -183,6 +183,7 @@ export default function ProfileView({ session, onSessionUpdate, onLogout }) {
           <label className="form-field">
             <span>New password (min 12 chars)</span>
             <input type="password" required minLength={12} maxLength={128} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} autoComplete="new-password" />
+            <small className="field-hint">Rotating your password updates your active session and revokes other active sessions.</small>
           </label>
           <button type="submit" className="button-primary" disabled={busy}>
             Rotate password &amp; revoke other sessions

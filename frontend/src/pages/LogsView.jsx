@@ -258,22 +258,22 @@ export default function LogsView({ onSelect, user }) {
           <h1>Evidence <span>archive.</span></h1>
           <p className="lead">Searchable investigations owned by your account, backed by signed cursor pagination and server-side ownership checks.</p>
         </div>
-        <div className="archive-total"><b>{items.length.toString().padStart(2, '0')}</b><span>loaded records</span></div>
+        <div className="archive-total"><b className="tabular-nums">{items.length.toString().padStart(2, '0')}</b><span>loaded records</span></div>
       </div>
 
-      {error && <div className="error-banner"><ShieldAlert size={16}/><span>{error}</span></div>}
-      {cursorNotice && <div className="status-note"><Clock3 size={15}/><span>{cursorNotice}</span></div>}
+      {error && <div className="error-banner" role="alert"><ShieldAlert size={16}/><span>{error}</span></div>}
+      {cursorNotice && <div className="status-note" role="status"><Clock3 size={15}/><span>{cursorNotice}</span></div>}
 
       <section className="panel archive-panel">
         <div className="archive-tools">
           <label className="search-box">
             <Search size={16}/>
-            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search loaded files or verdicts…"/>
+            <input aria-label="Search evidence archive" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search loaded files or verdicts…"/>
           </label>
-          <div className="filter-tabs">
-            <button className={filter === 'all' ? 'selected' : ''} onClick={() => setFilter('all')}>All files</button>
-            <button className={filter === 'flagged' ? 'selected' : ''} onClick={() => setFilter('flagged')}>Inconclusive / Concerns</button>
-            <button className={filter === 'clear' ? 'selected' : ''} onClick={() => setFilter('clear')}>Supporting signals</button>
+          <div className="filter-tabs" role="group" aria-label="Filter evidence archive">
+            <button type="button" className={filter === 'all' ? 'selected' : ''} onClick={() => setFilter('all')}>All files</button>
+            <button type="button" className={filter === 'flagged' ? 'selected' : ''} onClick={() => setFilter('flagged')}>Inconclusive / Concerns</button>
+            <button type="button" className={filter === 'clear' ? 'selected' : ''} onClick={() => setFilter('clear')}>Supporting signals</button>
           </div>
         </div>
 
@@ -303,9 +303,9 @@ export default function LogsView({ onSelect, user }) {
                       </span>
                     </td>
                     <td>
-                      <div className="table-score"><div><i style={{ width: `${item.trust_score}%` }}/></div><b>{Math.round(item.trust_score)}</b></div>
+                      <div className="table-score"><div><i style={{ width: `${item.trust_score}%` }}/></div><b className="tabular-nums">{Math.round(item.trust_score)}</b></div>
                     </td>
-                    <td className="date-cell">{new Date(item.upload_timestamp).toLocaleString()}</td>
+                    <td className="date-cell tabular-nums">{new Date(item.upload_timestamp).toLocaleString()}</td>
                     <td>
                       <div className="row-actions">
                         <button

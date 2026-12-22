@@ -141,7 +141,7 @@ export default function ForensicVisualizer({
             <button type="button" className="download-icon" title="Zoom out" onClick={() => setZoom((z) => Math.max(1, +(z - 0.5).toFixed(1)))} disabled={zoom <= 1}>
               <ZoomOut size={14}/>
             </button>
-            <span className="zoom-readout">{zoom.toFixed(1)}×</span>
+            <span className="zoom-readout tabular-nums">{zoom.toFixed(1)}×</span>
             <button type="button" className="download-icon" title="Zoom in" onClick={() => setZoom((z) => Math.min(4, +(z + 0.5).toFixed(1)))} disabled={zoom >= 4}>
               <ZoomIn size={14}/>
             </button>
@@ -156,8 +156,8 @@ export default function ForensicVisualizer({
         <div className="viz-slider-bar">
           <label>
             <span>Heatmap opacity</span>
-            <input type="range" min="0" max="100" value={opacity} onChange={(e) => setOpacity(Number(e.target.value))} />
-            <b>{opacity}%</b>
+            <input aria-label="Heatmap opacity" type="range" min="0" max="100" value={opacity} onChange={(e) => setOpacity(Number(e.target.value))} />
+            <b className="tabular-nums">{opacity}%</b>
           </label>
         </div>
       )}
@@ -166,8 +166,8 @@ export default function ForensicVisualizer({
         <div className="viz-slider-bar">
           <label>
             <span>Split curtain (Original ⇄ {activeLayer.label})</span>
-            <input type="range" min="5" max="95" value={splitPct} onChange={(e) => setSplitPct(Number(e.target.value))} />
-            <b>{splitPct}%</b>
+            <input aria-label="Split curtain position" type="range" min="5" max="95" value={splitPct} onChange={(e) => setSplitPct(Number(e.target.value))} />
+            <b className="tabular-nums">{splitPct}%</b>
           </label>
         </div>
       )}

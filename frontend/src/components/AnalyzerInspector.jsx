@@ -35,7 +35,7 @@ export default function AnalyzerInspector({ analyzers = {} }) {
               <div className="analyzer-card-top">
                 <div>
                   <b>{ANALYZER_TITLES[name] || name}</b>
-                  <small>
+                  <small className="tabular-nums">
                     <Cpu size={11}/> v{info.version || '1.0.0'} · <Clock3 size={11}/> {Number(info.runtime_ms || 0).toFixed(1)} ms
                   </small>
                 </div>

@@ -132,10 +132,13 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
 
       <section className="result-hero panel">
         <div className="score-ring" style={{ '--score': `${score * 3.6}deg` }}>
-          <div className="score-center"><strong>{score}</strong><span>indicator / 100</span></div>
+          <div className="score-center"><strong className="tabular-nums">{score}</strong><span>indicator / 100</span></div>
         </div>
         <div className="result-summary">
-          <span className={`verdict-chip ${verdictTone}`}><span className="verdict-dot"/>{data.verdict || 'Inconclusive'}</span>
+          <div className="result-hero-badges">
+            <span className={`verdict-chip ${verdictTone}`}><span className="verdict-dot"/>{data.verdict || 'Inconclusive'}</span>
+            <span className="epistemic-badge indicator">uncalibrated_indicator</span>
+          </div>
           <h2>
             {data.verdict === 'Inconclusive'
               ? 'The available evidence cannot decide.'
@@ -152,13 +155,22 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
           <div className="result-tags">
             <span><FileText size={14}/>{data.filename}</span>
             <span><FileKey2 size={14}/>{mimeType}</span>
-            <span><Clock3 size={14}/>{Number(data.processed_time || 0).toFixed(2)}s</span>
+            <span className="tabular-nums"><Clock3 size={14}/>{Number(data.processed_time || 0).toFixed(2)}s</span>
           </div>
         </div>
       </section>
 
+      <nav className="result-jump-bar" aria-label="Investigation sections">
+        {forensics.width && <a href="#inv-visuals">Visuals &amp; analyzers</a>}
+        <a href="#inv-metrics">Integrity &amp; metrics</a>
+        <a href="#inv-provenance">C2PA provenance</a>
+        {isImageInvestigation && <a href="#inv-cross-source">Similarity &amp; discovery</a>}
+        {forensics.width && <a href="#inv-correlation">Signal correlation</a>}
+        <a href="#inv-metadata">Rules &amp; metadata</a>
+      </nav>
+
       {forensics.width && (
-        <>
+        <div id="inv-visuals">
           <ForensicVisualizer
             key={id}
             assetPreview={assetPreview}
@@ -167,40 +179,55 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
             ingestion={ingestion}
           />
           <AnalyzerInspector analyzers={forensics.analyzers || {}} />
-        </>
+        </div>
       )}
 
-      <div className="result-metrics">
+      <div className="result-metrics" id="inv-metrics">
         <article className="metric-card">
-          <div className="metric-icon lavender"><Fingerprint size={17}/></div>
+          <div className="metric-card-top">
+            <div className="metric-icon lavender"><Fingerprint size={17}/></div>
+            <span className="epistemic-badge fact">verified_fact</span>
+          </div>
           <small>Authoritative SHA-256 (Original)</small>
-          <div className="hash-value">{hash ? `${hash.slice(0, 14)}…${hash.slice(-6)}` : 'Unavailable'}</div>
-          {hash && <button className="copy-button" onClick={copyHash}>{copied ? <Check size={13}/> : <Copy size={13}/>} {copied ? 'Copied' : 'Copy SHA-256'}</button>}
+          <div className="hash-value tabular-nums">{hash ? `${hash.slice(0, 14)}…${hash.slice(-6)}` : 'Unavailable'}</div>
+          {hash && <button type="button" className="copy-button" onClick={copyHash}>{copied ? <Check size={13}/> : <Copy size={13}/>} {copied ? 'Copied' : 'Copy SHA-256'}</button>}
         </article>
         <article className="metric-card">
-          <div className="metric-icon mint"><FileText size={17}/></div>
+          <div className="metric-card-top">
+            <div className="metric-icon mint"><FileText size={17}/></div>
+            <span className="epistemic-badge fact">verified_fact</span>
+          </div>
           <small>Original size</small>
-          <strong>{bytes(ingestion.original_size_bytes ?? resultSize(data))}</strong>
+          <strong className="tabular-nums">{bytes(ingestion.original_size_bytes ?? resultSize(data))}</strong>
           <span>Original not retained on server</span>
         </article>
         <article className="metric-card">
-          <div className="metric-icon peach"><BadgeCheck size={17}/></div>
+          <div className="metric-card-top">
+            <div className="metric-icon peach"><BadgeCheck size={17}/></div>
+            <span className="epistemic-badge declared">declared_provenance</span>
+          </div>
           <small>Provenance assessment</small>
           <strong>{provenanceLabels[provenance.state] || provenance.state}</strong>
           <span>Separate from factual authenticity</span>
         </article>
         <article className="metric-card">
-          <div className="metric-icon blue"><Clock3 size={17}/></div>
+          <div className="metric-card-top">
+            <div className="metric-icon blue"><Clock3 size={17}/></div>
+            <span className="epistemic-badge fact">verified_fact</span>
+          </div>
           <small>Recorded at (UTC)</small>
-          <strong>{data.upload_timestamp ? new Date(data.upload_timestamp).toLocaleDateString() : 'Today'}</strong>
-          <span>{data.upload_timestamp ? new Date(data.upload_timestamp).toLocaleTimeString() : 'Investigation complete'}</span>
+          <strong className="tabular-nums">{data.upload_timestamp ? new Date(data.upload_timestamp).toLocaleDateString() : 'Today'}</strong>
+          <span className="tabular-nums">{data.upload_timestamp ? new Date(data.upload_timestamp).toLocaleTimeString() : 'Investigation complete'}</span>
         </article>
       </div>
 
-      <section className="panel provenance-panel">
+      <section className="panel provenance-panel" id="inv-provenance">
         <div className="section-heading">
           <div><div className="eyebrow">DIGITAL PROVENANCE · C2PA CONTENT CREDENTIALS</div><h2>Declared origin &amp; edit history</h2></div>
-          <span className={`verdict-chip ${provenanceTone}`}>{provenanceLabels[provenance.state] || provenance.state}</span>
+          <div className="row-actions">
+            <span className="epistemic-badge declared">declared_provenance</span>
+            <span className={`verdict-chip ${provenanceTone}`}>{provenanceLabels[provenance.state] || provenance.state}</span>
+          </div>
         </div>
         <p className="provenance-intro">
           {provenance.message || (provenance.manifest_found ? 'The official C2PA SDK inspected the embedded manifest on the original uploaded file.' : 'A missing manifest is neutral and does not indicate manipulation.')}
@@ -267,18 +294,19 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
         {provenance.limitations?.map((item, i) => <div className="provenance-caveat" key={i}><Info size={14}/><span>{item}</span></div>)}
       </section>
 
-      {isImageInvestigation && !isCollaboratorView && (
-        <CrossSourceIntelligence
-          key={id}
-          investigationId={id}
-          user={user}
-          initialData={data.discovery || {}}
-          localMatches={forensics.similarity_matches || []}
-        />
-      )}
+      <div id="inv-cross-source">
+        {isImageInvestigation && !isCollaboratorView && (
+          <CrossSourceIntelligence
+            key={id}
+            investigationId={id}
+            user={user}
+            initialData={data.discovery || {}}
+            localMatches={forensics.similarity_matches || []}
+          />
+        )}
 
-      {isImageInvestigation && isCollaboratorView && (
-        <section className="panel intel-panel" aria-label="Case-scoped perceptual similarity">
+        {isImageInvestigation && isCollaboratorView && (
+          <section className="panel intel-panel" aria-label="Case-scoped perceptual similarity">
           <div className="panel-head-row">
             <div>
               <div className="eyebrow">CASE-SCOPED SIMILARITY (READ-ONLY)</div>
@@ -314,6 +342,7 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
           </div>
         </section>
       )}
+      </div>
 
       {forensics.width && (
         <section className="panel similarity-panel">
@@ -342,7 +371,7 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
       )}
 
       {forensics.width && (
-        <section className="panel correlation-panel">
+        <section className="panel correlation-panel" id="inv-correlation">
           <div className="section-heading">
             <div><div className="eyebrow">EVIDENCE CORRELATION</div><h2>How the signals fit together</h2></div>
             <GitBranch size={18} className="correlation-icon"/>
@@ -496,7 +525,7 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
         </section>
       )}
 
-      <div className="results-columns">
+      <div className="results-columns" id="inv-metadata">
         <section className="panel evidence-panel">
           <div className="section-heading">
             <div><div className="eyebrow">SIGNAL REVIEW</div><h2>What the engine found</h2></div>

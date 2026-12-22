@@ -23,6 +23,7 @@ function SystemStatus() {
   const [healthPayload, setHealthPayload] = useState(null);
   const [apiState, setApiState] = useState('checking');
   const [discoveryCfg, setDiscoveryCfg] = useState(null);
+  const [lastCheckedAt, setLastCheckedAt] = useState(null);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -32,6 +33,8 @@ function SystemStatus() {
     } catch (err) {
       setHealthPayload(err?.response?.data || null);
       setApiState('offline');
+    } finally {
+      setLastCheckedAt(new Date().toLocaleTimeString());
     }
     getDiscoveryConfig().then(setDiscoveryCfg).catch(() => setDiscoveryCfg(null));
   }, []);
@@ -48,11 +51,13 @@ function SystemStatus() {
         if (!active) return;
         setHealthPayload(readiness);
         setApiState(readiness?.ready ? 'online' : 'offline');
+        setLastCheckedAt(new Date().toLocaleTimeString());
       })
       .catch((err) => {
         if (!active) return;
         setHealthPayload(err?.response?.data || null);
         setApiState('offline');
+        setLastCheckedAt(new Date().toLocaleTimeString());
       });
     getDiscoveryConfig()
       .then((cfg) => { if (active) setDiscoveryCfg(cfg); })
@@ -116,30 +121,54 @@ function SystemStatus() {
     return 'Disabled / Optional';
   };
 
+  const checking = apiState === 'checking';
+  const activeCount = rows.filter((row) => row.state === 'online' || row.state === 'available').length;
+
   return (
     <div className="page-wrap status-page">
-      <div className="eyebrow"><span className="eyebrow-dot"/> CONFIGURATION &amp; READINESS</div>
-      <h1>System <span>status.</span></h1>
-      <p className="lead">Live readiness probes and verified capabilities active in this VeriShade AI build.</p>
-      <section className="panel status-list">
+      <div className="archive-title">
+        <div>
+          <div className="eyebrow"><span className="eyebrow-dot"/> CONFIGURATION &amp; READINESS</div>
+          <h1>System <span>status.</span></h1>
+          <p className="lead">Live readiness probes and verified capabilities active in this VeriShade AI build.</p>
+        </div>
+        <div className="archive-total" aria-live="polite">
+          <b className="tabular-nums">{activeCount}/{rows.length}</b>
+          <span>{checking ? 'probing…' : lastCheckedAt ? `checked ${lastCheckedAt}` : 'services active'}</span>
+        </div>
+      </div>
+
+      {apiState === 'offline' && (
+        <div className="error-banner" role="alert">
+          <ShieldCheck size={16}/>
+          <span>Core readiness probe reported unavailable or degraded dependencies. Re-check readiness or inspect backend logs.</span>
+        </div>
+      )}
+
+      <section className="panel status-list" aria-label="Service readiness diagnostics" aria-busy={checking}>
         {rows.map(({ title, detail, icon, state }) => (
           <div className="status-row" key={title}>
             <div className="status-service-icon">{createElement(icon, { size: 19 })}</div>
             <div className="status-service"><b>{title}</b><small>{detail}</small></div>
-            <span className={`service-state ${state}`}>{renderBadge(state)}</span>
+            <span className={`service-state ${state}`} role="status">{renderBadge(state)}</span>
           </div>
         ))}
       </section>
-      <div className="status-note">
+      <div className="status-note" role="note">
         <ShieldCheck size={17}/>
         <span>
+          Operational readiness indicates live infrastructure connectivity—not independent scientific validation.
           Implemented in this build: SHA-256 fingerprinting, image forensics (EXIF, JPEG ELA, owner-scoped DCT similarity, optional local AI indicator),
           offline C2PA verification, consent-gated cross-source web discovery, server-side authentication, RBAC, case management, and audit logging.
-          Video/audio/document deep forensics and multi-user analyst sharing remain planned for future phases.
+          See &ldquo;Validation &amp; limits&rdquo; in the top bar for measured validation cards and limitations.
         </span>
       </div>
-      <button className="button-primary status-refresh" onClick={refresh}><RefreshCw size={15}/> Re-check readiness</button>
-      <a href={apiDocsUrl()} target="_blank" rel="noreferrer" className="text-button docs-link">Open API reference <ArrowUpRight size={15}/></a>
+      <div className="status-actions-row">
+        <button type="button" className="button-primary status-refresh" onClick={refresh} disabled={checking} aria-busy={checking}>
+          <RefreshCw size={15} className={checking ? 'spin' : ''}/> {checking ? 'Checking readiness…' : 'Re-check readiness'}
+        </button>
+        <a href={apiDocsUrl()} target="_blank" rel="noreferrer" className="text-button docs-link">Open API reference <ArrowUpRight size={15}/></a>
+      </div>
     </div>
   );
 }

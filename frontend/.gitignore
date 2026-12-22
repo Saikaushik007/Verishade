@@ -22,3 +22,6 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Local Phase 12.1 visual audit screenshots
+phase-12.1-visual-audit/

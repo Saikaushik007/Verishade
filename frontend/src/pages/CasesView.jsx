@@ -1,5 +1,5 @@
 import { createElement, lazy, useCallback, useEffect, useMemo, useState } from 'react';
-import { Archive, ArrowLeft, ArrowUpRight, ClipboardCheck, Clock3, Download, FileText, Files, FolderKanban, FolderPlus, GitBranch, GitCompareArrows, Link2, LoaderCircle, LockKeyhole, PackageCheck, ShieldAlert, ShieldCheck, Trash2, Unlink } from 'lucide-react';
+import { Archive, ArrowLeft, ArrowUpRight, ClipboardCheck, Clock3, Download, FileText, Files, FolderKanban, FolderPlus, GitBranch, GitCompareArrows, Link2, LoaderCircle, LockKeyhole, PackageCheck, Search, ShieldAlert, ShieldCheck, Trash2, Unlink } from 'lucide-react';
 import LazyLoadBoundary from '../components/LazyLoadBoundary';
 
 const CaseBatchWorkspace = lazy(() => import('../components/CaseBatchWorkspace'));
@@ -34,6 +34,8 @@ const STATUS_LABELS = {
 export default function CasesView({ onOpenInvestigation, user }) {
   const [cases, setCases] = useState([]);
   const [showArchived, setShowArchived] = useState(false);
+  const [caseQuery, setCaseQuery] = useState('');
+  const [caseStatusFilter, setCaseStatusFilter] = useState('all');
   const [loading, setLoading] = useState(true);
   const [activeCase, setActiveCase] = useState(null);
   const [workspaceTab, setWorkspaceTab] = useState('overview');
@@ -105,6 +107,15 @@ export default function CasesView({ onOpenInvestigation, user }) {
     const activeId = activeCase.id || activeCase._id;
     return allScans.filter((scan) => (scan.case_id || null) !== activeId);
   }, [allScans, activeCase]);
+
+  const filteredCases = useMemo(() => {
+    const q = caseQuery.trim().toLowerCase();
+    return cases.filter((item) => {
+      const matchesStatus = caseStatusFilter === 'all' || item.status === caseStatusFilter;
+      const matchesQuery = !q || `${item.title || ''} ${item.description || ''} ${item.id || item._id || ''}`.toLowerCase().includes(q);
+      return matchesStatus && matchesQuery;
+    });
+  }, [cases, caseQuery, caseStatusFilter]);
 
   const handleCreate = async (event) => {
     event.preventDefault();
@@ -494,7 +505,7 @@ export default function CasesView({ onOpenInvestigation, user }) {
                   return (
                     <div className="case-inv-row" key={sid}>
                       <button type="button" className="archive-file" onClick={() => handleOpenCaseInvestigation(item)}>
-                        <span><b>{item.filename}</b><small>{item.file_type} · {new Date(item.upload_timestamp).toLocaleString()}</small></span>
+                        <span><b>{item.filename}</b><small className="tabular-nums">{item.file_type} · {new Date(item.upload_timestamp).toLocaleString()}</small></span>
                         <ArrowUpRight size={14}/>
                       </button>
                       <span className={`verdict-chip ${item.trust_score >= 80 ? 'good' : item.trust_score >= 50 ? 'mid' : 'flag'}`}>
@@ -660,22 +671,45 @@ export default function CasesView({ onOpenInvestigation, user }) {
         <section className="panel case-box">
           <div className="section-heading">
             <div><div className="eyebrow">YOUR CASES</div><h2>Active &amp; saved cases</h2></div>
-            <span className="count-chip">{cases.length} cases</span>
+            <span className="count-chip tabular-nums">{filteredCases.length} of {cases.length} cases</span>
+          </div>
+          <div className="cases-filter-bar">
+            <label className="search-box">
+              <Search size={15}/>
+              <input
+                aria-label="Search cases"
+                value={caseQuery}
+                onChange={(e) => setCaseQuery(e.target.value)}
+                placeholder="Search case title, notes, or ID…"
+              />
+            </label>
+            <div className="filter-tabs" role="group" aria-label="Filter cases by status">
+              {[['all', 'All'], ['open', 'Open'], ['in_review', 'In review'], ['closed', 'Closed'], ['archived', 'Archived']].map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={caseStatusFilter === key ? 'selected' : ''}
+                  onClick={() => setCaseStatusFilter(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
           {loading ? (
             <div className="empty-recent"><LoaderCircle className="spin" size={18}/> Loading cases…</div>
-          ) : cases.length ? (
+          ) : filteredCases.length ? (
             <div className="case-cards">
-              {cases.map((item) => {
+              {filteredCases.map((item) => {
                 const cid = item.id || item._id;
                 return (
                   <button type="button" key={cid} className="case-card-row" onClick={() => openCaseDetail(cid)}>
                     <div className="recent-file-icon"><FolderKanban size={18}/></div>
                     <div className="recent-name">
                       <b>{item.title}</b>
-                      <small>{item.description || 'No description'} · Updated {new Date(item.updated_at).toLocaleDateString()}</small>
+                      <small className="tabular-nums">{item.description || 'No description'} · Updated {new Date(item.updated_at).toLocaleDateString()}</small>
                     </div>
-                    <span className="count-chip">{item.investigation_count} file{item.investigation_count === 1 ? '' : 's'}</span>
+                    <span className="count-chip tabular-nums">{item.investigation_count} file{item.investigation_count === 1 ? '' : 's'}</span>
                     {item.access_role && item.access_role !== 'case_owner' && (
                       <span className="count-chip">
                         Shared · {item.access_role === 'case_investigator' ? 'Investigator' : 'Viewer'}
@@ -693,7 +727,12 @@ export default function CasesView({ onOpenInvestigation, user }) {
               })}
             </div>
           ) : (
-            <div className="empty-recent"><FolderKanban size={18}/> No cases created yet. Open your first investigation case on the right.</div>
+            <div className="empty-recent">
+              <FolderKanban size={18}/>
+              {cases.length
+                ? 'No cases match the current search or status filter.'
+                : 'No cases created yet. Open your first investigation case on the right.'}
+            </div>
           )}
         </section>
 

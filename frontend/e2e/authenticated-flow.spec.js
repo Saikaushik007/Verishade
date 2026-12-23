@@ -104,7 +104,8 @@ test.describe('VeriShade Authenticated Browser E2E Journey', () => {
     await expect(page.getByRole('heading', { name: /Evidence brief/i })).toBeVisible({ timeout: 15_000 });
     await expect(page.getByText('uncalibrated_indicator')).toBeVisible();
     await expect(page.getByText(/Authoritative SHA-256 \(Original\)/i)).toBeVisible();
-    await expect(page.getByText(/No embedded credentials/i)).toBeVisible();
+    await expect(page.locator('#inv-metrics').getByText(/No embedded credentials/i)).toBeVisible();
+    await expect(page.locator('#inv-provenance').getByText(/No embedded credentials/i)).toBeVisible();
 
     // 9. Logout & verify protected workspace is inaccessible after reload
     await page.getByRole('button', { name: 'Sign out' }).click();

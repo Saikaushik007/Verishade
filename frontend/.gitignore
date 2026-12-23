@@ -25,3 +25,5 @@ dist-ssr
 
 # Local Phase 12.1 visual audit screenshots
 phase-12.1-visual-audit/
+playwright-report/
+test-results/

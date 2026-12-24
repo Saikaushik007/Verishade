@@ -81,6 +81,19 @@ describe('Phase 12.3 ResultsView Case Assignment', () => {
     await waitFor(() => expect(screen.getByText(/Case is archived/i)).toBeInTheDocument());
   });
 
+  it('normalizes case objects exposing _id instead of id', async () => {
+    api.listCases.mockResolvedValue({ cases: [{ _id: 'case-mongo-1', title: 'Mongo Case' }] });
+    api.attachScanToCase.mockResolvedValue({ _id: 'case-mongo-1', title: 'Mongo Case' });
+
+    render(<ResultsView data={baseScan} user={{ id: 'owner-1' }} onReset={vi.fn()} />);
+    await waitFor(() => expect(screen.getByRole('option', { name: 'Mongo Case' })).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /Assign to case/i }));
+
+    await waitFor(() => expect(api.attachScanToCase).toHaveBeenCalledWith('case-mongo-1', 'scan-123'));
+    expect(screen.getByTestId('assigned-case-badge')).toHaveTextContent('Mongo Case');
+  });
+
   it('keeps collaborator views read-only and does not load owner cases', () => {
     render(
       <ResultsView

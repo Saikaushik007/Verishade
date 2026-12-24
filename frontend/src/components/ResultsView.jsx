@@ -9,6 +9,7 @@ const bytes = (n) => (n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(2)} MB` : `
 const displayValue = (value) => (typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value ?? '—'));
 const safeText = (value, fallback = '') => (typeof value === 'string' && value.trim() ? value.trim() : fallback);
 const asEvidenceList = (value) => (Array.isArray(value) ? value.filter((item) => item && typeof item === 'object') : []);
+const caseIdOf = (c) => c?.id || c?._id || '';
 const EMPTY_METADATA = {};
 
 export default function ResultsView({ data, user, caseContext = null, assetPreview = '', onReset, onDeleted, onOpenCase }) {
@@ -125,10 +126,11 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
     listCases(false)
       .then((res) => {
         if (!active) return;
-        const items = Array.isArray(res?.cases) ? res.cases : Array.isArray(res) ? res : [];
+        const items = (Array.isArray(res?.cases) ? res.cases : Array.isArray(res) ? res : [])
+          .filter((c) => Boolean(caseIdOf(c)));
         setCasesList(items);
         if (items.length > 0) {
-          setSelectedCaseId((prev) => prev || items[0].id);
+          setSelectedCaseId((prev) => prev || caseIdOf(items[0]));
         }
       })
       .catch(() => {
@@ -142,7 +144,7 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
 
   const assignedCase = useMemo(() => {
     if (!assignedCaseId) return null;
-    return casesList.find((c) => c.id === assignedCaseId) || {
+    return casesList.find((c) => caseIdOf(c) === assignedCaseId) || {
       id: assignedCaseId,
       title: caseContext?.caseTitle || assignedCaseId,
     };
@@ -156,9 +158,9 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
     setAssignSuccess('');
     try {
       const updated = await attachScanToCase(selectedCaseId, id);
-      const nextId = updated?.id || selectedCaseId;
+      const nextId = caseIdOf(updated) || selectedCaseId;
       setAssignedCaseId(nextId);
-      setAssignSuccess(`Assigned to case "${updated?.title || casesList.find((c) => c.id === nextId)?.title || nextId}".`);
+      setAssignSuccess(`Assigned to case "${updated?.title || casesList.find((c) => caseIdOf(c) === nextId)?.title || nextId}".`);
     } catch (err) {
       setAssignError(err?.response?.data?.detail || 'Failed to assign investigation to case.');
     } finally {
@@ -252,11 +254,14 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
                   {casesList.length === 0 ? (
                     <option value="">{casesLoading ? 'Loading cases…' : 'No active cases'}</option>
                   ) : (
-                    casesList.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.title}{c.id === assignedCaseId ? ' (Current)' : ''}
-                      </option>
-                    ))
+                    casesList.map((c) => {
+                      const cid = caseIdOf(c);
+                      return (
+                        <option key={cid} value={cid}>
+                          {c.title}{cid === assignedCaseId ? ' (Current)' : ''}
+                        </option>
+                      );
+                    })
                   )}
                 </select>
                 <button

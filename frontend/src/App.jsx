@@ -277,6 +277,12 @@ export default function App() {
           setSelectedContext(null);
           setRecordError('');
         }}
+        onOpenCase={() => {
+          setSelected(null);
+          setSelectedContext(null);
+          setRecordError('');
+          setActiveTab('cases');
+        }}
       />
     </div>
   ) : activeTab === 'cases' ? (

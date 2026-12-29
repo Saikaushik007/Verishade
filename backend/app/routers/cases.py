@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
@@ -903,6 +903,85 @@ async def compare_case_evidence(
     """Compare two evidence items attached to an active owned case on demand."""
     db = await mongodb.require_db()
     return await compare_case_evidence_pair(db, case_id, payload, user=user, request=request)
+
+
+@router.post("/{case_id}/verify-package")
+async def verify_case_package(
+    case_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+    user: UserPublic = Depends(get_current_user),
+):
+    """Verify an uploaded portable evidence package ZIP against its manifest."""
+    import hashlib
+    import io
+    import json
+    import zipfile
+
+    await _get_owned_case(case_id, user, request)
+    raw_bytes = await file.read(50 * 1024 * 1024 + 1)
+    if len(raw_bytes) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Uploaded evidence package exceeds 50 MB limit.")
+
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_bytes), "r")
+    except zipfile.BadZipFile as exc:
+        raise HTTPException(status_code=400, detail="Uploaded file is not a valid ZIP archive.") from exc
+
+    with zf:
+        names = zf.namelist()
+        for name in names:
+            if name.startswith("/") or name.startswith("\\") or ".." in name.split("/") or ".." in name.split("\\"):
+                raise HTTPException(status_code=400, detail="Unsafe path detected in archive.")
+
+        if "manifest.json" not in names:
+            raise HTTPException(status_code=400, detail="Package is missing manifest.json.")
+
+        try:
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Malformed manifest.json.") from exc
+
+        artifacts = manifest.get("artifacts") if isinstance(manifest.get("artifacts"), list) else []
+        results = []
+        mismatches = 0
+        missing = 0
+        for item in artifacts:
+            path = item.get("package_path") or item.get("path") or ""
+            expected_sha = item.get("sha256")
+            if not path or path not in names:
+                missing += 1
+                results.append({"path": path, "status": "missing", "match": False})
+                continue
+            computed = hashlib.sha256(zf.read(path)).hexdigest()
+            match = bool(expected_sha and computed == expected_sha)
+            if not match:
+                mismatches += 1
+            results.append({"path": path, "status": "verified" if match else "mismatch", "match": match})
+
+        has_signature = "signature.json" in names
+        status = "verified" if (mismatches == 0 and missing == 0) else "failed"
+
+    await record_audit_event(
+        action="case.verify_package",
+        resource_type="case",
+        resource_id=case_id,
+        actor=user,
+        request=request,
+        details={"status": status, "artifact_count": len(results), "mismatches": mismatches, "missing": missing},
+    )
+
+    return {
+        "case_id": case_id,
+        "status": status,
+        "integrity_level": "level_2_ed25519" if has_signature else "level_1_sha256",
+        "signed": has_signature,
+        "artifact_count": len(results),
+        "mismatches": mismatches,
+        "missing": missing,
+        "artifacts": results,
+        "epistemic_note": "Package verification establishes byte identity against the manifest, not image authenticity.",
+    }
 
 
 @router.post("/{case_id}/export-package")

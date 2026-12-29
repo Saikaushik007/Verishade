@@ -785,3 +785,118 @@ async def migrate_legacy_investigation_artifacts(
         "migrated_kinds": migrated_kinds,
         "keep_legacy_inline": keep_legacy_inline,
     }
+
+
+async def verify_artifact_integrity(
+    doc: dict[str, Any],
+    artifact_kind: ArtifactKind,
+    *,
+    backend: EvidenceStorageBackend | None = None,
+) -> dict[str, Any]:
+    """Verify a stored vault or legacy inline artifact without conflating outages with tampering."""
+    import hashlib
+    import hmac
+    if artifact_kind not in ALLOWED_ARTIFACT_KINDS:
+        return {
+            "present": False,
+            "status": "unavailable",
+            "recorded_sha256": None,
+            "computed_sha256": None,
+            "match": None,
+        }
+
+    artifacts = doc.get("artifacts") if isinstance(doc.get("artifacts"), dict) else {}
+    raw_ref = artifacts.get(artifact_kind)
+    recorded_digest = _expected_ingestion_hash(doc, artifact_kind)
+
+    if raw_ref is None:
+        return {
+            "present": False,
+            "status": "unavailable",
+            "recorded_sha256": recorded_digest,
+            "computed_sha256": None,
+            "match": None,
+        }
+
+    if isinstance(raw_ref, dict):
+        try:
+            ref = StoredArtifactRef.from_dict(raw_ref)
+        except (InvalidStorageKeyError, VaultStorageError):
+            return {
+                "present": True,
+                "status": "unavailable",
+                "recorded_sha256": recorded_digest,
+                "computed_sha256": None,
+                "match": None,
+            }
+
+        expected_ref = ref.sha256 if len(ref.sha256 or "") == 64 else None
+        expected_ing = recorded_digest if len(recorded_digest or "") == 64 else None
+        primary_recorded = expected_ing or expected_ref
+        try:
+            target_backend = backend or get_storage_backend(ref.backend)
+            raw_bytes = await target_backend.get_bytes(ref.storage_key)
+        except (ArtifactNotFoundError, VaultStorageError):
+            return {
+                "present": True,
+                "status": "unavailable",
+                "recorded_sha256": primary_recorded,
+                "computed_sha256": None,
+                "match": None,
+            }
+
+        computed = hashlib.sha256(raw_bytes).hexdigest()
+        digests_to_check = [d for d in (expected_ref, expected_ing) if d]
+        if not digests_to_check:
+            return {
+                "present": True,
+                "status": "unverifiable",
+                "recorded_sha256": primary_recorded,
+                "computed_sha256": computed,
+                "match": None,
+            }
+        match = all(hmac.compare_digest(computed, d) for d in digests_to_check)
+        return {
+            "present": True,
+            "status": "verified" if match else "mismatch",
+            "recorded_sha256": primary_recorded,
+            "computed_sha256": computed,
+            "match": match,
+        }
+
+    if isinstance(raw_ref, str) and raw_ref.startswith("data:"):
+        try:
+            raw_bytes, _ = decode_data_uri(raw_ref)
+        except (ValueError, TypeError):
+            return {
+                "present": True,
+                "status": "unavailable",
+                "recorded_sha256": recorded_digest,
+                "computed_sha256": None,
+                "match": None,
+            }
+        computed = hashlib.sha256(raw_bytes).hexdigest()
+        if not recorded_digest or len(recorded_digest) != 64:
+            return {
+                "present": True,
+                "status": "unverifiable",
+                "recorded_sha256": recorded_digest,
+                "computed_sha256": computed,
+                "match": None,
+            }
+        match = hmac.compare_digest(computed, recorded_digest)
+        return {
+            "present": True,
+            "status": "verified" if match else "mismatch",
+            "recorded_sha256": recorded_digest,
+            "computed_sha256": computed,
+            "match": match,
+        }
+
+    return {
+        "present": True,
+        "status": "unavailable",
+        "recorded_sha256": recorded_digest,
+        "computed_sha256": None,
+        "match": None,
+    }

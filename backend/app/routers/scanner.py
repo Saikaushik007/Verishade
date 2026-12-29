@@ -208,6 +208,85 @@ async def get_scan_result(
     return AnalysisResult(**sanitized)
 
 
+@router.post("/scan/{scan_id}/verify-integrity")
+async def verify_scan_integrity(
+    scan_id: str,
+    request: Request,
+    case_id: str | None = None,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Re-verify stored vault artifact SHA-256 digests against ingestion records."""
+    from datetime import datetime, timezone
+    from app.services.artifact_vault import verify_artifact_integrity
+
+    ctx = await fetch_authorized_investigation_with_context(
+        scan_id,
+        user=user,
+        request=request,
+        action="verify_integrity",
+        allow_case_collaborator=True,
+        expected_case_id=case_id,
+    )
+    doc = ctx.doc
+    original_check = await verify_artifact_integrity(doc, "original")
+    preview_check = await verify_artifact_integrity(doc, "preview")
+    verified_at = datetime.now(timezone.utc).isoformat()
+
+    statuses = {original_check["status"], preview_check["status"]}
+    if "mismatch" in statuses:
+        status = "mismatch"
+    elif original_check["status"] == "verified" and preview_check["status"] in ("verified", "unavailable") and not preview_check["present"]:
+        status = "verified"
+    elif original_check["status"] == "verified" and preview_check["status"] == "verified":
+        status = "verified"
+    elif not original_check["present"] and preview_check["status"] == "verified":
+        status = "original_not_retained_preview_verified"
+    elif "unverifiable" in statuses and "verified" not in statuses:
+        status = "unverifiable"
+    else:
+        status = "unavailable"
+
+    await record_audit_event(
+        action="investigation.verify_integrity",
+        resource_type="investigation",
+        resource_id=scan_id,
+        actor=user,
+        request=request,
+        details={"status": status, "via_collaborator": ctx.via_collaborator, "case_id": ctx.case_id},
+    )
+
+    return {
+        "investigation_id": scan_id,
+        "status": status,
+        "verified_at": verified_at,
+        "original": original_check,
+        "preview": preview_check,
+        "epistemic_note": "Cryptographic hash verification establishes byte identity of stored artifacts, not image authenticity.",
+    }
+
+
+@router.get("/scan/{scan_id}/custody-ledger")
+async def get_scan_custody_ledger(
+    scan_id: str,
+    request: Request,
+    case_id: str | None = None,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Return chronological chain-of-custody ledger and hash-chain verification status."""
+    from app.services.audit_logger import verify_investigation_ledger
+
+    await fetch_authorized_investigation_with_context(
+        scan_id,
+        user=user,
+        request=request,
+        action="read_custody_ledger",
+        allow_case_collaborator=True,
+        expected_case_id=case_id,
+    )
+    db = await mongodb.require_db()
+    return await verify_investigation_ledger(db, scan_id)
+
+
 @router.get("/scans", response_model=list[AnalysisResult])
 async def list_scans(
     response: Response,

@@ -167,6 +167,16 @@ export async function getScan(id, { caseId = null } = {}) {
   return (await api.get(`/scan/${encodeURIComponent(id)}`, config)).data;
 }
 
+export async function verifyScanIntegrity(id, { caseId = null } = {}) {
+  const config = caseId ? { params: { case_id: caseId } } : undefined;
+  return (await api.post(`/scan/${encodeURIComponent(id)}/verify-integrity`, {}, config)).data;
+}
+
+export async function getScanCustodyLedger(id, { caseId = null } = {}) {
+  const config = caseId ? { params: { case_id: caseId } } : undefined;
+  return (await api.get(`/scan/${encodeURIComponent(id)}/custody-ledger`, config)).data;
+}
+
 export async function getScanEvidence(id, { caseId = null } = {}) {
   const config = caseId ? { params: { case_id: caseId } } : undefined;
   return (await api.get(`/scan/${encodeURIComponent(id)}/evidence`, config)).data;
@@ -649,3 +659,11 @@ export function resultMime(result) {
 }
 
 export default api;
+
+export async function verifyCasePackage(caseId, file) {
+  const form = new FormData();
+  form.append('file', file);
+  return (await api.post(`/cases/${encodeURIComponent(caseId)}/verify-package`, form, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  })).data;
+}

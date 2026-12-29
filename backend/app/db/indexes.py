@@ -183,6 +183,12 @@ async def ensure_security_indexes(db: Any) -> bool:
             name="uq_audit_logs_dedupe_key",
             partialFilterExpression={"dedupe_key": {"$type": "string"}},
         )
+        await db.audit_logs.create_index(
+            [("resource_type", ASCENDING), ("resource_id", ASCENDING), ("chain_seq", ASCENDING)],
+            unique=True,
+            name="uq_audit_logs_investigation_chain_seq",
+            partialFilterExpression={"ledger_version": 1},
+        )
 
         forensic_jobs = getattr(db, "forensic_jobs", None)
         if forensic_jobs is not None and callable(getattr(forensic_jobs, "create_index", None)):

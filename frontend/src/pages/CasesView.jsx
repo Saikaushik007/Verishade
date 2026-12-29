@@ -1,8 +1,9 @@
-import { createElement, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import { createElement, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, ArrowLeft, ArrowUpRight, ClipboardCheck, Clock3, Download, FileText, Files, FolderKanban, FolderPlus, GitBranch, GitCompareArrows, Link2, LoaderCircle, LockKeyhole, PackageCheck, Search, ShieldAlert, ShieldCheck, Trash2, Unlink } from 'lucide-react';
 import LazyLoadBoundary from '../components/LazyLoadBoundary';
 
 const CaseBatchWorkspace = lazy(() => import('../components/CaseBatchWorkspace'));
+const UnifiedEvidenceIntelligence = lazy(() => import('../components/UnifiedEvidenceIntelligence'));
 const CaseComparisonPanel = lazy(() => import('../components/CaseComparisonPanel'));
 const CaseEvidenceGraphPanel = lazy(() => import('../components/CaseEvidenceGraphPanel'));
 const CasePackageExportPanel = lazy(() => import('../components/CasePackageExportPanel'));
@@ -31,7 +32,10 @@ const STATUS_LABELS = {
   archived: 'Archived',
 };
 
-export default function CasesView({ onOpenInvestigation, user }) {
+export default function CasesView({ onOpenInvestigation, user, initialCaseId = null, onInitialCaseConsumed = null }) {
+  const consumedInitialCaseRef = useRef(null);
+  const openRequestSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const [cases, setCases] = useState([]);
   const [showArchived, setShowArchived] = useState(false);
   const [caseQuery, setCaseQuery] = useState('');
@@ -80,11 +84,18 @@ export default function CasesView({ onOpenInvestigation, user }) {
     }
   }, []);
 
-  const openCaseDetail = async (caseId) => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const openCaseDetail = useCallback(async (caseId) => {
+    const reqId = ++openRequestSeqRef.current;
     setBusy(true);
     setError('');
     try {
       const [detail, scans] = await Promise.all([getCase(caseId), listScans(100)]);
+      if (!mountedRef.current || openRequestSeqRef.current !== reqId) return;
       setActiveCase(detail);
       setWorkspaceTab('overview');
       setEditTitle(detail.title || '');
@@ -96,11 +107,25 @@ export default function CasesView({ onOpenInvestigation, user }) {
       setDossierResult(null);
       setDossierError('');
     } catch (cause) {
+      if (!mountedRef.current || openRequestSeqRef.current !== reqId) return;
       setError(cause?.response?.data?.detail || 'Could not open selected case.');
     } finally {
-      setBusy(false);
+      if (mountedRef.current && openRequestSeqRef.current === reqId) {
+        setBusy(false);
+      }
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!initialCaseId) {
+      consumedInitialCaseRef.current = null;
+      return;
+    }
+    if (consumedInitialCaseRef.current === initialCaseId) return;
+    consumedInitialCaseRef.current = initialCaseId;
+    openCaseDetail(initialCaseId);
+    if (onInitialCaseConsumed) onInitialCaseConsumed();
+  }, [initialCaseId, openCaseDetail, onInitialCaseConsumed]);
 
   const unlinkedScans = useMemo(() => {
     if (!activeCase) return [];
@@ -373,6 +398,7 @@ export default function CasesView({ onOpenInvestigation, user }) {
         <div className="case-workspace-tabs" role="tablist" aria-label="Case intelligence workspace tabs">
           {[
             { id: 'overview', label: 'Overview & evidence', icon: FolderKanban },
+            { id: 'intelligence', label: 'Unified intelligence', icon: ShieldCheck },
             { id: 'review', label: 'Review & notes', icon: ClipboardCheck },
             { id: 'batch', label: 'Batch intake', icon: Files },
             { id: 'graph', label: 'Evidence graph', icon: GitBranch },
@@ -392,6 +418,18 @@ export default function CasesView({ onOpenInvestigation, user }) {
             </button>
           ))}
         </div>
+
+        {workspaceTab === 'intelligence' && (
+          <LazyLoadBoundary label="unified intelligence">
+            <UnifiedEvidenceIntelligence
+              caseId={caseId}
+              caseTitle={activeCase.title}
+              investigations={activeCase.investigations || []}
+              onOpenInvestigation={(scanId) => onOpenInvestigation({ id: scanId }, { caseId, caseTitle: activeCase.title, accessRole: activeCase.access_role || 'case_owner' })}
+              onSwitchTab={setWorkspaceTab}
+            />
+          </LazyLoadBoundary>
+        )}
 
         {workspaceTab === 'review' && (
           <LazyLoadBoundary label="review &amp; notes">

@@ -180,6 +180,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('dashboard');
   const [selected, setSelected] = useState(null);
   const [selectedContext, setSelectedContext] = useState(null);
+  const [selectedCaseId, setSelectedCaseId] = useState(null);
   const [recordLoading, setRecordLoading] = useState(false);
   const [recordError, setRecordError] = useState('');
 
@@ -277,10 +278,11 @@ export default function App() {
           setSelectedContext(null);
           setRecordError('');
         }}
-        onOpenCase={() => {
+        onOpenCase={(caseId) => {
           setSelected(null);
           setSelectedContext(null);
           setRecordError('');
+          setSelectedCaseId(caseId || null);
           setActiveTab('cases');
         }}
       />
@@ -293,7 +295,12 @@ export default function App() {
         </div>
       )}
       <LazyLoadBoundary label="evidence cases">
-        <CasesView onOpenInvestigation={openArchiveRecord} user={session.user}/>
+        <CasesView
+          onOpenInvestigation={openArchiveRecord}
+          user={session.user}
+          initialCaseId={selectedCaseId}
+          onInitialCaseConsumed={() => setSelectedCaseId(null)}
+        />
       </LazyLoadBoundary>
     </>
   ) : activeTab === 'logs' ? (

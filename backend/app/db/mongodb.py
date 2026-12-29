@@ -38,7 +38,13 @@ class MongoDB:
             if ensure_indexes:
                 from app.db.indexes import ensure_security_indexes
 
-                await ensure_security_indexes(self.db)
+                indexes_ok = await ensure_security_indexes(self.db)
+                if not indexes_ok:
+                    logger.error(
+                        "MongoDB security index initialization failed (database=%s); readiness remains unavailable.",
+                        cfg.DATABASE_NAME,
+                    )
+                    return False
                 logger.info("MongoDB readiness verified (database=%s)", cfg.DATABASE_NAME)
         else:
             logger.warning(

@@ -17,6 +17,7 @@ export default function CaseBriefingWorkspace({
   integrityByScan = {},
   persistedTasks = {},
   persistedNotes = [],
+  onRefreshWorkspace,
   onOpenInvestigation,
 }) {
   const [statement, setStatement] = useState('');
@@ -31,6 +32,14 @@ export default function CaseBriefingWorkspace({
   const [pkgResult, setPkgResult] = useState(null);
   const [verifyPkgBusy, setVerifyPkgBusy] = useState(false);
   const [verifyPkgResult, setVerifyPkgResult] = useState(null);
+  const [reviewStance, setReviewStance] = useState('supported');
+  const [reviewComment, setReviewComment] = useState('');
+  const [localAssessments, setLocalAssessments] = useState([]);
+  const [signoffNote, setSignoffNote] = useState('');
+  const [localSignoff, setLocalSignoff] = useState(null);
+  const [resolutionNote, setResolutionNote] = useState('');
+  const [targetDisagreementId, setTargetDisagreementId] = useState('');
+  const [localResolutions, setLocalResolutions] = useState([]);
 
   const activeScanId = linkedScanId || (investigations[0] ? (investigations[0].id || investigations[0]._id) : '');
 
@@ -53,6 +62,166 @@ export default function CaseBriefingWorkspace({
       }));
     return [...localFindings, ...fromNotes];
   }, [localFindings, persistedNotes]);
+
+  const sortedNotes = useMemo(() => {
+    const list = Array.isArray(persistedNotes) ? [...persistedNotes] : [];
+    return list.sort((a, b) => {
+      const ta = Date.parse(a?.created_at || '') || 0;
+      const tb = Date.parse(b?.created_at || '') || 0;
+      return tb - ta;
+    });
+  }, [persistedNotes]);
+
+  const allAssessments = useMemo(() => {
+    const fromNotes = sortedNotes
+      .filter((n) => typeof n?.content === 'string' && n.content.startsWith('[REVIEW_ASSESSMENT:'))
+      .map((n) => ({
+        id: String(n.id || n._id),
+        content: n.content,
+        author: n.author_email || n.author_id || 'Reviewer',
+        createdAt: n.created_at || '',
+      }));
+    const seen = new Set(fromNotes.map((a) => a.id));
+    return [...localAssessments.filter((a) => !seen.has(String(a.id))), ...fromNotes];
+  }, [localAssessments, sortedNotes]);
+
+  const allResolutions = useMemo(() => {
+    const fromNotes = sortedNotes
+      .filter((n) => typeof n?.content === 'string' && n.content.startsWith('[DISAGREEMENT_RESOLVED:'))
+      .map((n) => ({
+        id: String(n.id || n._id),
+        content: n.content,
+        author: n.author_email || n.author_id || 'Lead',
+        createdAt: n.created_at || '',
+      }));
+    const seen = new Set(fromNotes.map((r) => r.id));
+    return [...localResolutions.filter((r) => !seen.has(String(r.id))), ...fromNotes];
+  }, [localResolutions, sortedNotes]);
+
+  const persistedSignoff = useMemo(() => {
+    const signoffNotes = sortedNotes
+      .filter((n) => typeof n?.content === 'string' && n.content.startsWith('[CASE_SIGNOFF:'));
+    if (signoffNotes.length === 0) return null;
+    const latest = signoffNotes[0];
+    const match = /^\[CASE_SIGNOFF:([a-z_]+)\]\s*(.*)$/i.exec(latest.content);
+    return {
+      state: match ? match[1] : 'draft',
+      rationale: match ? match[2] : latest.content,
+      author: latest.author_email || latest.author_id || 'Lead',
+      createdAt: latest.created_at || '',
+    };
+  }, [sortedNotes]);
+
+  const effectiveSignoff = localSignoff || persistedSignoff || { state: 'draft', rationale: '', author: '', createdAt: '' };
+  const signoffState = effectiveSignoff.state;
+
+  const resolvedAssessmentIds = useMemo(() => {
+    const ids = new Set();
+    for (const r of allResolutions) {
+      const m = /^\[DISAGREEMENT_RESOLVED:([^\]]+)\]/.exec(r.content);
+      if (m) ids.add(m[1]);
+    }
+    return ids;
+  }, [allResolutions]);
+
+  const unresolvedDisagreements = useMemo(
+    () => allAssessments.filter(
+      (a) => (a.content.includes('[REVIEW_ASSESSMENT:disputed]') || a.content.includes('[REVIEW_ASSESSMENT:needs_evidence]'))
+        && !resolvedAssessmentIds.has(String(a.id))
+    ),
+    [allAssessments, resolvedAssessmentIds]
+  );
+  const hasDisagreement = unresolvedDisagreements.length > 0;
+
+  const handleSubmitAssessment = async (e) => {
+    e.preventDefault();
+    const trimmed = reviewComment.trim();
+    if (!trimmed || busy || !caseId) return;
+    setBusy(true);
+    setError('');
+    try {
+      const content = `[REVIEW_ASSESSMENT:${reviewStance}] ${trimmed}`;
+      const created = await createCaseNote(caseId, {
+        content,
+        category: 'decision',
+        investigationId: activeScanId || null,
+      });
+      setLocalAssessments((prev) => [
+        {
+          id: created?.id || `rev-${Date.now()}`,
+          content,
+          author: created?.author_email || created?.author_id || 'Authenticated reviewer',
+          createdAt: created?.created_at || '',
+        },
+        ...prev,
+      ]);
+      setReviewComment('');
+      if (onRefreshWorkspace) await onRefreshWorkspace();
+    } catch (err) {
+      setError(err?.response?.data?.detail || 'Failed to submit independent assessment.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const selectedDisagreementId = unresolvedDisagreements.some((d) => String(d.id) === targetDisagreementId)
+    ? targetDisagreementId
+    : (unresolvedDisagreements[0] ? String(unresolvedDisagreements[0].id) : '');
+
+  const handleResolveDisagreement = async (e) => {
+    e.preventDefault();
+    const trimmed = resolutionNote.trim();
+    const target = unresolvedDisagreements.find((d) => String(d.id) === selectedDisagreementId);
+    if (!trimmed || !target || busy || !caseId) return;
+    setBusy(true);
+    setError('');
+    try {
+      const content = `[DISAGREEMENT_RESOLVED:${target.id}] ${trimmed}`;
+      const created = await createCaseNote(caseId, { content, category: 'decision' });
+      setLocalResolutions((prev) => [
+        {
+          id: created?.id || `res-${Date.now()}`,
+          content,
+          author: created?.author_email || created?.author_id || 'Authenticated lead',
+          createdAt: created?.created_at || '',
+        },
+        ...prev,
+      ]);
+      setResolutionNote('');
+      if (onRefreshWorkspace) await onRefreshWorkspace();
+    } catch (err) {
+      setError(err?.response?.data?.detail || 'Failed to record disagreement resolution.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSignoff = async (nextState) => {
+    if (busy || !caseId) return;
+    const rationale = signoffNote.trim();
+    if (!rationale) {
+      setError('A written rationale is required for case sign-off or reopening.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const content = `[CASE_SIGNOFF:${nextState}] ${rationale}`;
+      const created = await createCaseNote(caseId, { content, category: 'decision' });
+      setLocalSignoff({
+        state: nextState,
+        rationale,
+        author: created?.author_email || created?.author_id || 'Authenticated lead',
+        createdAt: created?.created_at || '',
+      });
+      setSignoffNote('');
+      if (onRefreshWorkspace) await onRefreshWorkspace();
+    } catch (err) {
+      setError(err?.response?.data?.detail || 'Failed to record case sign-off.');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleAddFinding = async (e) => {
     e.preventDefault();
@@ -244,6 +413,106 @@ export default function CaseBriefingWorkspace({
           ))}
         </div>
       )}
+
+      <div style={{ borderTop: '1px solid var(--border, rgba(255,255,255,0.08))', marginTop: '14px', paddingTop: '14px', display: 'grid', gap: '10px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+          <strong>Collaborative Review &amp; Case Sign-off</strong>
+          <span className="epistemic-badge declared" data-testid="case-signoff-state">
+            Sign-off: {signoffState}
+          </span>
+        </div>
+        {hasDisagreement && (
+          <div className="intel-banner intel-banner-warn" data-testid="review-disagreement-banner" role="status">
+            <ShieldAlert size={15}/>
+            <span>Disputed or evidence-needed assessments recorded. Majority agreement is never treated as scientific proof.</span>
+          </div>
+        )}
+        {hasDisagreement && (
+          <form onSubmit={handleResolveDisagreement} style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            <select
+              aria-label="Target disagreement"
+              value={selectedDisagreementId}
+              onChange={(e) => setTargetDisagreementId(e.target.value)}
+              disabled={busy}
+            >
+              {unresolvedDisagreements.map((d) => (
+                <option key={d.id} value={String(d.id)}>
+                  {d.author}: {d.content.slice(0, 48)}
+                </option>
+              ))}
+            </select>
+            <input
+              type="text"
+              aria-label="Disagreement resolution rationale"
+              placeholder="Record reasoned disagreement resolution (preserves original dissent)…"
+              value={resolutionNote}
+              onChange={(e) => setResolutionNote(e.target.value)}
+              disabled={busy}
+              style={{ flex: 1, minWidth: '200px' }}
+            />
+            <button type="submit" className="secondary-button" disabled={busy || !resolutionNote.trim()}>
+              Resolve disagreement
+            </button>
+          </form>
+        )}
+        {allResolutions.length > 0 && (
+          <div style={{ display: 'grid', gap: '4px' }}>
+            {allResolutions.map((r) => (
+              <div key={r.id} data-testid="disagreement-resolution-item" className="muted" style={{ fontSize: '0.82rem' }}>
+                <strong>{r.author}:</strong> {r.content} {r.createdAt ? `(${r.createdAt})` : ''}
+              </div>
+            ))}
+          </div>
+        )}
+        <form onSubmit={handleSubmitAssessment} style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          <select aria-label="Reviewer stance" value={reviewStance} onChange={(e) => setReviewStance(e.target.value)} disabled={busy}>
+            <option value="supported">Supported</option>
+            <option value="disputed">Disputed</option>
+            <option value="needs_evidence">Requires additional evidence</option>
+          </select>
+          <input
+            type="text"
+            aria-label="Independent reviewer assessment"
+            placeholder="Submit independent reviewer assessment…"
+            value={reviewComment}
+            onChange={(e) => setReviewComment(e.target.value)}
+            disabled={busy}
+            style={{ flex: 1, minWidth: '200px' }}
+          />
+          <button type="submit" className="secondary-button" disabled={busy || !reviewComment.trim()}>
+            Submit assessment
+          </button>
+        </form>
+        {allAssessments.length > 0 && (
+          <div style={{ display: 'grid', gap: '6px' }}>
+            {allAssessments.map((a) => (
+              <div key={a.id} data-testid="reviewer-assessment-item" className="muted" style={{ fontSize: '0.82rem' }}>
+                <strong>{a.author}:</strong> {a.content}
+              </div>
+            ))}
+          </div>
+        )}
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+          <input
+            type="text"
+            aria-label="Sign-off rationale"
+            placeholder="Sign-off rationale or limitations…"
+            value={signoffNote}
+            onChange={(e) => setSignoffNote(e.target.value)}
+            disabled={busy}
+            style={{ flex: 1, minWidth: '200px' }}
+          />
+          <button type="button" className="secondary-button" onClick={() => handleSignoff('signed_off')} disabled={busy}>
+            Sign off case
+          </button>
+          <button type="button" className="text-button" onClick={() => handleSignoff('reopened')} disabled={busy}>
+            Reopen
+          </button>
+        </div>
+        <span className="muted" style={{ fontSize: '0.76rem' }}>
+          Sign-off records an investigator&apos;s professional assessment; it does not certify the underlying image as authentic.
+        </span>
+      </div>
     </section>
   );
 }

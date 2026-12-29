@@ -275,6 +275,7 @@ export default function UnifiedEvidenceIntelligence({
         integrityByScan={integrityByScan}
         persistedTasks={persistedTasks}
         persistedNotes={persistedNotes}
+        onRefreshWorkspace={loadIntelligence}
         onOpenInvestigation={onOpenInvestigation}
       />
 

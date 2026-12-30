@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { ArrowUpRight, BookOpenCheck, Download, FilePlus2, PackageCheck, ShieldAlert } from 'lucide-react';
-import { createCaseNote, downloadCaseReport, exportCasePackage, verifyCasePackage } from '../services/api';
+import { closeCase, createCaseNote, downloadCaseReport, exportCasePackage, exportClosureCertificate, exportTrustBundle, reopenCase, verifyCaseClosure, verifyCasePackage, verifyClosureCertificate } from '../services/api';
 
 const EPISTEMIC_OPTIONS = [
   { value: 'analytical_observation', label: 'Analytical observation' },
@@ -28,6 +28,7 @@ export default function CaseBriefingWorkspace({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [exportBusy, setExportBusy] = useState(false);
+  const [closureCertVerifyResult, setClosureCertVerifyResult] = useState(null);
   const [pkgBusy, setPkgBusy] = useState(false);
   const [pkgResult, setPkgResult] = useState(null);
   const [verifyPkgBusy, setVerifyPkgBusy] = useState(false);
@@ -37,6 +38,10 @@ export default function CaseBriefingWorkspace({
   const [localAssessments, setLocalAssessments] = useState([]);
   const [signoffNote, setSignoffNote] = useState('');
   const [localSignoff, setLocalSignoff] = useState(null);
+  const [closureStatus, setClosureStatus] = useState('open');
+  const [closureResult, setClosureResult] = useState(null);
+  const [reopenReason, setReopenReason] = useState('');
+  const [closureVerifyResult, setClosureVerifyResult] = useState(null);
   const [resolutionNote, setResolutionNote] = useState('');
   const [targetDisagreementId, setTargetDisagreementId] = useState('');
   const [localResolutions, setLocalResolutions] = useState([]);
@@ -299,6 +304,117 @@ export default function CaseBriefingWorkspace({
     }
   };
 
+  const handleCloseCase = async () => {
+    if (busy || !caseId) return;
+    setBusy(true);
+    setError('');
+    try {
+      const res = await closeCase(caseId, signoffNote.trim() || 'Finalized after sign-off.');
+      setClosureStatus(res?.status || 'closed');
+      setClosureResult(res);
+      if (onRefreshWorkspace) await onRefreshWorkspace();
+    } catch (err) {
+      setError(err?.response?.data?.detail || 'Failed to close case.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReopenCase = async () => {
+    if (busy || !caseId) return;
+    const reason = reopenReason.trim();
+    if (!reason) {
+      setError('A written reason is required to reopen a closed case.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const res = await reopenCase(caseId, reason);
+      setClosureStatus(res?.status || 'open');
+      setReopenReason('');
+      if (onRefreshWorkspace) await onRefreshWorkspace();
+    } catch (err) {
+      setError(err?.response?.data?.detail || 'Failed to reopen case.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyClosure = async () => {
+    if (busy || !caseId) return;
+    setBusy(true);
+    setError('');
+    try {
+      const res = await verifyCaseClosure(caseId);
+      setClosureVerifyResult(res);
+    } catch (err) {
+      setError(err?.response?.data?.detail || 'Failed to verify closure snapshot.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDownloadClosureCertificate = async () => {
+    if (busy || !caseId) return;
+    setBusy(true);
+    setError('');
+    try {
+      const cert = await exportClosureCertificate(caseId);
+      const blob = new Blob([JSON.stringify(cert, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `verishade-closure-certificate-${caseId}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err?.response?.data?.detail || 'Failed to export closure certificate.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDownloadTrustBundle = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      const bundle = await exportTrustBundle();
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'verishade-trust-bundle.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err?.response?.data?.detail || 'Failed to export trust bundle.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyImportedCertificate = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setBusy(true);
+    setError('');
+    try {
+      const res = await verifyClosureCertificate(file);
+      setClosureCertVerifyResult(res);
+    } catch (err) {
+      setError(err?.response?.data?.detail || 'Failed to verify closure certificate.');
+    } finally {
+      setBusy(false);
+      e.target.value = '';
+    }
+  };
+
   return (
     <section className="panel" aria-label="Investigator decision and case briefing" style={{ padding: '16px 18px' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '12px' }}>
@@ -512,6 +628,67 @@ export default function CaseBriefingWorkspace({
         <span className="muted" style={{ fontSize: '0.76rem' }}>
           Sign-off records an investigator&apos;s professional assessment; it does not certify the underlying image as authentic.
         </span>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', borderTop: '1px solid var(--border, rgba(255,255,255,0.08))', paddingTop: '10px' }}>
+          <span className="epistemic-badge fact" data-testid="case-closure-state">Case: {closureStatus}</span>
+          {closureStatus !== 'closed' ? (
+            <button type="button" className="secondary-button" onClick={handleCloseCase} disabled={busy || signoffState !== 'signed_off' || hasDisagreement}>
+              Finalize &amp; close case
+            </button>
+          ) : (
+            <>
+              <input
+                type="text"
+                aria-label="Reopen case reason"
+                placeholder="Reason for reopening closed case…"
+                value={reopenReason}
+                onChange={(e) => setReopenReason(e.target.value)}
+                disabled={busy}
+                style={{ flex: 1, minWidth: '180px' }}
+              />
+              <button type="button" className="secondary-button" onClick={handleReopenCase} disabled={busy || !reopenReason.trim()}>
+                Reopen closed case
+              </button>
+            </>
+          )}
+          {closureResult?.snapshot_sha256 && (
+            <span className="muted" data-testid="closure-snapshot-sha" style={{ fontSize: '0.76rem' }}>
+              Snapshot SHA-256: {closureResult.snapshot_sha256.slice(0, 12)}…
+            </span>
+          )}
+          <button type="button" className="text-button" onClick={handleVerifyClosure} disabled={busy}>
+            Verify closure
+          </button>
+          <button type="button" className="text-button" onClick={handleDownloadClosureCertificate} disabled={busy}>
+            Download closure certificate
+          </button>
+          <button type="button" className="text-button" onClick={handleDownloadTrustBundle} disabled={busy}>
+            Download trust bundle
+          </button>
+          <label className="text-button" style={{ cursor: busy ? 'not-allowed' : 'pointer', display: 'inline-flex', alignItems: 'center' }}>
+            Verify imported certificate
+            <input
+              type="file"
+              accept=".json,application/json"
+              onChange={handleVerifyImportedCertificate}
+              disabled={busy}
+              style={{ display: 'none' }}
+              data-testid="closure-cert-file-input"
+            />
+          </label>
+          {closureVerifyResult && (
+            <span className="muted" data-testid="closure-verify-status" style={{ fontSize: '0.76rem' }}>
+              Closure integrity: <strong>{closureVerifyResult.status}</strong>
+            </span>
+          )}
+          {closureCertVerifyResult && (
+            <span className="muted" data-testid="closure-cert-verify-status" style={{ fontSize: '0.76rem' }}>
+              Certificate verification: <strong>{closureCertVerifyResult.status}</strong>
+              {closureCertVerifyResult.trust_status ? ` · trust: ${closureCertVerifyResult.trust_status}` : ''}
+              {closureCertVerifyResult.key_id ? ` · key: ${closureCertVerifyResult.key_id}` : ''}
+              {closureCertVerifyResult.signed ? ' (signed)' : ' (unsigned)'}
+            </span>
+          )}
+        </div>
       </div>
     </section>
   );

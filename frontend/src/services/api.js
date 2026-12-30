@@ -667,3 +667,35 @@ export async function verifyCasePackage(caseId, file) {
     headers: { 'Content-Type': 'multipart/form-data' },
   })).data;
 }
+
+export async function closeCase(caseId, rationale = '') {
+  return (await api.post(`/cases/${encodeURIComponent(caseId)}/close`, { rationale })).data;
+}
+
+export async function reopenCase(caseId, reason) {
+  return (await api.post(`/cases/${encodeURIComponent(caseId)}/reopen`, { reason })).data;
+}
+
+export async function verifyCaseClosure(caseId) {
+  return (await api.get(`/cases/${encodeURIComponent(caseId)}/verify-closure`)).data;
+}
+
+export async function exportClosureCertificate(caseId, closureIndex = null) {
+  const qs = closureIndex !== null && closureIndex !== undefined ? `?closure_index=${encodeURIComponent(closureIndex)}` : '';
+  return (await api.get(`/cases/${encodeURIComponent(caseId)}/closure-certificate${qs}`)).data;
+}
+
+export async function exportTrustBundle() {
+  return (await api.get('/cases/trust-bundle')).data;
+}
+
+export async function verifyClosureCertificate(file, publicKeyPemFile = null) {
+  const formData = new FormData();
+  formData.append('certificate', file);
+  if (publicKeyPemFile) {
+    formData.append('public_key_pem', publicKeyPemFile);
+  }
+  return (await api.post('/cases/verify-closure-certificate', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  })).data;
+}

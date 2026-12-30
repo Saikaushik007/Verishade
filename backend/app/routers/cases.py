@@ -905,6 +905,490 @@ async def compare_case_evidence(
     return await compare_case_evidence_pair(db, case_id, payload, user=user, request=request)
 
 
+@router.post("/{case_id}/close")
+async def close_case_governed(
+    case_id: str,
+    request: Request,
+    payload: dict[str, Any] | None = None,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Finalize and close an owned case after verifying sign-off and no unresolved disagreements."""
+    import hashlib
+    import json
+
+    case_doc = await _get_owned_case(case_id, user, request)
+    if case_doc.get("status") == "closed":
+        raise HTTPException(status_code=409, detail="Case is already closed.")
+
+    db = await mongodb.require_db()
+    notes_col = getattr(db, "case_notes", None)
+    notes = await notes_col.find({"case_id": case_id}).to_list(length=None) if notes_col is not None else []
+    notes.sort(key=lambda n: str(n.get("created_at") or ""), reverse=True)
+
+    signoff_notes = [n for n in notes if isinstance(n.get("content"), str) and n["content"].upper().startswith("[CASE_SIGNOFF:")]
+    if not signoff_notes or not signoff_notes[0]["content"].upper().startswith("[CASE_SIGNOFF:SIGNED_OFF]"):
+        raise HTTPException(status_code=409, detail="Owner sign-off is required before closing the case.")
+
+    resolved_ids = set()
+    for n in notes:
+        c = n.get("content") or ""
+        if c.upper().startswith("[DISAGREEMENT_RESOLVED:"):
+            head = c.split("]", 1)[0]
+            if ":" in head:
+                resolved_ids.add(head.split(":", 1)[1].strip())
+
+    unresolved = [
+        n for n in notes
+        if isinstance(n.get("content"), str)
+        and (n["content"].upper().startswith("[REVIEW_ASSESSMENT:DISPUTED]") or n["content"].upper().startswith("[REVIEW_ASSESSMENT:NEEDS_EVIDENCE]"))
+        and str(n.get("_id") or "") not in resolved_ids
+    ]
+    if unresolved:
+        raise HTTPException(status_code=409, detail="Unresolved reviewer disagreements must be resolved before closure.")
+
+    rationale = str((payload or {}).get("rationale") or "").strip() or "Finalized after owner sign-off."
+    now = utc_now()
+    analyses_col = getattr(db, "analyses", None)
+    ev_docs = await analyses_col.find({"case_id": case_id}).to_list(length=None) if analyses_col is not None else []
+    snapshot = {
+        "snapshot_version": 1,
+        "case_id": case_id,
+        "owner_id": user.id,
+        "closed_by": user.id,
+        "closed_at": now.isoformat(),
+        "signoff_note_id": str(signoff_notes[0].get("_id") or ""),
+        "note_ids": sorted(str(n.get("_id") or "") for n in notes),
+        "note_digests": {
+            str(n.get("_id") or ""): hashlib.sha256(str(n.get("content") or "").encode("utf-8")).hexdigest()
+            for n in notes
+        },
+        "evidence_ids": sorted(str(e.get("_id") or "") for e in ev_docs),
+        "rationale": rationale,
+    }
+    snapshot_sha256 = hashlib.sha256(
+        json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    closure_record = {
+        "snapshot_version": 1,
+        "closed_at": now,
+        "closed_by_id": user.id,
+        "closed_by_email": user.email,
+        "rationale": rationale,
+        "snapshot": snapshot,
+        "snapshot_sha256": snapshot_sha256,
+    }
+    closure_history = list(case_doc.get("closure_history") or [])
+    closure_history.append(closure_record)
+
+    await db.cases.update_one(
+        {"_id": case_id, "owner_id": user.id},
+        {"$set": {"status": "closed", "closure_history": closure_history, "updated_at": now}},
+    )
+    await record_audit_event(
+        action="case.close",
+        resource_type="case",
+        resource_id=case_id,
+        actor=user,
+        request=request,
+        details={"snapshot_sha256": snapshot_sha256},
+    )
+    return {
+        "case_id": case_id,
+        "status": "closed",
+        "snapshot_sha256": snapshot_sha256,
+        "closed_at": now.isoformat(),
+        "epistemic_note": "Closure snapshot SHA-256 establishes byte identity of the closure record, not image authenticity.",
+    }
+
+
+@router.post("/{case_id}/reopen")
+async def reopen_case_governed(
+    case_id: str,
+    request: Request,
+    payload: dict[str, Any] | None = None,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Reopen a closed case with an explicit auditable reason while preserving closure history."""
+    case_doc = await _get_owned_case(case_id, user, request)
+    if case_doc.get("status") != "closed":
+        raise HTTPException(status_code=409, detail="Only closed cases can be reopened.")
+
+    reason = str((payload or {}).get("reason") or "").strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="A written reason is required to reopen a closed case.")
+
+    db = await mongodb.require_db()
+    now = utc_now()
+    await db.cases.update_one(
+        {"_id": case_id, "owner_id": user.id},
+        {"$set": {"status": "open", "reopened_at": now, "reopened_by_id": user.id, "reopen_reason": reason, "updated_at": now}},
+    )
+    await record_audit_event(
+        action="case.reopen",
+        resource_type="case",
+        resource_id=case_id,
+        actor=user,
+        request=request,
+        details={"reason": reason},
+    )
+    return {"case_id": case_id, "status": "open", "reopened_at": now.isoformat(), "reason": reason}
+
+
+@router.get("/{case_id}/verify-closure")
+async def verify_case_closure(
+    case_id: str,
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Independently verify stored canonical closure snapshots against their recorded SHA-256 digests."""
+    import hashlib
+    import hmac
+    import json
+    from app.services.case_collaboration import authorize_case_access
+
+    db = await mongodb.require_db()
+    access = await authorize_case_access(
+        db,
+        case_id,
+        user=user,
+        request=request,
+        required_role="case_viewer",
+        action="verify_closure",
+    )
+    history = list((access.case_doc or {}).get("closure_history") or [])
+    if not history:
+        return {
+            "case_id": case_id,
+            "status": "no_closures",
+            "records": [],
+            "epistemic_note": "Closure snapshot verification establishes byte identity of the stored decision record, not image authenticity.",
+        }
+
+    records = []
+    any_mismatch = False
+    any_missing = False
+    any_unsupported = False
+    for idx, entry in enumerate(history):
+        ver = entry.get("snapshot_version")
+        recorded = str(entry.get("snapshot_sha256") or "")
+        snap = entry.get("snapshot")
+        if ver != 1:
+            any_unsupported = True
+            records.append({"index": idx, "status": "unsupported_version", "snapshot_sha256": recorded})
+            continue
+        if not isinstance(snap, dict) or len(recorded) != 64:
+            any_missing = True
+            records.append({"index": idx, "status": "missing_snapshot", "snapshot_sha256": recorded})
+            continue
+        computed = hashlib.sha256(json.dumps(snap, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        match = hmac.compare_digest(computed, recorded)
+        if not match:
+            any_mismatch = True
+        records.append({
+            "index": idx,
+            "status": "verified" if match else "mismatch",
+            "snapshot_version": ver,
+            "snapshot_sha256": recorded,
+            "computed_sha256": computed,
+            "closed_at": snap.get("closed_at"),
+        })
+
+    overall = "mismatch" if any_mismatch else "unsupported_version" if any_unsupported else "missing_snapshot" if any_missing else "verified"
+    await record_audit_event(
+        action="case.verify_closure",
+        resource_type="case",
+        resource_id=case_id,
+        actor=user,
+        request=request,
+        details={"status": overall, "record_count": len(records)},
+    )
+    return {
+        "case_id": case_id,
+        "status": overall,
+        "records": records,
+        "epistemic_note": "Closure snapshot verification establishes byte identity of the stored decision record, not image authenticity.",
+    }
+
+
+@router.get("/{case_id}/closure-certificate")
+async def export_closure_certificate(
+    case_id: str,
+    request: Request,
+    closure_index: int | None = None,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Export a portable, deterministic (and optionally Ed25519-signed) closure certificate."""
+    from app.services.case_collaboration import authorize_case_access
+    from app.services.closure_certificate import ClosureCertificateError, build_closure_certificate
+    from app.services.package_signing import PackageSigningConfigError
+
+    db = await mongodb.require_db()
+    access = await authorize_case_access(
+        db,
+        case_id,
+        user=user,
+        request=request,
+        required_role="case_viewer",
+        action="export_closure_certificate",
+    )
+    case_doc = access.case_doc or {}
+    history = list(case_doc.get("closure_history") or [])
+    if not history:
+        raise HTTPException(status_code=409, detail="Case has no finalized closure records.")
+
+    target_idx = (len(history) - 1) if closure_index is None else closure_index
+    analyses_col = getattr(db, "analyses", None)
+    ev_docs = await analyses_col.find({"case_id": case_id}).to_list(length=None) if analyses_col is not None else []
+
+    try:
+        cert = build_closure_certificate(
+            case_doc=case_doc,
+            closure_index=target_idx,
+            evidence_docs=ev_docs,
+        )
+    except ClosureCertificateError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PackageSigningConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    await record_audit_event(
+        action="case.export_closure_certificate",
+        resource_type="case",
+        resource_id=case_id,
+        actor=user,
+        request=request,
+        details={
+            "closure_index": target_idx,
+            "certificate_id": cert["payload"]["certificate_id"],
+            "signed": cert["signature"] is not None,
+        },
+    )
+    return cert
+
+
+@router.post("/verify-closure-certificate")
+async def verify_imported_closure_certificate(
+    request: Request,
+    certificate: UploadFile = File(...),
+    public_key_pem: UploadFile | None = File(None),
+    user: UserPublic = Depends(get_current_user),
+):
+    """Independently verify an imported portable closure certificate (read-only)."""
+    import json
+    from app.services.closure_certificate import MAX_CERTIFICATE_BYTES, verify_closure_certificate
+    from app.services.trust_anchors import resolve_trust_anchor
+
+    raw_bytes = await certificate.read(MAX_CERTIFICATE_BYTES + 1)
+    pub_bytes = await public_key_pem.read(64 * 1024) if public_key_pem is not None else None
+
+    trust_anchor = None
+    if len(raw_bytes) <= MAX_CERTIFICATE_BYTES:
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+            sig = parsed.get("signature") if isinstance(parsed, dict) else None
+            key_id = sig.get("key_id") if isinstance(sig, dict) else None
+            if isinstance(key_id, str) and key_id:
+                db = await mongodb.require_db()
+                trust_anchor = await resolve_trust_anchor(db, key_id)
+        except Exception:
+            trust_anchor = None
+
+    result = verify_closure_certificate(raw_bytes, public_key_pem=pub_bytes, trust_anchor=trust_anchor)
+    await record_audit_event(
+        action="case.verify_closure_certificate",
+        resource_type="case",
+        resource_id=str(result.get("case_id") or "imported"),
+        actor=user,
+        request=request,
+        details={"status": result.get("status"), "trust_status": result.get("trust_status"), "signed": result.get("signed")},
+    )
+    return result
+
+
+@router.get("/trust-anchors")
+async def list_trust_anchors(
+    user: UserPublic = Depends(get_current_user),
+):
+    """List registered Ed25519 trust anchors."""
+    db = await mongodb.require_db()
+    col = getattr(db, "trust_anchors", None)
+    docs = await col.find({}).to_list(length=None) if col is not None else []
+    return {"trust_anchors": docs}
+
+
+async def _require_trust_admin(user: UserPublic, request: Request, action: str) -> None:
+    if getattr(user, "role", "user") != "admin":
+        await record_audit_event(
+            action=action,
+            resource_type="trust_anchor",
+            resource_id="trust_store",
+            actor=user,
+            request=request,
+            outcome="denied",
+            reason="Administrator role required for trust-anchor management.",
+        )
+        raise HTTPException(status_code=403, detail="Administrator role required for trust-anchor management.")
+
+
+@router.post("/trust-anchors")
+async def create_trust_anchor(
+    request: Request,
+    payload: dict[str, Any],
+    user: UserPublic = Depends(get_current_user),
+):
+    """Register a new active Ed25519 trust anchor (admin-only)."""
+    from app.services.trust_anchors import TrustAnchorError, register_trust_anchor
+
+    await _require_trust_admin(user, request, "trust_anchor.register_denied")
+
+    db = await mongodb.require_db()
+    try:
+        doc = await register_trust_anchor(
+            db,
+            key_id=str(payload.get("key_id") or ""),
+            public_key_pem=str(payload.get("public_key_pem") or ""),
+            issuer_name=str(payload.get("issuer_name") or "VeriShade Issuer"),
+            created_by_id=user.id,
+        )
+    except TrustAnchorError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    await record_audit_event(
+        action="trust_anchor.register",
+        resource_type="trust_anchor",
+        resource_id=doc["key_id"],
+        actor=user,
+        request=request,
+        details={"public_key_sha256": doc["public_key_sha256"], "issuer_name": doc["issuer_name"]},
+    )
+    return doc
+
+
+@router.post("/trust-anchors/rotate")
+async def rotate_trust_anchor_endpoint(
+    request: Request,
+    payload: dict[str, Any],
+    user: UserPublic = Depends(get_current_user),
+):
+    """Retire an active trust anchor and activate a replacement key (admin-only)."""
+    from app.services.trust_anchors import TrustAnchorError, rotate_trust_anchor
+
+    await _require_trust_admin(user, request, "trust_anchor.rotate_denied")
+
+    db = await mongodb.require_db()
+    try:
+        res = await rotate_trust_anchor(
+            db,
+            retire_key_id=str(payload.get("retire_key_id") or ""),
+            new_key_id=str(payload.get("new_key_id") or ""),
+            new_public_key_pem=str(payload.get("new_public_key_pem") or ""),
+            issuer_name=str(payload.get("issuer_name") or "VeriShade Issuer"),
+            actor_id=user.id,
+        )
+    except TrustAnchorError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    await record_audit_event(
+        action="trust_anchor.rotate",
+        resource_type="trust_anchor",
+        resource_id=res["new_anchor"]["key_id"],
+        actor=user,
+        request=request,
+        details={"retired_key_id": res["retired_key_id"]},
+    )
+    return res
+
+
+@router.post("/trust-anchors/{key_id}/revoke")
+async def revoke_trust_anchor_endpoint(
+    key_id: str,
+    request: Request,
+    payload: dict[str, Any],
+    user: UserPublic = Depends(get_current_user),
+):
+    """Revoke a trust anchor with an explicit written reason (admin-only)."""
+    from app.services.trust_anchors import TrustAnchorError, revoke_trust_anchor
+
+    await _require_trust_admin(user, request, "trust_anchor.revoke_denied")
+
+    db = await mongodb.require_db()
+    try:
+        doc = await revoke_trust_anchor(
+            db,
+            key_id=key_id,
+            reason=str(payload.get("reason") or ""),
+        )
+    except TrustAnchorError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    await record_audit_event(
+        action="trust_anchor.revoke",
+        resource_type="trust_anchor",
+        resource_id=key_id,
+        actor=user,
+        request=request,
+        details={"reason": doc["revocation_reason"]},
+    )
+    return doc
+
+
+@router.get("/trust-bundle")
+async def export_trust_bundle(
+    request: Request,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Export a portable, optionally Ed25519-signed trust bundle for offline verification."""
+    from app.services.package_signing import PackageSigningConfigError
+    from app.services.trust_bundle import build_trust_bundle
+
+    db = await mongodb.require_db()
+    try:
+        bundle = await build_trust_bundle(db)
+    except PackageSigningConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    await record_audit_event(
+        action="trust_bundle.export",
+        resource_type="trust_anchor",
+        resource_id="trust_bundle",
+        actor=user,
+        request=request,
+        details={"anchor_count": len(bundle["manifest"]["anchors"]), "signed": bundle["signature"] is not None},
+    )
+    return bundle
+
+
+@router.post("/verify-closure-certificate-offline")
+async def verify_closure_certificate_offline_endpoint(
+    request: Request,
+    certificate: UploadFile = File(...),
+    trust_bundle: UploadFile = File(...),
+    expected_root_fingerprint: str | None = None,
+    user: UserPublic = Depends(get_current_user),
+):
+    """Verify a closure certificate against an imported trust bundle (read-only)."""
+    from app.services.closure_certificate import MAX_CERTIFICATE_BYTES
+    from app.services.trust_bundle import MAX_BUNDLE_BYTES, verify_certificate_offline
+
+    cert_bytes = await certificate.read(MAX_CERTIFICATE_BYTES + 1)
+    bundle_bytes = await trust_bundle.read(MAX_BUNDLE_BYTES + 1)
+    result = verify_certificate_offline(
+        cert_bytes,
+        bundle_bytes,
+        expected_root_fingerprint=expected_root_fingerprint,
+    )
+    await record_audit_event(
+        action="case.verify_closure_certificate_offline",
+        resource_type="case",
+        resource_id=str((result.get("certificate_verification") or {}).get("case_id") or "imported"),
+        actor=user,
+        request=request,
+        details={"status": result.get("status")},
+    )
+    return result
+
+
 @router.post("/{case_id}/verify-package")
 async def verify_case_package(
     case_id: str,

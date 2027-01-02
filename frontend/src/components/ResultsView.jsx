@@ -1,20 +1,37 @@
-import { useMemo, useState } from 'react';
-import { ArrowLeft, BadgeCheck, Check, CircleHelp, Clock3, Copy, Download, FileKey2, FileText, Fingerprint, FlaskConical, GitBranch, Info, LoaderCircle, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
-import { deleteScan, downloadReport, resultEvidence, resultId, resultMime, resultSize } from '../services/api';
+import { useEffect, useMemo, useState } from 'react';
+import { ArrowLeft, BadgeCheck, Briefcase, Check, CircleHelp, Clock3, Copy, Download, FileKey2, FileText, Fingerprint, FlaskConical, FolderPlus, GitBranch, Info, LoaderCircle, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
+import { attachScanToCase, createCase, deleteScan, downloadReport, getScanCustodyLedger, listCases, resultEvidence, resultId, resultMime, resultSize, verifyScanIntegrity } from '../services/api';
 import AnalyzerInspector from './AnalyzerInspector';
 import CrossSourceIntelligence from './CrossSourceIntelligence';
 import ForensicVisualizer from './ForensicVisualizer';
+import SignalSynthesisWorkbench from './SignalSynthesisWorkbench';
 
 const bytes = (n) => (n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(2)} MB` : `${(n / 1024).toFixed(1)} KB`);
 const displayValue = (value) => (typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value ?? '—'));
 const safeText = (value, fallback = '') => (typeof value === 'string' && value.trim() ? value.trim() : fallback);
 const asEvidenceList = (value) => (Array.isArray(value) ? value.filter((item) => item && typeof item === 'object') : []);
+const caseIdOf = (c) => c?.id || c?._id || '';
 const EMPTY_METADATA = {};
 
-export default function ResultsView({ data, user, caseContext = null, assetPreview = '', onReset, onDeleted }) {
+export default function ResultsView({ data, user, caseContext = null, assetPreview = '', onReset, onDeleted, onOpenCase }) {
   const [copied, setCopied] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState('');
+  const [assignedCaseId, setAssignedCaseId] = useState(() => data?.case_id || caseContext?.caseId || '');
+  const [casesList, setCasesList] = useState([]);
+  const [casesLoading, setCasesLoading] = useState(false);
+  const [selectedCaseId, setSelectedCaseId] = useState(() => data?.case_id || caseContext?.caseId || '');
+  const [newCaseMode, setNewCaseMode] = useState(false);
+  const [newCaseTitle, setNewCaseTitle] = useState('');
+  const [assignBusy, setAssignBusy] = useState(false);
+  const [assignError, setAssignError] = useState('');
+  const [assignSuccess, setAssignSuccess] = useState('');
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [integrityResult, setIntegrityResult] = useState(null);
+  const [integrityError, setIntegrityError] = useState('');
+  const [ledgerBusy, setLedgerBusy] = useState(false);
+  const [ledgerData, setLedgerData] = useState(null);
+  const [ledgerError, setLedgerError] = useState('');
   const isCollaboratorView = Boolean(caseContext?.accessRole && caseContext.accessRole !== 'case_owner');
   const collaboratorRoleLabel = caseContext?.accessRole === 'case_investigator'
     ? 'Collaborator · Investigator'
@@ -102,6 +119,117 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
     }
   };
 
+  useEffect(() => {
+    setAssignedCaseId(data?.case_id || caseContext?.caseId || '');
+    setSelectedCaseId(data?.case_id || caseContext?.caseId || '');
+    setAssignError('');
+    setAssignSuccess('');
+    setIntegrityResult(null);
+    setIntegrityError('');
+  }, [data?.case_id, caseContext?.caseId, id]);
+
+  useEffect(() => {
+    if (isCollaboratorView || id === 'unavailable') return undefined;
+    let active = true;
+    setCasesLoading(true);
+    listCases(false)
+      .then((res) => {
+        if (!active) return;
+        const items = (Array.isArray(res?.cases) ? res.cases : Array.isArray(res) ? res : [])
+          .filter((c) => Boolean(caseIdOf(c)));
+        setCasesList(items);
+        if (items.length > 0) {
+          setSelectedCaseId((prev) => prev || caseIdOf(items[0]));
+        }
+      })
+      .catch(() => {
+        if (active) setCasesList([]);
+      })
+      .finally(() => {
+        if (active) setCasesLoading(false);
+      });
+  return () => { active = false; };
+  }, [isCollaboratorView, id]);
+
+  const assignedCase = useMemo(() => {
+    if (!assignedCaseId) return null;
+    return casesList.find((c) => caseIdOf(c) === assignedCaseId) || {
+      id: assignedCaseId,
+      title: caseContext?.caseTitle || assignedCaseId,
+    };
+  }, [assignedCaseId, casesList, caseContext?.caseTitle]);
+
+  const handleAssignToCase = async (e) => {
+    e.preventDefault();
+    if (!selectedCaseId || assignBusy || selectedCaseId === assignedCaseId || id === 'unavailable') return;
+    setAssignBusy(true);
+    setAssignError('');
+    setAssignSuccess('');
+    try {
+      const updated = await attachScanToCase(selectedCaseId, id);
+      const nextId = caseIdOf(updated) || selectedCaseId;
+      setAssignedCaseId(nextId);
+      setAssignSuccess(`Assigned to case "${updated?.title || casesList.find((c) => caseIdOf(c) === nextId)?.title || nextId}".`);
+    } catch (err) {
+      setAssignError(err?.response?.data?.detail || 'Failed to assign investigation to case.');
+    } finally {
+      setAssignBusy(false);
+    }
+  };
+
+  const handleCreateAndAssign = async (e) => {
+    e.preventDefault();
+    const title = newCaseTitle.trim();
+    if (!title || assignBusy || id === 'unavailable') return;
+    setAssignBusy(true);
+    setAssignError('');
+    setAssignSuccess('');
+    try {
+      const created = await createCase({ title });
+      const createdId = created?.id;
+      if (!createdId) throw new Error('Case creation did not return a case ID.');
+      await attachScanToCase(createdId, id);
+      setCasesList((prev) => [created, ...prev]);
+      setAssignedCaseId(createdId);
+      setSelectedCaseId(createdId);
+      setNewCaseTitle('');
+      setNewCaseMode(false);
+      setAssignSuccess(`Created case "${created.title || title}" and assigned investigation.`);
+    } catch (err) {
+      setAssignError(err?.response?.data?.detail || err?.message || 'Failed to create case and assign investigation.');
+    } finally {
+      setAssignBusy(false);
+    }
+  };
+
+  const handleVerifyIntegrity = async () => {
+    if (verifyBusy || id === 'unavailable') return;
+    setVerifyBusy(true);
+    setIntegrityError('');
+    try {
+      const res = await verifyScanIntegrity(id, { caseId: caseContext?.caseId || null });
+      setIntegrityResult(res);
+    } catch (err) {
+      setIntegrityError(err?.response?.data?.detail || 'Failed to verify stored artifact integrity.');
+    } finally {
+      setVerifyBusy(false);
+    }
+  };
+
+  const handleLoadLedger = async () => {
+    if (ledgerBusy || id === 'unavailable') return;
+    setLedgerBusy(true);
+    setLedgerError('');
+    try {
+      const res = await getScanCustodyLedger(id, { caseId: caseContext?.caseId || null });
+      setLedgerData(res);
+    } catch (err) {
+      setLedgerError(err?.response?.data?.detail || 'Failed to load chain-of-custody ledger.');
+    } finally {
+      setLedgerBusy(false);
+    }
+  };
+
   return (
     <div className="results-page">
       <button className="back-link" onClick={onReset}><ArrowLeft size={16}/> Back to workspace</button>
@@ -129,6 +257,97 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
       )}
 
       {actionError && <div className="error-banner" role="alert"><ShieldAlert size={16}/><span>{actionError}</span></div>}
+
+      <section className="panel" aria-label="Case assignment" style={{ padding: '14px 18px', marginBottom: '16px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+          <Briefcase size={16} aria-hidden="true"/>
+          <span className="eyebrow" style={{ margin: 0 }}>CASE MEMBERSHIP</span>
+          {assignedCase ? (
+            <span className="verdict-chip ok" data-testid="assigned-case-badge">
+              {assignedCase.title || assignedCase.id}
+            </span>
+          ) : (
+            <span className="muted" style={{ fontSize: '0.9rem' }}>Not assigned to a case</span>
+          )}
+          {assignedCase && onOpenCase && (
+            <button type="button" className="text-button" onClick={() => onOpenCase(assignedCase.id)}>
+              Open cases
+            </button>
+          )}
+        </div>
+
+        {!isCollaboratorView && id !== 'unavailable' && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            {!newCaseMode ? (
+              <form onSubmit={handleAssignToCase} style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <label htmlFor="results-case-select" className="sr-only">Target case</label>
+                <select
+                  id="results-case-select"
+                  value={selectedCaseId}
+                  onChange={(e) => setSelectedCaseId(e.target.value)}
+                  disabled={casesLoading || assignBusy || casesList.length === 0}
+                  aria-label="Target case"
+                >
+                  {casesList.length === 0 ? (
+                    <option value="">{casesLoading ? 'Loading cases…' : 'No active cases'}</option>
+                  ) : (
+                    casesList.map((c) => {
+                      const cid = caseIdOf(c);
+  return (
+                        <option key={cid} value={cid}>
+                          {c.title}{cid === assignedCaseId ? ' (Current)' : ''}
+                        </option>
+                      );
+                    })
+                  )}
+                </select>
+                <button
+                  type="submit"
+                  className="secondary-button"
+                  disabled={assignBusy || !selectedCaseId || selectedCaseId === assignedCaseId}
+                >
+                  {assignBusy ? 'Assigning…' : assignedCaseId ? 'Move to case' : 'Assign to case'}
+                </button>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => { setNewCaseMode(true); setAssignError(''); setAssignSuccess(''); }}
+                  disabled={assignBusy}
+                >
+                  <FolderPlus size={14}/> New case
+                </button>
+              </form>
+            ) : (
+              <form onSubmit={handleCreateAndAssign} style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <label htmlFor="results-new-case-title" className="sr-only">New case title</label>
+                <input
+                  id="results-new-case-title"
+                  type="text"
+                  placeholder="New case title"
+                  value={newCaseTitle}
+                  onChange={(e) => setNewCaseTitle(e.target.value)}
+                  disabled={assignBusy}
+                  maxLength={120}
+                />
+                <button type="submit" className="secondary-button" disabled={assignBusy || !newCaseTitle.trim()}>
+                  {assignBusy ? 'Creating…' : 'Create & assign'}
+                </button>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => { setNewCaseMode(false); setNewCaseTitle(''); setAssignError(''); }}
+                  disabled={assignBusy}
+                >
+                  Cancel
+                </button>
+              </form>
+            )}
+          </div>
+        )}
+      </section>
+
+      {assignError && <div className="error-banner" role="alert"><ShieldAlert size={16}/><span>{assignError}</span></div>}
+      {assignSuccess && <div className="intel-banner" role="status"><Check size={15}/><span>{assignSuccess}</span></div>}
 
       <section className="result-hero panel">
         <div className="score-ring" style={{ '--score': `${score * 3.6}deg` }}>
@@ -182,6 +401,8 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
         </div>
       )}
 
+      <SignalSynthesisWorkbench data={data} />
+
       <div className="result-metrics" id="inv-metrics">
         <article className="metric-card">
           <div className="metric-card-top">
@@ -191,6 +412,46 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
           <small>Authoritative SHA-256 (Original)</small>
           <div className="hash-value tabular-nums">{hash ? `${hash.slice(0, 14)}…${hash.slice(-6)}` : 'Unavailable'}</div>
           {hash && <button type="button" className="copy-button" onClick={copyHash}>{copied ? <Check size={13}/> : <Copy size={13}/>} {copied ? 'Copied' : 'Copy SHA-256'}</button>}
+          {id !== 'unavailable' && (
+            <button type="button" className="copy-button" onClick={handleVerifyIntegrity} disabled={verifyBusy} style={{ marginTop: '6px' }}>
+              {verifyBusy ? <LoaderCircle size={13} className="spin"/> : <ShieldCheck size={13}/>} {verifyBusy ? 'Verifying…' : 'Verify stored integrity'}
+            </button>
+          )}
+          {integrityError && <div className="muted" role="alert" style={{ color: 'var(--danger, #f87171)', fontSize: '0.8rem', marginTop: '6px' }}>{integrityError}</div>}
+          {integrityResult && (
+            <div data-testid="integrity-verification-status" role="status" style={{ fontSize: '0.8rem', marginTop: '6px' }}>
+              <strong style={integrityResult.status === 'mismatch' ? { color: 'var(--danger, #f87171)' } : undefined}>
+                {integrityResult.status === 'verified'
+                  ? 'Vault original verified'
+                  : integrityResult.status === 'original_not_retained_preview_verified'
+                    ? 'Preview verified (original not retained)'
+                    : integrityResult.status === 'mismatch'
+                      ? 'Integrity mismatch detected'
+                      : integrityResult.status === 'unverifiable'
+                        ? 'Unverifiable (missing authoritative digest)'
+                        : 'Vault artifacts unavailable'}
+              </strong>
+              {integrityResult.epistemic_note && (
+                <div className="muted" style={{ fontSize: '0.75rem', marginTop: '2px' }}>
+                  {integrityResult.epistemic_note}
+                </div>
+              )}
+            </div>
+          )}
+          {id !== 'unavailable' && (
+            <button type="button" className="copy-button" onClick={handleLoadLedger} disabled={ledgerBusy} style={{ marginTop: '6px' }}>
+              {ledgerBusy ? <LoaderCircle size={13} className="spin"/> : <Clock3 size={13}/>} {ledgerBusy ? 'Loading ledger…' : 'Chain-of-custody ledger'}
+            </button>
+          )}
+          {ledgerError && <div className="muted" role="alert" style={{ color: 'var(--danger, #f87171)', fontSize: '0.8rem', marginTop: '6px' }}>{ledgerError}</div>}
+          {ledgerData && (
+            <div data-testid="custody-ledger-panel" role="status" style={{ fontSize: '0.78rem', marginTop: '6px' }}>
+              <strong style={ledgerData.status === 'tampered' ? { color: 'var(--danger, #f87171)' } : undefined}>
+                Ledger: {ledgerData.status} ({ledgerData.chained_count || 0} protected, {ledgerData.legacy_count || 0} legacy)
+              </strong>
+              {ledgerData.epistemic_note && <div className="muted">{ledgerData.epistemic_note}</div>}
+            </div>
+          )}
         </article>
         <article className="metric-card">
           <div className="metric-card-top">
@@ -435,7 +696,7 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
             {(() => {
               const experimentalItems = asEvidenceList(correlation.experimental);
               const contradictoryItems = asEvidenceList(correlation.contradictory);
-              return (
+  return (
                 <>
                   <div className="correlation-group tone-experimental">
                     <div className="correlation-group-head">
@@ -455,7 +716,7 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
                           const status = safeText(item.status, 'inconclusive');
                           const method = safeText(item.method);
                           const limitations = safeText(item.limitations);
-                          return (
+  return (
                             <div className="correlation-item" key={`exp-${label}-${i}`}>
                               <div className="correlation-item-head">
                                 <span>{label}</span>
@@ -493,7 +754,7 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
                           const status = safeText(item.status, 'review');
                           const method = safeText(item.method);
                           const limitations = safeText(item.limitations);
-                          return (
+  return (
                             <div className="correlation-item" key={`contra-${label}-${i}`}>
                               <div className="correlation-item-head">
                                 <span>{label}</span>
@@ -535,7 +796,7 @@ export default function ResultsView({ data, user, caseContext = null, assetPrevi
             <div className="evidence-list">
               {evidence.map((item, index) => {
                 const positive = item.status === 'verified';
-                return (
+  return (
                   <article className="evidence-row" key={`${item.category}-${index}`}>
                     <div className={`evidence-status ${positive ? 'positive' : item.status === 'suspicious' || item.status === 'fake' ? 'caution' : ''}`}>
                       {positive ? <ShieldCheck size={17}/> : item.status === 'suspicious' || item.status === 'fake' ? <ShieldAlert size={17}/> : <CircleHelp size={17}/>}

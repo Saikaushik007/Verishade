@@ -820,6 +820,22 @@ async def create_case_note(
         required_role="case_investigator",
         action="create_note",
     )
+    content_str = (payload.content or "").strip()
+    content_upper = content_str.upper()
+    if (content_upper.startswith("[CASE_SIGNOFF:") or content_upper.startswith("[DISAGREEMENT_RESOLVED:")) and not access.is_owner:
+        await record_audit_event(
+            action="case.access_denied",
+            resource_type="case",
+            resource_id=case_id,
+            actor=user,
+            outcome="denied",
+            request=request,
+            details={"reason": "owner_only_signoff_or_resolution"},
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Only the case owner may record case sign-off or disagreement resolutions.",
+        )
     clean_case_id = access.case_id
     case_doc = access.case_doc
     case_owner_id = access.owner_id

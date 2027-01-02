@@ -107,6 +107,11 @@ test.describe('VeriShade Authenticated Browser E2E Journey', () => {
     await expect(page.locator('#inv-metrics').getByText(/No embedded credentials/i)).toBeVisible();
     await expect(page.locator('#inv-provenance').getByText(/No embedded credentials/i)).toBeVisible();
 
+    // 8b. Promote completed scan into the created case directly from ResultsView
+    await page.getByLabel(/Target case/i).selectOption({ label: caseTitle });
+    await page.getByRole('button', { name: /Assign to case/i }).click();
+    await expect(page.getByTestId('assigned-case-badge')).toHaveText(caseTitle, { timeout: 15_000 });
+
     // 9. Logout & verify protected workspace is inaccessible after reload
     await page.getByRole('button', { name: 'Sign out' }).click();
     await expect(page.getByText(/Signed out of VeriShade workspace/i)).toBeVisible();
